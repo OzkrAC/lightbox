@@ -579,7 +579,7 @@ static bool unit_ready(int32_t fd, int16_t events) {
 
 /* A blocking socket connected to that port of loopback's, or -1. */
 static int32_t unit_connect(int port) {
-    lc_result made = lc_socket_create(LC_SOCK_STREAM | LB_SOCK_CLOEXEC);
+    lc_result made = lc_socket_open(LC_AF_INET, LC_SOCK_STREAM | LB_SOCK_CLOEXEC, 0);
     if (made.error)
         return -1;
     lc_socket_address to = lc_socket_address_create(127, 0, 0, 1, (uint16_t)port);

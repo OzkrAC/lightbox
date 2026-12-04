@@ -106,8 +106,13 @@ lightbox: $(OBJS) $(LIGHTC_LIB)
 ifeq ($(LIGHTC_KIND),submodule)
 
 # lightc is built as lightc builds itself: the flags this make was given are
-# lightbox's, and are kept from its configure.
-$(LIGHTC_LIB):
+# lightbox's, and are kept from its configure. It is built again when what it
+# is built from changes, as it does when the pin moves to another release:
+# configure is run again, as a release of lightc asks, and ninja builds what
+# changed. A library of an older pin is never linked with newer headers.
+LIGHTC_SRC := $(wildcard $(LIGHTC)/configure $(LIGHTC)/*.ld $(LIGHTC)/src/*.c $(LIGHTC)/src/*.h \
+                         $(LIGHTC)/include/lightc/*.h $(LIGHTC)/arch/*/*.S $(LIGHTC)/arch/*/*.c)
+$(LIGHTC_LIB): $(LIGHTC_SRC)
 	cd $(LIGHTC) && CFLAGS= LDFLAGS= ARCH=$(ARCH) CC=$(CC) AR=$(AR) ./configure release && ninja build/liblightc.a
 
 else ifeq ($(LIGHTC_KIND),external)

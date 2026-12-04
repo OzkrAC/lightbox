@@ -46,7 +46,7 @@ static lc_socket_address relay_address(uint32_t addr, uint16_t port) {
 }
 
 lc_sysret relay_listen(uint32_t addr, uint16_t port) {
-    lc_result made = lc_socket_create(LC_SOCK_STREAM | LB_SOCK_NONBLOCK | LB_SOCK_CLOEXEC);
+    lc_result made = lc_socket_open(LC_AF_INET, LC_SOCK_STREAM | LB_SOCK_NONBLOCK | LB_SOCK_CLOEXEC, 0);
     if (made.error)
         return -made.error;
     int32_t fd = (int32_t)made.value;
@@ -107,7 +107,7 @@ static void relay_take(int32_t listener, uint16_t box_port) {
     for (int i = 0; i < RELAY_CONNS && !c; i++)
         if (!conns[i].used)
             c = &conns[i];
-    lc_result made = c ? lc_socket_create((int32_t)LB_SECCOMP_RELAY_SOCKET_TYPE) : (lc_result){ .error = LB_EAGAIN };
+    lc_result made = c ? lc_socket_open(LC_AF_INET, (int32_t)LB_SECCOMP_RELAY_SOCKET_TYPE, 0) : (lc_result){ .error = LB_EAGAIN };
     if (made.error) {
         lc_kernel_close_file((int32_t)a);
         return;
