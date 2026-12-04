@@ -577,14 +577,14 @@ static void put_own_privileges(void) {
 
 /* Wait up to 5 s for fd to have something to read, or to take a write. */
 static bool unit_ready(int32_t fd, int16_t events) {
-    struct lb_pollfd one = { .fd = fd, .events = events, .revents = 0 };
+    lc_pollfd one = { .fd = fd, .events = events, .revents = 0 };
     lc_timespec limit = { .seconds = 5, .nanoseconds = 0 };
-    return lb_sys_ppoll(&one, 1, &limit) == 1;
+    return lc_kernel_ppoll(&one, 1, &limit, NULL, 0) == 1;
 }
 
 /* A blocking socket connected to that port of loopback's, or -1. */
 static int32_t unit_connect(int port) {
-    lc_result made = lc_socket_open(LC_AF_INET, LC_SOCK_STREAM | LB_SOCK_CLOEXEC, 0);
+    lc_result made = lc_socket_open(LC_AF_INET, LC_SOCK_STREAM, 0);
     if (made.error)
         return -1;
     lc_socket_address to = lc_socket_address_create(127, 0, 0, 1, (uint16_t)port);
@@ -598,7 +598,7 @@ static int32_t unit_connect(int port) {
 
 /* What fd sends within 5 s, up to len bytes: how many, 0 at its end, -1 on none. */
 static lc_sysret unit_read_some(int32_t fd, char *buf, size_t len) {
-    if (!unit_ready(fd, LB_POLLIN))
+    if (!unit_ready(fd, POLLIN))
         return -1;
     return lc_kernel_read_bytes(fd, buf, len);
 }
@@ -651,7 +651,7 @@ static int unit_relay(void) {
     lc_kernel_close_file(ready[1]);
     lc_kernel_close_file((int32_t)front);
     char byte = 0;
-    if (pid < 0 || !unit_ready(ready[0], LB_POLLIN) || lc_kernel_read_bytes(ready[0], &byte, 1) != 1 || byte != 'R') {
+    if (pid < 0 || !unit_ready(ready[0], POLLIN) || lc_kernel_read_bytes(ready[0], &byte, 1) != 1 || byte != 'R') {
         put("the relay did not say it was ready\n");
         return 1;
     }
@@ -667,7 +667,9 @@ static int unit_relay(void) {
 
     /* one connection, through to the box's port */
     int32_t client = unit_connect(front_port);
-    lc_sysret server = client >= 0 && unit_ready((int32_t)box, LB_POLLIN) ? lb_sys_accept4((int32_t)box, LB_SOCK_CLOEXEC) : -1;
+    lc_result accepted = client >= 0 && unit_ready((int32_t)box, POLLIN)
+        ? lc_socket_accept_flags((int32_t)box, NULL, NULL, 0) : (lc_result){ .error = LC_ERR_AGAIN };
+    lc_sysret server = accepted.error ? -1 : accepted.value;
     if (server < 0) {
         put("no connection came through to the box's port\n");
         return 1;
@@ -687,12 +689,12 @@ static int unit_relay(void) {
     size_t sent = 0, got = 0;
     bool same = true;
     while (got < total) {
-        struct lb_pollfd two[2] = { { .fd = sent < total ? client : -1, .events = LB_POLLOUT, .revents = 0 },
-                                    { .fd = (int32_t)server, .events = LB_POLLIN, .revents = 0 } };
+        lc_pollfd two[2] = { { .fd = sent < total ? client : -1, .events = POLLOUT, .revents = 0 },
+                                    { .fd = (int32_t)server, .events = POLLIN, .revents = 0 } };
         lc_timespec limit = { .seconds = 5, .nanoseconds = 0 };
-        if (lb_sys_ppoll(two, 2, &limit) <= 0)
+        if (lc_kernel_ppoll(two, 2, &limit, NULL, 0) <= 0)
             break;
-        if (two[0].revents & LB_POLLOUT) {
+        if (two[0].revents & POLLOUT) {
             char chunk[4096];
             size_t len = total - sent < sizeof(chunk) ? total - sent : sizeof(chunk);
             for (size_t i = 0; i < len; i++)
@@ -702,7 +704,7 @@ static int unit_relay(void) {
                 break;
             sent += (size_t)w;
         }
-        if (two[1].revents & LB_POLLIN) {
+        if (two[1].revents & POLLIN) {
             lc_sysret r = lc_kernel_read_bytes((int32_t)server, buf, sizeof(buf));
             if (r <= 0)
                 break;
@@ -744,7 +746,7 @@ static int unit_relay(void) {
     int32_t status = 0;
     if (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == pid)
         put((status & 0x7f) == SIGKILL ? "ended by SIGKILL, and by nothing before it\n"
-                                       : (status & 0x7f) == LB_SIGSYS ? "ended by its filter\n" : "ended otherwise\n");
+                                       : (status & 0x7f) == LC_SIGSYS ? "ended by its filter\n" : "ended otherwise\n");
     return 0;
 }
 
@@ -1019,7 +1021,7 @@ static void unit_report_sealed(int argc, char **argv) {
     put("\n");
 
     lc_sysret fd = lc_kernel_open_file("/proc/self/exe", O_RDONLY | O_CLOEXEC, 0);
-    lc_sysret seals = fd >= 0 ? lb_sys_fcntl((int32_t)fd, LB_F_GET_SEALS, 0) : -1;
+    lc_sysret seals = fd >= 0 ? lc_kernel_fcntl((int32_t)fd, F_GET_SEALS, 0) : -1;
     if (fd >= 0)
         lc_kernel_close_file((int32_t)fd);
     /* the seals as the kernel numbers them, for the case to compare with what it expects:
@@ -1031,8 +1033,8 @@ static void unit_report_sealed(int argc, char **argv) {
         put("none");
     put("\n");
 
-    struct lb_statfs fs;
-    put(lb_sys_statfs("/proc/self/exe", &fs) >= 0 && (fs.f_flags & LB_ST_RDONLY) ? "mount read-only\n" : "mount writable\n");
+    lc_statfs fs;
+    put(lc_kernel_statfs("/proc/self/exe", &fs) >= 0 && (fs.flags & ST_RDONLY) ? "mount read-only\n" : "mount writable\n");
     put(runs_sealed() ? "sealed yes\n" : "sealed no\n");
 
     static char name[64];
@@ -1111,8 +1113,8 @@ static int64_t unit_tar_read(void *from, void *data, size_t len) {
             (void)lc_kernel_get_process_id();
         int open = 0;
         for (int32_t fd = 0; fd < 1024; fd++) {
-            struct lb_statx st;
-            if (lb_sys_statx(fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE, &st) == 0)
+            lc_file_info st;
+            if (!lc_file_stat_fd(fd, &st).error)
                 open++;
         }
         if (open != 3)
@@ -1941,10 +1943,10 @@ int main(int argc, char **argv, char **envp) {
         int32_t status;
         put(lc_kernel_wait_for_child(link.pid, &status, WNOHANG) == -10 /* ECHILD */ ? "not the command's child\n"
                                                                                    : "the command's child\n");
-        (void)lb_sys_pidfd_send_signal(link.pidfd, SIGKILL, NULL, 0);
-        struct lb_pollfd one = { .fd = link.pidfd, .events = LB_POLLIN, .revents = 0 };
+        (void)lc_kernel_pidfd_send_signal(link.pidfd, SIGKILL, NULL, 0);
+        lc_pollfd one = { .fd = link.pidfd, .events = POLLIN, .revents = 0 };
         lc_timespec limit = { .seconds = 5, .nanoseconds = 0 };
-        put(lb_sys_ppoll(&one, 1, &limit) == 1 ? "ended, as its pidfd says\n" : "not ended\n");
+        put(lc_kernel_ppoll(&one, 1, &limit, NULL, 0) == 1 ? "ended, as its pidfd says\n" : "not ended\n");
         /* not reaped while the command holds the control pipe: the pid is still init's */
         char path[64], stat[256];
         if (proc_pid_path(path, sizeof(path), link.pid, "/stat") && read_file(path, stat, sizeof(stat)) > 0) {
@@ -1981,7 +1983,7 @@ int main(int argc, char **argv, char **envp) {
         int seconds = 0;
         if (!parse_seconds(argv[3], &seconds))
             die("unit: stop <pid> <seconds>");
-        lc_sysret pidfd = lb_sys_pidfd_open(number_arg(argv[2]), 0);
+        lc_sysret pidfd = lc_kernel_pidfd_open(number_arg(argv[2]), 0);
         if (pidfd < 0)
             die2("unit: no process ", argv[2]);
         put(ask_init_to_stop((int32_t)pidfd, seconds) ? "asked\n" : "gone\n");
@@ -2045,8 +2047,8 @@ int main(int argc, char **argv, char **envp) {
             die2("unit: not a duration: ", argv[3]);
         int64_t deadline = limited ? monotonic_ms() + limit_ms : 0;
         char **command_argv = argv + (limited ? 5 : 4);
-        struct lb_termios modes;
-        bool restore = lc_kernel_device_control(STDIN, LB_TCGETS, &modes) >= 0;
+        lc_termios modes;
+        bool restore = lc_kernel_device_control(STDIN, TCGETS, &modes) >= 0;
         int32_t signal_fd = hold_relay_signals();
         if (signal_fd < 0)
             die("unit: cannot hold signals back");
@@ -2087,7 +2089,7 @@ int main(int argc, char **argv, char **envp) {
             lc_sysret clone = readonly_clone();
             if (clone < 0)
                 die("unit: no read-only clone of the binary");
-            lb_sys_execveat((int32_t)clone, "", argv, envp, LB_AT_EMPTY_PATH);
+            lc_kernel_execveat((int32_t)clone, "", argv, envp, AT_EMPTY_PATH);
             die("unit: the read-only clone could not be executed");
         }
         unit_report_sealed(argc, argv);

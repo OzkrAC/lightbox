@@ -246,7 +246,7 @@ bool random_hex(char *out, size_t bytes) {
     static const char hex[] = "0123456789abcdef";
     uint8_t drawn[32];
     out[0] = '\0';
-    if (bytes > sizeof(drawn) || lb_sys_getrandom(drawn, bytes, 0) != (lc_sysret)bytes)
+    if (bytes > sizeof(drawn) || lc_kernel_get_random(drawn, bytes, 0) != (lc_sysret)bytes)
         return false;
     for (size_t i = 0; i < bytes; i++) {
         out[2 * i] = hex[drawn[i] >> 4];
@@ -315,7 +315,7 @@ static int sync_parent_dir(const char *path) {
     if (dirfd < 0)
         return -1;
 
-    lc_sysret rc = lb_sys_fsync((int32_t)dirfd);
+    lc_sysret rc = lc_kernel_sync_file((int32_t)dirfd);
     lc_kernel_close_file((int32_t)dirfd);
     return (rc < 0) ? -1 : 0;
 }
@@ -425,14 +425,14 @@ static int write_file_replacing(const char *path, const char *data, int32_t mode
         off += (size_t)n;
     }
 
-    if (durable && lb_sys_fsync((int32_t)fd) < 0) {
+    if (durable && lc_kernel_sync_file((int32_t)fd) < 0) {
         lc_kernel_close_file((int32_t)fd);
         lc_kernel_unlinkat(AT_FDCWD, tmp, 0);
         return -1;
     }
     lc_kernel_close_file((int32_t)fd);
 
-    if (lb_sys_renameat(AT_FDCWD, tmp, AT_FDCWD, path) < 0) {
+    if (lc_kernel_renameat2(AT_FDCWD, tmp, AT_FDCWD, path, 0) < 0) {
         lc_kernel_unlinkat(AT_FDCWD, tmp, 0);
         return -1;
     }
@@ -452,7 +452,7 @@ int write_file_volatile(const char *path, const char *data) {
 
 int remove_file_durably(const char *path) {
     lc_sysret rc = lc_kernel_unlinkat(AT_FDCWD, path, 0);
-    if (rc < 0 && rc != -LB_ENOENT)
+    if (rc < 0 && rc != -LC_ERR_NOENT)
         return -1;
     return sync_parent_dir(path);
 }
@@ -465,12 +465,12 @@ static lc_sysret open_dir_in_root(const char *root, const char *dir, bool make) 
     if (make)
         lc_kernel_mkdirat((int32_t)rootfd, dir, 0755);      /* a link of that name stays what it is */
 
-    struct lb_open_how how = {
+    lc_open_how how = {
         .flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
         .mode = 0,
-        .resolve = LB_RESOLVE_IN_ROOT,
+        .resolve = RESOLVE_IN_ROOT,
     };
-    lc_sysret dirfd = lb_sys_openat2((int32_t)rootfd, dir, &how);
+    lc_sysret dirfd = lc_kernel_openat2((int32_t)rootfd, dir, &how, sizeof(how));
     lc_kernel_close_file((int32_t)rootfd);
     return dirfd;
 }
@@ -492,15 +492,15 @@ int write_file_in_root(const char *root, const char *dir, const char *name,
 
     lc_kernel_unlinkat((int32_t)dirfd, tmp, 0);
     lc_sysret fd = lc_kernel_open_file_at((int32_t)dirfd, tmp,
-                                          O_WRONLY | O_CREAT | LB_O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+                                          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
     int result = -1;
     if (fd >= 0) {
         size_t len = lc_string_length(data);
         bool written = lc_kernel_write_all((int32_t)fd, data, len) == (lc_sysret)len &&
-                       lb_sys_fsync((int32_t)fd) >= 0;
+                       lc_kernel_sync_file((int32_t)fd) >= 0;
         lc_kernel_close_file((int32_t)fd);
-        if (written && lb_sys_renameat((int32_t)dirfd, tmp, (int32_t)dirfd, name) >= 0 &&
-            lb_sys_fsync((int32_t)dirfd) >= 0)
+        if (written && lc_kernel_renameat2((int32_t)dirfd, tmp, (int32_t)dirfd, name, 0) >= 0 &&
+            lc_kernel_sync_file((int32_t)dirfd) >= 0)
             result = 0;
         else
             lc_kernel_unlinkat((int32_t)dirfd, tmp, 0);
@@ -512,7 +512,7 @@ int write_file_in_root(const char *root, const char *dir, const char *name,
 int read_file_in_root(const char *root, const char *dir, const char *name, char *buf, size_t bufsz) {
     buf[0] = '\0';
     lc_sysret dirfd = open_dir_in_root(root, dir, false);
-    if (dirfd == -LB_ENOENT)
+    if (dirfd == -LC_ERR_NOENT)
         return 0;
     if (dirfd < 0)
         return -1;
@@ -520,15 +520,15 @@ int read_file_in_root(const char *root, const char *dir, const char *name, char 
     lc_sysret fd = lc_kernel_open_file_at((int32_t)dirfd, name,
                                           O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
     lc_kernel_close_file((int32_t)dirfd);
-    if (fd == -LB_ENOENT)
+    if (fd == -LC_ERR_NOENT)
         return 0;
     if (fd < 0)
         return -1;
 
-    struct lb_statx stx;
+    lc_file_info stx;
     lc_sysret n = -1;
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE, &stx) >= 0 &&
-        (stx.stx_mode & LB_S_IFMT) == LB_S_IFREG)
+    if (!lc_file_stat_fd((int32_t)fd, &stx).error &&
+        stx.type == LC_DT_REG)
         n = lc_kernel_read_all((int32_t)fd, buf, bufsz);
     lc_kernel_close_file((int32_t)fd);
     if (n < 0 || (size_t)n >= bufsz) {
@@ -582,7 +582,7 @@ int dir_is_empty(const char *path) {
  * where faccessat2 is not, so that doctor can say which kernel it is on. */
 static lc_sysret access_path(const char *path, int32_t mode) {
     lc_sysret rc = lc_kernel_faccessat2(AT_FDCWD, path, mode, 0);
-    if (rc == -LB_ENOSYS)
+    if (rc == -LC_ERR_NOSYS)
         rc = lb_sys_faccessat(AT_FDCWD, path, mode);
     return rc;
 }
@@ -645,7 +645,7 @@ int wait_child(int32_t pid, int32_t *status) {
         lc_sysret got = lc_kernel_wait_for_child(pid, status, 0);
         if (got == pid)
             return 0;
-        if (got != -LB_EINTR)
+        if (got != -LC_ERR_INTR)
             return -1;
     }
 }
@@ -670,17 +670,17 @@ int close_all_fds_but(int32_t a, int32_t b, int32_t c) {
         return -1;
     uint32_t from = 0;
     for (int i = 0; i < 3; i++) {
-        if ((uint32_t)keep[i] > from && lb_sys_close_range(from, (uint32_t)keep[i] - 1, 0) < 0)
+        if ((uint32_t)keep[i] > from && lc_kernel_close_range(from, (uint32_t)keep[i] - 1, 0) < 0)
             return -1;
         from = (uint32_t)keep[i] + 1;
     }
-    return lb_sys_close_range(from, ~0U, 0) < 0 ? -1 : 0;
+    return lc_kernel_close_range(from, ~0U, 0) < 0 ? -1 : 0;
 }
 
 static lc_sysret read_retry(int32_t fd, void *buf, size_t len) {
     for (;;) {
         lc_sysret n = lc_kernel_read_bytes(fd, buf, len);
-        if (n != -LB_EINTR)
+        if (n != -LC_ERR_INTR)
             return n;
     }
 }
@@ -911,7 +911,7 @@ int make_dirs(const char *path) {
         char after = buf[i];
         buf[i] = '\0';
         lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, buf, 0755);
-        if (rc < 0 && rc != -LB_EEXIST) {
+        if (rc < 0 && rc != -LC_ERR_EXIST) {
             report_failure("cannot make directory: ", buf, " (errno ", (int)-rc);
             return -1;
         }
@@ -930,19 +930,20 @@ int make_dirs(const char *path) {
  * the failing step and its errno have been reported.
  */
 int loopback_up(void) {
-    lc_sysret fd = lb_sys_socket(LB_AF_INET, LB_SOCK_DGRAM, 0);
-    if (fd < 0) {
-        report_failure("cannot bring up ", "lo", ": no socket (errno ", (int)-fd);
+    lc_result made = lc_socket_open(LC_AF_INET, LC_SOCK_DGRAM, 0);
+    if (made.error) {
+        report_failure("cannot bring up ", "lo", ": no socket (errno ", made.error);
         return -1;
     }
+    int32_t fd = (int32_t)made.value;
 
-    struct lb_ifreq_flags ifr = { .name = "lo" };
-    lc_sysret rc = lc_kernel_device_control((int32_t)fd, LB_SIOCGIFFLAGS, &ifr);
+    lc_ifreq ifr = { .name = "lo" };
+    lc_sysret rc = lc_kernel_device_control(fd, SIOCGIFFLAGS, &ifr);
     if (rc >= 0) {
-        ifr.flags |= LB_IFF_UP;
-        rc = lc_kernel_device_control((int32_t)fd, LB_SIOCSIFFLAGS, &ifr);
+        ifr.flags |= IFF_UP;
+        rc = lc_kernel_device_control(fd, SIOCSIFFLAGS, &ifr);
     }
-    lc_kernel_close_file((int32_t)fd);
+    lc_kernel_close_file(fd);
 
     if (rc < 0) {
         report_failure("cannot bring up ", "lo", " (errno ", (int)-rc);
@@ -955,7 +956,7 @@ int loopback_up(void) {
 
 /* What a mount carries that a change of its flags would drop unless the call
  * names it again. In f_flags of statfs these have the bits mount(2) takes. */
-#define MOUNT_KEPT_FLAGS (LB_ST_RDONLY | LB_ST_NOSUID | LB_ST_NODEV | LB_ST_NOEXEC)
+#define MOUNT_KEPT_FLAGS (ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC)
 
 /*
  * mount(2), checked: 0, or -1 once the target and the errno have been
@@ -975,14 +976,14 @@ int do_mount(const char *source, const char *target,
     lc_sysret rc = 0;
 
     if ((flags & MS_REMOUNT) && (flags & MS_BIND)) {
-        struct lb_statfs now;
-        rc = lb_sys_statfs(target, &now);
+        lc_statfs now;
+        rc = lc_kernel_statfs(target, &now);
         if (rc >= 0)
-            flags |= (uint64_t)now.f_flags & MOUNT_KEPT_FLAGS;
-        if (rc >= 0 && !(flags & (LB_MS_NOATIME | LB_MS_RELATIME | LB_MS_STRICTATIME))) {
-            uint64_t f = (uint64_t)now.f_flags;
-            flags |= (f & LB_ST_NOATIME) ? LB_MS_NOATIME : (f & LB_ST_RELATIME) ? LB_MS_RELATIME : LB_MS_STRICTATIME;
-            flags |= (f & LB_ST_NODIRATIME) ? LB_MS_NODIRATIME : 0;
+            flags |= (uint64_t)now.flags & MOUNT_KEPT_FLAGS;
+        if (rc >= 0 && !(flags & (MS_NOATIME | MS_RELATIME | MS_STRICTATIME))) {
+            uint64_t f = (uint64_t)now.flags;
+            flags |= (f & ST_NOATIME) ? MS_NOATIME : (f & ST_RELATIME) ? MS_RELATIME : MS_STRICTATIME;
+            flags |= (f & ST_NODIRATIME) ? MS_NODIRATIME : 0;
         }
     }
     if (rc >= 0)
@@ -1004,7 +1005,7 @@ void require_mount(const char *source, const char *target,
 
 bool bpf_call_missing(void) {
     /* given no program, refused whoever asks; ENOSYS where there is no call */
-    return lb_sys_bpf(LB_BPF_PROG_LOAD, NULL, 0) == -LB_ENOSYS;
+    return lc_kernel_bpf(LB_BPF_PROG_LOAD, NULL, 0) == -LC_ERR_NOSYS;
 }
 
 lc_sysret device_program_load(const struct lb_dev_row *extra, size_t nextra, char *log, uint32_t log_size) {
@@ -1013,21 +1014,21 @@ lc_sysret device_program_load(const struct lb_dev_row *extra, size_t nextra, cha
         log[0] = '\0';
     size_t len = lb_devices_build_with(prog, extra, nextra);
     if (len == 0 || len != LB_DEV_PROG_LEN_FOR(nextra))
-        return -LB_EINVAL;
+        return -LC_ERR_INVAL;
     /* It calls no helper of the kernel's, which is all a license decides. */
-    struct lb_bpf_prog_load load = {
-        .prog_type = LB_BPF_PROG_TYPE_CGROUP_DEVICE,
-        .insn_cnt = (uint32_t)len,
-        .insns = (uint64_t)(uintptr_t)prog,
-        .license = (uint64_t)(uintptr_t)"",
-        .prog_name = "lightbox_dev",
+    lc_bpf_prog_load load = {
+        .program_type = LB_BPF_PROG_TYPE_CGROUP_DEVICE,
+        .instruction_count = (uint32_t)len,
+        .instructions = (const lc_bpf_insn *)(const void *)prog,
+        .license = "",
+        .name = "lightbox_dev",
     };
-    lc_sysret fd = lb_sys_bpf(LB_BPF_PROG_LOAD, &load, sizeof(load));
-    if (fd < 0 && fd != -LB_EPERM && log && log_size > 1) {
+    lc_sysret fd = lc_kernel_bpf(LB_BPF_PROG_LOAD, &load, sizeof(load));
+    if (fd < 0 && fd != -LC_ERR_PERM && log && log_size > 1) {
         load.log_level = 1;
         load.log_size = log_size;
-        load.log_buf = (uint64_t)(uintptr_t)log;
-        lc_sysret again = lb_sys_bpf(LB_BPF_PROG_LOAD, &load, sizeof(load));
+        load.log_buffer = log;
+        lc_sysret again = lc_kernel_bpf(LB_BPF_PROG_LOAD, &load, sizeof(load));
         if (again >= 0)
             lc_kernel_close_file((int32_t)again);
         log[log_size - 1] = '\0';

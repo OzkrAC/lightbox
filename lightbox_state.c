@@ -134,24 +134,24 @@ static int report_run_dir(const char *what, const char *path) {
  */
 int container_run_dir_make(const char *name) {
     lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, cfg_global.run_dir, MODE_PRIVATE_DIR);
-    if (rc == -LB_ENOENT) {
+    if (rc == -LC_ERR_NOENT) {
         /* its parents are missing as well */
         if (make_dirs(cfg_global.run_dir) != 0)
             return -1;
         (void)lc_kernel_fchmodat(AT_FDCWD, cfg_global.run_dir, MODE_PRIVATE_DIR, 0);
-    } else if (rc < 0 && rc != -LB_EEXIST) {
+    } else if (rc < 0 && rc != -LC_ERR_EXIST) {
         return report_run_dir("cannot make the directory for runtime records: ", cfg_global.run_dir);
     }
 
     char dir[MAX_PATH];
     container_run_path(dir, name);
     rc = lc_kernel_mkdirat(AT_FDCWD, dir, MODE_PRIVATE_DIR);
-    if (rc < 0 && rc != -LB_EEXIST)
+    if (rc < 0 && rc != -LC_ERR_EXIST)
         return report_run_dir("cannot make the directory for the container's runtime records: ", dir);
 
-    struct lb_statx stx;
-    if (lb_sys_statx(AT_FDCWD, dir, AT_SYMLINK_NOFOLLOW, LB_STATX_TYPE, &stx) < 0 ||
-        (stx.stx_mode & LB_S_IFMT) != LB_S_IFDIR)
+    lc_file_info stx;
+    if (lc_file_stat_at(AT_FDCWD, dir, AT_SYMLINK_NOFOLLOW, &stx).error ||
+        stx.type != LC_DT_DIR)
         return report_run_dir("not a directory: ", dir);
     return 0;
 }
@@ -308,7 +308,7 @@ container_liveness container_probe(const char *name) {
         return CONTAINER_NO_RECORD;
 
     lc_sysret sig = lc_kernel_send_signal(pid, 0);
-    if (sig == -LB_ESRCH)
+    if (sig == -LC_ERR_SRCH)
         return CONTAINER_DEAD;
     bool may_look = (sig == 0);
 
@@ -327,7 +327,7 @@ container_liveness container_probe(const char *name) {
         return CONTAINER_RUNNING;   /* cannot look; the start time matched */
 
     lc_sysret n1 = lc_kernel_readlinkat(AT_FDCWD, proc_path, pid_ns, sizeof(pid_ns) - 1);
-    if (n1 == -LB_ENOENT || n1 == -LB_ESRCH)
+    if (n1 == -LC_ERR_NOENT || n1 == -LC_ERR_SRCH)
         return CONTAINER_DEAD;
     lc_sysret n2 = lc_kernel_readlinkat(AT_FDCWD, "/proc/1/ns/pid", init_ns, sizeof(init_ns) - 1);
     if (n1 <= 0 || n2 <= 0)
@@ -374,15 +374,15 @@ static lc_sysret lock_directory(const char *path, bool shared, bool wait, const 
     if (fd < 0)
         return fd;
 
-    int32_t kind = shared ? LB_LOCK_SH : LB_LOCK_EX;
-    lc_sysret rc = lb_sys_flock((int32_t)fd, kind | LB_LOCK_NB);
-    if (rc == -LB_EAGAIN && wait) {
+    int32_t kind = shared ? LOCK_SH : LOCK_EX;
+    lc_sysret rc = lc_kernel_flock((int32_t)fd, kind | LOCK_NB);
+    if (rc == -LC_ERR_AGAIN && wait) {
         print_str(STDERR, "Waiting for another lightbox command to finish with ");
         print_str(STDERR, whose);
         print_str(STDERR, "...\n");
         do {
-            rc = lb_sys_flock((int32_t)fd, kind);
-        } while (rc == -LB_EINTR);
+            rc = lc_kernel_flock((int32_t)fd, kind);
+        } while (rc == -LC_ERR_INTR);
     }
     if (rc < 0) {
         lc_kernel_close_file((int32_t)fd);
@@ -394,12 +394,12 @@ static lc_sysret lock_directory(const char *path, bool shared, bool wait, const 
 /* Is the directory a descriptor is open on still the one at this path? rm
  * removes a container while others may wait for its lock. */
 static bool still_at(int32_t fd, const char *path) {
-    struct lb_statx held, there;
-    if (lb_sys_statx(fd, "", LB_AT_EMPTY_PATH, LB_STATX_INO, &held) < 0 ||
-        lb_sys_statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, LB_STATX_INO, &there) < 0)
+    lc_file_info held, there;
+    if (lc_file_stat_fd(fd, &held).error ||
+        lc_file_stat_at(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, &there).error)
         return false;
-    return held.stx_ino == there.stx_ino && held.stx_dev_major == there.stx_dev_major &&
-           held.stx_dev_minor == there.stx_dev_minor;
+    return held.inode == there.inode && held.dev_major == there.dev_major &&
+           held.dev_minor == there.dev_minor;
 }
 
 void container_lock(const char *name) {
@@ -413,7 +413,7 @@ void container_lock(const char *name) {
         die2("Error: not the name of a container: ", name);
 
     lc_sysret fd = lock_directory(dir, false, true, whose);
-    if (fd == -LB_ENOENT || (fd >= 0 && !still_at((int32_t)fd, dir)))
+    if (fd == -LC_ERR_NOENT || (fd >= 0 && !still_at((int32_t)fd, dir)))
         die2("Error: container does not exist: ", name);
     if (fd < 0)
         die2("Error: cannot lock container ", name);
@@ -430,7 +430,7 @@ static bool store_held;
 int32_t store_lock(void) {
     lc_sysret fd = lock_directory(cfg_global.container_dir, false, true, "the container store");
     /* a store that is not there yet is locked by nobody; what needs it says so itself */
-    if (fd < 0 && fd != -LB_ENOENT)
+    if (fd < 0 && fd != -LC_ERR_NOENT)
         die2("Error: cannot lock ", cfg_global.container_dir);
     store_held = store_held || fd >= 0;
     return fd < 0 ? -1 : (int32_t)fd;
@@ -455,7 +455,7 @@ int32_t container_lock_try(const char *name) {
 }
 
 void require_root(const char *command) {
-    if (lb_sys_geteuid() == 0)
+    if (lc_kernel_geteuid() == 0)
         return;
     print_str(STDERR, "Error: lightbox ");
     print_str(STDERR, command);
@@ -476,10 +476,10 @@ void require_root(const char *command) {
 #define DIRENT_DIR     4    /* DT_DIR */
 
 static bool entry_is_directory(int32_t dirfd, const char *entry) {
-    struct lb_statx stx;
-    if (lb_sys_statx(dirfd, entry, AT_SYMLINK_NOFOLLOW, LB_STATX_TYPE, &stx) < 0)
+    lc_file_info stx;
+    if (lc_file_stat_at(dirfd, entry, AT_SYMLINK_NOFOLLOW, &stx).error)
         return false;
-    return (stx.stx_mode & LB_S_IFMT) == LB_S_IFDIR;
+    return stx.type == LC_DT_DIR;
 }
 
 static bool name_before(const char *a, const char *b) {

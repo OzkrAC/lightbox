@@ -43,17 +43,17 @@ static void req_begin(struct rtnl_req *r, uint16_t type, uint16_t flags, const v
     r->len = 0;
     r->depth = 0;
     r->cut = false;
-    struct lb_nlmsghdr h = { .type = type, .flags = (uint16_t)(LB_NLM_F_REQUEST | flags) };
+    lc_nlmsghdr h = { .type = type, .flags = (uint16_t)(NLM_F_REQUEST | flags) };
     req_raw(r, &h, sizeof(h));
     req_raw(r, head, head_len);
 }
 
 static void req_attr(struct rtnl_req *r, uint16_t type, const void *data, uint32_t len) {
-    if (len > 0xffffu - sizeof(struct lb_rtattr)) {
+    if (len > 0xffffu - sizeof(lc_rtattr)) {
         r->cut = true;
         return;
     }
-    struct lb_rtattr a = { .len = (uint16_t)(sizeof(a) + len), .type = type };
+    lc_rtattr a = { .length = (uint16_t)(sizeof(a) + len), .type = type };
     req_raw(r, &a, sizeof(a));
     req_raw(r, data, len);
 }
@@ -88,7 +88,7 @@ static void req_nest(struct rtnl_req *r, uint16_t type) {
         return;
     }
     r->nest[r->depth++] = r->len;
-    struct lb_rtattr a = { .len = 0, .type = type };
+    lc_rtattr a = { .length = 0, .type = type };
     req_raw(r, &a, sizeof(a));
 }
 
@@ -120,45 +120,45 @@ static uint32_t reply_words[RTNL_REPLY_MAX / 4];
  */
 static int rtnl_talk(rtnl *nl, struct rtnl_req *r, rtnl_reader read, void *ctx) {
     if (r->cut || r->depth != 0)
-        return -LB_EINVAL;
-    struct lb_nlmsghdr h;
+        return -LC_ERR_INVAL;
+    lc_nlmsghdr h;
     lc_bytes_copy(&h, req_bytes(r), sizeof(h));
-    h.len = r->len;
-    h.seq = ++nl->seq;
+    h.length = r->len;
+    h.sequence = ++nl->seq;
     lc_bytes_copy(req_bytes(r), &h, sizeof(h));
-    bool one_answer = !(h.flags & LB_NLM_F_ACK) && (h.flags & LB_NLM_F_DUMP) != LB_NLM_F_DUMP;
+    bool one_answer = !(h.flags & NLM_F_ACK) && (h.flags & NLM_F_DUMP) != NLM_F_DUMP;
 
-    struct lb_sockaddr_nl kernel = { .family = LB_AF_NETLINK };
-    lc_sysret sent;
+    lc_sockaddr_nl kernel = { .family = LC_AF_NETLINK };
+    lc_result sent;
     do
-        sent = lb_sys_sendto(nl->fd, r->words, r->len, 0, &kernel, sizeof(kernel));
-    while (sent == -LB_EINTR);
-    if (sent < 0)
-        return (int)sent;
+        sent = lc_socket_send_to_sockaddr(nl->fd, r->words, r->len, 0, &kernel, sizeof(kernel));
+    while (sent.error == LC_ERR_INTR);
+    if (sent.error)
+        return -sent.error;
 
     const uint8_t *reply = (const uint8_t *)reply_words;
     int result = 0;
     for (;;) {
-        lc_sysret got;
+        lc_result got;
         do
-            got = lb_sys_recvfrom(nl->fd, reply_words, sizeof(reply_words), 0);
-        while (got == -LB_EINTR);
-        if (got < 0)
-            return (int)got;
-        if (got == 0)
-            return -LB_EINVAL;
-        uint32_t end = (uint32_t)got, at = 0;
-        while (end - at >= sizeof(struct lb_nlmsghdr)) {
-            struct lb_nlmsghdr m;
+            got = lc_socket_receive_from_sockaddr(nl->fd, reply_words, sizeof(reply_words), 0, NULL, NULL);
+        while (got.error == LC_ERR_INTR);
+        if (got.error)
+            return -got.error;
+        if (got.value == 0)
+            return -LC_ERR_INVAL;
+        uint32_t end = (uint32_t)got.value, at = 0;
+        while (end - at >= sizeof(lc_nlmsghdr)) {
+            lc_nlmsghdr m;
             lc_bytes_copy(&m, reply + at, sizeof(m));
-            if (m.len < sizeof(m) || m.len > end - at)
-                return -LB_EINVAL;      /* an answer cut short */
+            if (m.length < sizeof(m) || m.length > end - at)
+                return -LC_ERR_INVAL;      /* an answer cut short */
             const uint8_t *payload = reply + at + sizeof(m);
-            uint32_t len = m.len - (uint32_t)sizeof(m);
-            at = align4(m.len) > end - at ? end : at + align4(m.len);
-            if (m.seq != h.seq)
+            uint32_t len = m.length - (uint32_t)sizeof(m);
+            at = align4(m.length) > end - at ? end : at + align4(m.length);
+            if (m.sequence != h.sequence)
                 continue;
-            if (m.type == LB_NLMSG_ERROR || m.type == LB_NLMSG_DONE) {
+            if (m.type == NLMSG_ERROR || m.type == NLMSG_DONE) {
                 int32_t err = 0;
                 if (len >= sizeof(err))
                     lc_bytes_copy(&err, payload, sizeof(err));
@@ -166,7 +166,7 @@ static int rtnl_talk(rtnl *nl, struct rtnl_req *r, rtnl_reader read, void *ctx) 
             }
             if (read && result == 0)
                 result = read(m.type, payload, len, ctx);
-            if (one_answer && !(m.flags & LB_NLM_F_MULTI))
+            if (one_answer && !(m.flags & NLM_F_MULTI))
                 return result;
         }
     }
@@ -176,18 +176,18 @@ static int rtnl_talk(rtnl *nl, struct rtnl_req *r, rtnl_reader read, void *ctx) 
  * its length in *alen; NULL when there is none. */
 static const uint8_t *attr_find(const uint8_t *attrs, uint32_t len, uint16_t type, uint32_t *alen) {
     uint32_t at = 0;
-    while (len - at >= sizeof(struct lb_rtattr)) {
-        struct lb_rtattr a;
+    while (len - at >= sizeof(lc_rtattr)) {
+        lc_rtattr a;
         lc_bytes_copy(&a, attrs + at, sizeof(a));
-        if (a.len < sizeof(a) || a.len > len - at)
+        if (a.length < sizeof(a) || a.length > len - at)
             return NULL;
         if ((a.type & 0x3fffu) == type) {      /* without the nested and byte-order bits */
-            *alen = a.len - (uint32_t)sizeof(a);
+            *alen = a.length - (uint32_t)sizeof(a);
             return attrs + at + sizeof(a);
         }
-        if (align4(a.len) > len - at)
+        if (align4(a.length) > len - at)
             return NULL;
-        at += align4(a.len);
+        at += align4(a.length);
     }
     return NULL;
 }
@@ -220,10 +220,10 @@ static bool attr_u32(const uint8_t *attrs, uint32_t len, uint16_t type, uint32_t
 /* ─── Interfaces ────────────────────────────────────────────────────────── */
 
 int rtnl_open(rtnl *nl) {
-    lc_sysret fd = lb_sys_socket(LB_AF_NETLINK, LB_SOCK_RAW | LB_SOCK_CLOEXEC, LB_NETLINK_ROUTE);
-    nl->fd = fd < 0 ? -1 : (int32_t)fd;
+    lc_result made = lc_socket_open(LC_AF_NETLINK, LC_SOCK_RAW, NETLINK_ROUTE);
+    nl->fd = made.error ? -1 : (int32_t)made.value;
     nl->seq = 0;
-    return fd < 0 ? (int)fd : 0;
+    return made.error ? -made.error : 0;
 }
 
 void rtnl_close(rtnl *nl) {
@@ -235,10 +235,10 @@ void rtnl_close(rtnl *nl) {
 /* A request about one interface: by its name, or with NULL by its index. */
 static void link_request(struct rtnl_req *r, uint16_t type, uint16_t flags, const char *ifname, int index,
                          uint32_t up) {
-    struct lb_ifinfomsg ifi = { .index = index, .flags = up, .change = up };
+    lc_ifinfomsg ifi = { .index = index, .flags = up, .change = up };
     req_begin(r, type, flags, &ifi, sizeof(ifi));
     if (ifname)
-        req_string(r, LB_IFLA_IFNAME, ifname);
+        req_string(r, IFLA_IFNAME, ifname);
 }
 
 struct link_found {
@@ -251,54 +251,54 @@ struct link_found {
 
 static int read_link(uint16_t type, const uint8_t *payload, uint32_t len, void *ctx) {
     struct link_found *f = ctx;
-    struct lb_ifinfomsg ifi;
-    if (type != LB_RTM_NEWLINK || len < sizeof(ifi))
-        return -LB_EINVAL;
+    lc_ifinfomsg ifi;
+    if (type != RTM_NEWLINK || len < sizeof(ifi))
+        return -LC_ERR_INVAL;
     lc_bytes_copy(&ifi, payload, sizeof(ifi));
     const uint8_t *attrs = payload + align4(sizeof(ifi));
     uint32_t alen = len - align4(sizeof(ifi));
-    if (f->alias && !attr_text(attrs, alen, LB_IFLA_IFALIAS, f->alias, f->alias_max))
+    if (f->alias && !attr_text(attrs, alen, IFLA_IFALIAS, f->alias, f->alias_max))
         f->alias[0] = '\0';
-    if (f->name && !attr_text(attrs, alen, LB_IFLA_IFNAME, f->name, f->name_max))
-        return -LB_EINVAL;
+    if (f->name && !attr_text(attrs, alen, IFLA_IFNAME, f->name, f->name_max))
+        return -LC_ERR_INVAL;
     f->index = ifi.index;
     return 0;
 }
 
 int rtnl_link_get(rtnl *nl, const char *ifname, char *alias, size_t alias_max) {
     struct rtnl_req r;
-    link_request(&r, LB_RTM_GETLINK, 0, ifname, 0, 0);
+    link_request(&r, RTM_GETLINK, 0, ifname, 0, 0);
     struct link_found f = { .index = 0, .alias = alias_max ? alias : NULL, .alias_max = alias_max };
     if (f.alias)
         f.alias[0] = '\0';
     int rc = rtnl_talk(nl, &r, read_link, &f);
     if (rc < 0)
         return rc;
-    return f.index > 0 ? f.index : -LB_ENODEV;
+    return f.index > 0 ? f.index : -LC_ERR_NODEV;
 }
 
 int rtnl_link_name(rtnl *nl, int index, char out[IFNAME_TEXT_MAX]) {
     struct rtnl_req r;
-    link_request(&r, LB_RTM_GETLINK, 0, NULL, index, 0);
+    link_request(&r, RTM_GETLINK, 0, NULL, index, 0);
     struct link_found f = { .index = 0, .name = out, .name_max = IFNAME_TEXT_MAX };
     int rc = rtnl_talk(nl, &r, read_link, &f);
-    return rc < 0 ? rc : f.index > 0 ? 0 : -LB_ENODEV;
+    return rc < 0 ? rc : f.index > 0 ? 0 : -LC_ERR_NODEV;
 }
 
-static const uint16_t CREATE_NEW = LB_NLM_F_ACK | LB_NLM_F_CREATE | LB_NLM_F_EXCL;
+static const uint16_t CREATE_NEW = NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
 
 /* ip link add <ifname> type veth peer name <peer> netns <pid> */
 int rtnl_veth_add(rtnl *nl, const char *ifname, const char *peer, int peer_pid) {
     struct rtnl_req r;
-    link_request(&r, LB_RTM_NEWLINK, CREATE_NEW, ifname, 0, 0);
-    req_nest(&r, LB_IFLA_LINKINFO);
-    req_string(&r, LB_IFLA_INFO_KIND, "veth");
-    req_nest(&r, LB_IFLA_INFO_DATA);
-    req_nest(&r, LB_VETH_INFO_PEER);
-    struct lb_ifinfomsg peer_ifi = { .index = 0 };    /* the peer's own header, then its attributes */
+    link_request(&r, RTM_NEWLINK, CREATE_NEW, ifname, 0, 0);
+    req_nest(&r, IFLA_LINKINFO);
+    req_string(&r, IFLA_INFO_KIND, "veth");
+    req_nest(&r, IFLA_INFO_DATA);
+    req_nest(&r, VETH_INFO_PEER);
+    lc_ifinfomsg peer_ifi = { .index = 0 };    /* the peer's own header, then its attributes */
     req_raw(&r, &peer_ifi, sizeof(peer_ifi));
-    req_string(&r, LB_IFLA_IFNAME, peer);
-    req_u32(&r, LB_IFLA_NET_NS_PID, (uint32_t)peer_pid);
+    req_string(&r, IFLA_IFNAME, peer);
+    req_u32(&r, IFLA_NET_NS_PID, (uint32_t)peer_pid);
     req_nest_end(&r);
     req_nest_end(&r);
     req_nest_end(&r);
@@ -308,9 +308,9 @@ int rtnl_veth_add(rtnl *nl, const char *ifname, const char *peer, int peer_pid) 
 /* ip link add name <ifname> type bridge */
 int rtnl_bridge_add(rtnl *nl, const char *ifname) {
     struct rtnl_req r;
-    link_request(&r, LB_RTM_NEWLINK, CREATE_NEW, ifname, 0, 0);
-    req_nest(&r, LB_IFLA_LINKINFO);
-    req_string(&r, LB_IFLA_INFO_KIND, "bridge");
+    link_request(&r, RTM_NEWLINK, CREATE_NEW, ifname, 0, 0);
+    req_nest(&r, IFLA_LINKINFO);
+    req_string(&r, IFLA_INFO_KIND, "bridge");
     req_nest_end(&r);
     return rtnl_talk(nl, &r, NULL, NULL);
 }
@@ -319,9 +319,9 @@ int rtnl_bridge_add(rtnl *nl, const char *ifname) {
  * which the kernel sets the alias before it makes the interface a port. */
 int rtnl_link_attach(rtnl *nl, const char *ifname, const char *alias, int master) {
     struct rtnl_req r;
-    link_request(&r, LB_RTM_NEWLINK, LB_NLM_F_ACK, ifname, 0, 0);
-    req_text(&r, LB_IFLA_IFALIAS, alias);
-    req_u32(&r, LB_IFLA_MASTER, (uint32_t)master);
+    link_request(&r, RTM_NEWLINK, NLM_F_ACK, ifname, 0, 0);
+    req_text(&r, IFLA_IFALIAS, alias);
+    req_u32(&r, IFLA_MASTER, (uint32_t)master);
     return rtnl_talk(nl, &r, NULL, NULL);
 }
 
@@ -329,11 +329,11 @@ int rtnl_link_attach(rtnl *nl, const char *ifname, const char *alias, int master
  * setting of its port, which the bridge has to be the master of already */
 int rtnl_port_isolate(rtnl *nl, const char *ifname) {
     struct rtnl_req r;
-    link_request(&r, LB_RTM_NEWLINK, LB_NLM_F_ACK, ifname, 0, 0);
-    req_nest(&r, LB_IFLA_LINKINFO);
-    req_string(&r, LB_IFLA_INFO_SLAVE_KIND, "bridge");
-    req_nest(&r, LB_IFLA_INFO_SLAVE_DATA);
-    req_u8(&r, LB_IFLA_BRPORT_ISOLATED, 1);
+    link_request(&r, RTM_NEWLINK, NLM_F_ACK, ifname, 0, 0);
+    req_nest(&r, IFLA_LINKINFO);
+    req_string(&r, IFLA_INFO_SLAVE_KIND, "bridge");
+    req_nest(&r, IFLA_INFO_SLAVE_DATA);
+    req_u8(&r, IFLA_BRPORT_ISOLATED, 1);
     req_nest_end(&r);
     req_nest_end(&r);
     return rtnl_talk(nl, &r, NULL, NULL);
@@ -342,14 +342,14 @@ int rtnl_port_isolate(rtnl *nl, const char *ifname) {
 /* ip link set <ifname> up */
 int rtnl_link_up(rtnl *nl, const char *ifname) {
     struct rtnl_req r;
-    link_request(&r, LB_RTM_NEWLINK, LB_NLM_F_ACK, ifname, 0, LB_IFF_UP);
+    link_request(&r, RTM_NEWLINK, NLM_F_ACK, ifname, 0, IFF_UP);
     return rtnl_talk(nl, &r, NULL, NULL);
 }
 
 /* ip link delete <ifname>: a veth goes with its peer */
 int rtnl_link_delete(rtnl *nl, const char *ifname) {
     struct rtnl_req r;
-    link_request(&r, LB_RTM_DELLINK, LB_NLM_F_ACK, ifname, 0, 0);
+    link_request(&r, RTM_DELLINK, NLM_F_ACK, ifname, 0, 0);
     return rtnl_talk(nl, &r, NULL, NULL);
 }
 
@@ -358,40 +358,40 @@ int rtnl_link_delete(rtnl *nl, const char *ifname) {
 /* ip addr add <addr>/<prefix> dev <index> */
 int rtnl_addr_add(rtnl *nl, int index, uint32_t addr, int prefix) {
     struct rtnl_req r;
-    struct lb_ifaddrmsg ifa = {
-        .family = LB_AF_INET, .prefixlen = (uint8_t)prefix, .scope = LB_RT_SCOPE_UNIVERSE, .index = (uint32_t)index,
+    lc_ifaddrmsg ifa = {
+        .family = LC_AF_INET, .prefix_length = (uint8_t)prefix, .scope = RT_SCOPE_UNIVERSE, .index = (uint32_t)index,
     };
-    req_begin(&r, LB_RTM_NEWADDR, CREATE_NEW, &ifa, sizeof(ifa));
-    req_ipv4(&r, LB_IFA_LOCAL, addr);
-    req_ipv4(&r, LB_IFA_ADDRESS, addr);
+    req_begin(&r, RTM_NEWADDR, CREATE_NEW, &ifa, sizeof(ifa));
+    req_ipv4(&r, IFA_LOCAL, addr);
+    req_ipv4(&r, IFA_ADDRESS, addr);
     return rtnl_talk(nl, &r, NULL, NULL);
 }
 
 /* ip route add default via <gateway> dev <index> */
 int rtnl_default_route_add(rtnl *nl, uint32_t gateway, int index) {
     struct rtnl_req r;
-    struct lb_rtmsg rt = {
-        .family = LB_AF_INET, .table = LB_RT_TABLE_MAIN, .protocol = LB_RTPROT_BOOT,
-        .scope = LB_RT_SCOPE_UNIVERSE, .type = LB_RTN_UNICAST,
+    lc_rtmsg rt = {
+        .family = LC_AF_INET, .table = RT_TABLE_MAIN, .protocol = RTPROT_BOOT,
+        .scope = RT_SCOPE_UNIVERSE, .type = RTN_UNICAST,
     };
-    req_begin(&r, LB_RTM_NEWROUTE, CREATE_NEW, &rt, sizeof(rt));
-    req_ipv4(&r, LB_RTA_GATEWAY, gateway);
-    req_u32(&r, LB_RTA_OIF, (uint32_t)index);
+    req_begin(&r, RTM_NEWROUTE, CREATE_NEW, &rt, sizeof(rt));
+    req_ipv4(&r, RTA_GATEWAY, gateway);
+    req_u32(&r, RTA_OIF, (uint32_t)index);
     return rtnl_talk(nl, &r, NULL, NULL);
 }
 
 static int read_route(uint16_t type, const uint8_t *payload, uint32_t len, void *ctx) {
     int *index = ctx;
-    struct lb_rtmsg rt;
-    if (type != LB_RTM_NEWROUTE || len < sizeof(rt) || *index > 0)
+    lc_rtmsg rt;
+    if (type != RTM_NEWROUTE || len < sizeof(rt) || *index > 0)
         return 0;
     lc_bytes_copy(&rt, payload, sizeof(rt));
     const uint8_t *attrs = payload + align4(sizeof(rt));
     uint32_t alen = len - align4(sizeof(rt));
     uint32_t table = rt.table, oif = 0;
-    (void)attr_u32(attrs, alen, LB_RTA_TABLE, &table);     /* a table past 255 is named only here */
-    if (rt.family == LB_AF_INET && rt.dst_len == 0 && rt.type == LB_RTN_UNICAST && table == LB_RT_TABLE_MAIN &&
-        attr_u32(attrs, alen, LB_RTA_OIF, &oif) && oif > 0 && oif <= 0x7fffffffu)
+    (void)attr_u32(attrs, alen, RTA_TABLE, &table);     /* a table past 255 is named only here */
+    if (rt.family == LC_AF_INET && rt.dst_length == 0 && rt.type == RTN_UNICAST && table == RT_TABLE_MAIN &&
+        attr_u32(attrs, alen, RTA_OIF, &oif) && oif > 0 && oif <= 0x7fffffffu)
         *index = (int)oif;
     return 0;
 }
@@ -400,8 +400,8 @@ static int read_route(uint16_t type, const uint8_t *payload, uint32_t len, void 
  * route that names one; 0 when none does */
 int rtnl_default_route_index(rtnl *nl) {
     struct rtnl_req r;
-    struct lb_rtmsg rt = { .family = LB_AF_INET };
-    req_begin(&r, LB_RTM_GETROUTE, LB_NLM_F_DUMP, &rt, sizeof(rt));
+    lc_rtmsg rt = { .family = LC_AF_INET };
+    req_begin(&r, RTM_GETROUTE, NLM_F_DUMP, &rt, sizeof(rt));
     int index = 0;
     int rc = rtnl_talk(nl, &r, read_route, &index);
     return rc < 0 ? rc : index;

@@ -226,7 +226,7 @@ port_owner host_port_owner(const char *ifname, const char *name) {
         return PORT_UNKNOWN;
     int rc = rtnl_link_get(&nl, ifname, alias, sizeof(alias));
     rtnl_close(&nl);
-    if (rc == -LB_ENODEV)
+    if (rc == -LC_ERR_NODEV)
         return PORT_ABSENT;
     if (rc < 0)
         return PORT_UNKNOWN;
@@ -256,7 +256,7 @@ int remove_own_port(const char *ifname, const char *name) {
         return -1;
     int rc = rtnl_link_delete(&nl, ifname);
     rtnl_close(&nl);
-    if (rc == 0 || rc == -LB_ENODEV)
+    if (rc == 0 || rc == -LC_ERR_NODEV)
         return 0;
     return host_port_owner(ifname, name) == PORT_ABSENT ? 0 : -1;
 }
@@ -1893,30 +1893,30 @@ static void nft_firewall_setup(const container_network *net) {
  */
 static void ensure_cgroup2_root(void) {
     const char *root = cfg_global.cgroup_root;
-    struct lb_statfs sfs;
+    lc_statfs sfs;
 
-    lc_sysret rc = lb_sys_statfs(root, &sfs);
-    if (rc == -LB_ENOENT) {
+    lc_sysret rc = lc_kernel_statfs(root, &sfs);
+    if (rc == -LC_ERR_NOENT) {
         if (lc_kernel_mkdirat(AT_FDCWD, root, 0755) < 0)
             die2("Error: cannot create cgroup_root: ", root);
-        rc = lb_sys_statfs(root, &sfs);
+        rc = lc_kernel_statfs(root, &sfs);
     }
     if (rc < 0)
         die2("Error: cannot examine cgroup_root: ", root);
 
-    if (sfs.f_type == LB_CGROUP2_SUPER_MAGIC)
+    if (sfs.type == CGROUP2_SUPER_MAGIC)
         return;
-    if (sfs.f_type == LB_CGROUP_SUPER_MAGIC)
+    if (sfs.type == CGROUP_SUPER_MAGIC)
         die_cgroup_root(root, "it is a cgroup v1 hierarchy");
 
-    struct lb_statx stx;
-    if (lb_sys_statx(AT_FDCWD, root, 0, LB_STATX_TYPE, &stx) < 0)
+    lc_file_info stx;
+    if (lc_file_stat_at(AT_FDCWD, root, 0, &stx).error)
         die2("Error: cannot examine cgroup_root: ", root);
-    if ((stx.stx_mode & LB_S_IFMT) != LB_S_IFDIR)
+    if (stx.type != LC_DT_DIR)
         die_cgroup_root(root, "it is not a directory");
-    if (!(stx.stx_attributes_mask & LB_STATX_ATTR_MOUNT_ROOT))
+    if (!(stx.attributes_mask & LC_STATX_ATTR_MOUNT_ROOT))
         die_cgroup_root(root, "this kernel cannot tell whether it is a mount point; Linux 5.8 or later is needed");
-    if (stx.stx_attributes & LB_STATX_ATTR_MOUNT_ROOT)
+    if (stx.attributes & LC_STATX_ATTR_MOUNT_ROOT)
         die_cgroup_root(root, "another filesystem is mounted there");
 
     int empty = dir_is_empty(root);
@@ -1939,11 +1939,11 @@ static void ensure_cgroup2_root(void) {
 static void ensure_private_dir(const char *path) {
     lc_kernel_mkdirat(AT_FDCWD, path, MODE_PRIVATE_DIR);   /* it may exist */
 
-    struct lb_statx stx;
-    if (lb_sys_statx(AT_FDCWD, path, 0, LB_STATX_TYPE | LB_STATX_MODE, &stx) < 0 ||
-        (stx.stx_mode & LB_S_IFMT) != LB_S_IFDIR)
+    lc_file_info stx;
+    if (lc_file_stat_at(AT_FDCWD, path, 0, &stx).error ||
+        stx.type != LC_DT_DIR)
         die2("Error: cannot create storage directory: ", path);
-    if ((stx.stx_mode & 0777) == MODE_PRIVATE_DIR)
+    if ((stx.mode & 0777) == MODE_PRIVATE_DIR)
         return;
 
     if (lc_kernel_fchmodat(AT_FDCWD, path, MODE_PRIVATE_DIR, 0) < 0)
@@ -2000,7 +2000,7 @@ static void host_network_setup(const container_network *net) {
         if (rc < 0)
             die_errno("no netlink socket to make the bridge with", "", rc);
         int index = rtnl_link_get(&nl, br, NULL, 0);
-        if (index == -LB_ENODEV) {
+        if (index == -LC_ERR_NODEV) {
             print_str(STDOUT, "Creating bridge ");
             print_str(STDOUT, br);
             print_str(STDOUT, "...\n");
@@ -2270,7 +2270,7 @@ const char *host_network_missing(void) {
     missing[0] = '\0';
     if (!bridge_present())
         pos = str_append(missing, pos, "the bridge", sizeof(missing), &cut);
-    if (lb_sys_geteuid() == 0 && !firewall_present())
+    if (lc_kernel_geteuid() == 0 && !firewall_present())
         pos = str_append(missing, pos, pos ? ", the firewall rules" : "the firewall rules", sizeof(missing), &cut);
     /* what a start makes again: with nftables forwarding is this host's to
      * turn on, and doctor has a check of its own for it */
@@ -2296,8 +2296,8 @@ void ensure_host_network(const char *starting) {
 }
 
 void ensure_cgroup2_for_start(void) {
-    struct lb_statfs sfs;
-    if (lb_sys_statfs(cfg_global.cgroup_root, &sfs) == 0 && sfs.f_type == LB_CGROUP2_SUPER_MAGIC)
+    lc_statfs sfs;
+    if (lc_kernel_statfs(cfg_global.cgroup_root, &sfs) == 0 && sfs.type == CGROUP2_SUPER_MAGIC)
         return;
     /* as setup, and one at a time: whoever waited finds it mounted */
     int32_t lock = store_lock();
@@ -2341,7 +2341,7 @@ void teardown_host(void) {
             rc = rtnl_link_delete(&nl, cfg_global.bridge);
             rtnl_close(&nl);
         }
-        if (rc < 0 && rc != -LB_ENODEV)
+        if (rc < 0 && rc != -LC_ERR_NODEV)
             die_errno("cannot remove the bridge ", cfg_global.bridge, rc);
         print_str(STDOUT, "Removed bridge ");
         print_str(STDOUT, cfg_global.bridge);
@@ -2354,7 +2354,7 @@ void teardown_host(void) {
      * cgroup_base is said to be left, as before */
     char monitors[MAX_PATH];
     if (path_join(monitors, sizeof(monitors), cfg_global.cgroup_base, MONITOR_CGROUP)) {
-        for (int tries = 0; lc_kernel_unlinkat(AT_FDCWD, monitors, AT_REMOVEDIR) == -LB_EBUSY && tries < 500; tries++) {
+        for (int tries = 0; lc_kernel_unlinkat(AT_FDCWD, monitors, AT_REMOVEDIR) == -LC_ERR_BUSY && tries < 500; tries++) {
             lc_timespec moment = { .seconds = 0, .nanoseconds = 10000000 };
             lc_kernel_sleep(&moment);
         }

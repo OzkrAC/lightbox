@@ -248,9 +248,9 @@ bool volume_maps(uint32_t owner_uid, uint32_t owner_gid, uint32_t uid_start, uin
 static int write_map(int pid, const char *file, const id_map *map) {
     char path[64], line[ID_MAP_LINE_MAX];
     if (!proc_pid_path(path, sizeof(path), pid, file))
-        return -LB_EINVAL;
+        return -LC_ERR_INVAL;
     id_map_line(line, map);
-    return write_file(path, line) < 0 ? -LB_EINVAL : 0;
+    return write_file(path, line) < 0 ? -LC_ERR_INVAL : 0;
 }
 
 static int write_maps(int pid, const id_map *uids, const id_map *gids) {
@@ -295,8 +295,8 @@ int userns_write_maps_with(int pid, uint32_t uid_start, uint32_t gid_start, cons
         return rc;
     if (!userns_gid_map_text(text, sizeof(text), gid_start, groups, ngroups) ||
         !proc_pid_path(path, sizeof(path), pid, "/gid_map"))
-        return -LB_EINVAL;
-    return write_file(path, text) < 0 ? -LB_EINVAL : 0;
+        return -LC_ERR_INVAL;
+    return write_file(path, text) < 0 ? -LC_ERR_INVAL : 0;
 }
 
 int gid_map_device_groups(const char *text, uint32_t *inside, int max) {
@@ -338,11 +338,11 @@ int userns_fd_with(uint32_t uid_start, uint32_t gid_start) {
 int userns_fd_mapped(const id_map *uids, const id_map *gids) {
     int32_t ready[2], hold[2];
     if (lc_kernel_create_pipe(ready, O_CLOEXEC) < 0)
-        return -LB_EINVAL;
+        return -LC_ERR_INVAL;
     if (lc_kernel_create_pipe(hold, O_CLOEXEC) < 0) {
         lc_kernel_close_file(ready[0]);
         lc_kernel_close_file(ready[1]);
-        return -LB_EINVAL;
+        return -LC_ERR_INVAL;
     }
     lc_sysret child = lc_kernel_fork();
     if (child == 0) {
@@ -356,7 +356,7 @@ int userns_fd_mapped(const id_map *uids, const id_map *gids) {
     }
     lc_kernel_close_file(ready[1]);
     lc_kernel_close_file(hold[0]);
-    int fd = -LB_EINVAL;
+    int fd = -LC_ERR_INVAL;
     if (child > 0) {
         char said = 'n';
         if (lc_kernel_read_retry(ready[0], &said, 1) == 1 && said == 'y') {
@@ -364,7 +364,7 @@ int userns_fd_mapped(const id_map *uids, const id_map *gids) {
             if (fd == 0) {
                 char path[64];
                 fd = proc_pid_path(path, sizeof(path), (int)child, "/ns/user")
-                     ? (int)lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0) : -LB_EINVAL;
+                     ? (int)lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0) : -LC_ERR_INVAL;
             }
         }
     } else {
@@ -387,15 +387,15 @@ int userns_fd_mapped(const id_map *uids, const id_map *gids) {
  */
 int idmapped_tree(const char *path, int userns_fd, bool privileged, const char **step) {
     *step = "open_tree";
-    lc_sysret tree = lb_sys_open_tree(AT_FDCWD, path, LB_OPEN_TREE_CLONE | LB_OPEN_TREE_CLOEXEC);
+    lc_sysret tree = lc_kernel_open_tree(AT_FDCWD, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
     if (tree < 0)
         return (int)tree;
-    struct lb_mount_attr attr = {
-        .attr_set = LB_MOUNT_ATTR_IDMAP | LB_MOUNT_ATTR_NODEV | (privileged ? 0 : LB_MOUNT_ATTR_NOSUID),
+    lc_mount_attr attr = {
+        .set = MOUNT_ATTR_IDMAP | MOUNT_ATTR_NODEV | (privileged ? 0 : MOUNT_ATTR_NOSUID),
         .userns_fd = (uint64_t)userns_fd,
     };
     *step = "mount_setattr";
-    lc_sysret rc = lb_sys_mount_setattr((int32_t)tree, "", LB_AT_EMPTY_PATH, &attr);
+    lc_sysret rc = lc_kernel_mount_setattr((int32_t)tree, "", AT_EMPTY_PATH, &attr, sizeof(attr));
     if (rc < 0) {
         lc_kernel_close_file((int32_t)tree);
         return (int)rc;
@@ -404,6 +404,6 @@ int idmapped_tree(const char *path, int userns_fd, bool privileged, const char *
 }
 
 int attach_tree(int tree, const char *target) {
-    lc_sysret rc = lb_sys_move_mount(tree, "", AT_FDCWD, target, LB_MOVE_MOUNT_F_EMPTY_PATH);
+    lc_sysret rc = lc_kernel_move_mount(tree, "", AT_FDCWD, target, MOVE_MOUNT_F_EMPTY_PATH);
     return rc < 0 ? (int)rc : 0;
 }

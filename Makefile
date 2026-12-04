@@ -87,11 +87,16 @@ LDFLAGS ?=
 # every program, before main; a build ID, which says which build a binary is
 # and under which a package of its debugging symbols files them, asked of the
 # linker as lightc's own lightc.pc asks for it, and not left to the
-# compiler's default; and no link-time optimisation, which no suite has run.
+# compiler's default; only the sections the program reaches from its entry,
+# as lightc.pc asks too: liblightc.a puts each function and variable in a
+# section of its own, and an object of it is linked whole for one function
+# of it without --gc-sections; and no link-time optimisation, which no suite
+# has run.
 LB_CFLAGS  = $(CSTD) -DNDEBUG $(WARN) $(HARDEN) $(ARCH_CFLAGS) $(CFLAGS) $(EXTRA_CFLAGS) \
              -ffreestanding -nostdlib -nostartfiles -nodefaultlibs \
              -fstack-protector-strong -fPIE -fno-lto -I$(LIGHTC)/include
-LB_LDFLAGS = $(LDFLAGS) -static-pie -Wl,-e,_start_pie -Wl,--build-id=sha1 -nostdlib -nostartfiles -nodefaultlibs \
+LB_LDFLAGS = $(LDFLAGS) -static-pie -Wl,-e,_start_pie -Wl,--build-id=sha1 -Wl,--gc-sections \
+             -nostdlib -nostartfiles -nodefaultlibs \
              -fno-lto -T $(LIGHTC)/lightc-pie.ld
 
 SRCS = lightbox.c lightbox_meta.c lightbox_state.c lightbox_container.c lightbox_net.c lightbox_config.c lightbox_util.c lightbox_base.c lightbox_netlink.c lightbox_userns.c lightbox_audit.c lightbox_tar.c lightbox_gpu.c lightbox_json.c lightbox_image.c lightbox_relay.c
@@ -167,7 +172,8 @@ analyze: | $(LIGHTC_HDR)
 # program's constants of lightbox_devices.h against the kernel's headers, for
 # every compiler that is installed. Compile-only: nothing is linked or run.
 # The second file holds what needs the C library's headers beside the
-# kernel's.
+# kernel's. Then lightbox_sys.h against lightc's index of its API and its
+# headers: what lightc has, lightbox does not keep a copy of (ROADMAP L.1).
 SYS_CHECK_CCS := $(sort $(CC) $(foreach c,aarch64-linux-gnu-gcc x86_64-linux-gnu-gcc,$(shell command -v $(c) >/dev/null 2>&1 && echo $(c))))
 
 check-sys:
@@ -177,6 +183,7 @@ check-sys:
 	        $$cc -std=c11 -ffreestanding -fsyntax-only -Wall -Wextra -Werror $$f || exit 1; \
 	    done; \
 	done
+	@sh tests/sys_lightc.sh lightbox_sys.h $(LIGHTC)
 
 # ─── Tests ──────────────────────────────────────────────────────────────────
 # The unit, validation, seccomp and binary suites run as an ordinary user and

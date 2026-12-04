@@ -308,8 +308,7 @@ int config_volume_at(const container_config *config, const char *dst);
 [[nodiscard]] const char *device_check(const device_spec *dev, bool agent, uint32_t *major, uint32_t *minor);
 /* The same of what is known of a node already, as start has it of the mount
  * it took of the node: NULL, or why the node at host is not given. */
-struct lb_statx;
-[[nodiscard]] const char *device_refused(const char *host, const struct lb_statx *stx, bool agent);
+[[nodiscard]] const char *device_refused(const char *host, const lc_file_info *stx, bool agent);
 /* Why a node on a mount with nodev is not given: the host's nodev is not
  * lifted for a container, and in a user namespace it could not be. */
 [[nodiscard]] const char *device_on_nodev(const char *host);
@@ -317,7 +316,7 @@ struct lb_statx;
  * (ROADMAP G.2), from its mode and group, which stx has: NULL with *gid 0
  * when anyone may, NULL with its group's gid when only its group may, which
  * the container is then given; or why the container cannot open it. */
-[[nodiscard]] const char *device_userns_group(const char *host, const struct lb_statx *stx, bool ro, uint32_t *gid);
+[[nodiscard]] const char *device_userns_group(const char *host, const lc_file_info *stx, bool ro, uint32_t *gid);
 /* The host's GPUs for compute, as --gpu gives them (ROADMAP G.3, lightbox_gpu.c):
  * the render nodes of /dev/dri, NVIDIA's nodes and /dev/kfd under root, ""
  * for the host itself, each at its own path, in the order of their names:

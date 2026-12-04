@@ -177,7 +177,7 @@ int base_begin(const char *source, char id[BASE_ID_TEXT], char fresh[MAX_PATH]) 
 int base_commit(const char *id, const char *fresh) {
     char dir[MAX_PATH], final[MAX_PATH];
     bases_dir_path(dir);
-    if (!path_join(final, sizeof(final), dir, id) || lb_sys_renameat(AT_FDCWD, fresh, AT_FDCWD, final) < 0) {
+    if (!path_join(final, sizeof(final), dir, id) || lc_kernel_renameat2(AT_FDCWD, fresh, AT_FDCWD, final, 0) < 0) {
         print_str(STDERR, "Error: cannot put the base snapshot in place\n");
         require_rm_rf(fresh);
         return -1;
@@ -384,7 +384,7 @@ static bool overlay_left(int32_t fd, const char *const names[], size_t count) {
             char name[48];
             bool cut = false;
             str_append(name, str_append(name, 0, prefixes[p], sizeof(name), &cut), names[i], sizeof(name), &cut);
-            if (!cut && lb_sys_fgetxattr(fd, name, NULL, 0) >= 0)
+            if (!cut && lc_kernel_fgetxattr(fd, name, NULL, 0) >= 0)
                 return true;
         }
     return false;
@@ -415,21 +415,21 @@ static int upper_walk(int32_t dirfd, char *found, size_t max, size_t at, int dep
             pos += reclen;
             if (entry[0] == '.' && (entry[1] == '\0' || (entry[1] == '.' && entry[2] == '\0')))
                 continue;
-            struct lb_statx st;
-            if (lb_sys_statx(dirfd, entry, AT_SYMLINK_NOFOLLOW, LB_STATX_TYPE, &st) < 0)
+            lc_file_info st;
+            if (lc_file_stat_at(dirfd, entry, AT_SYMLINK_NOFOLLOW, &st).error)
                 return -1;
-            uint32_t kind = st.stx_mode & LB_S_IFMT;
-            if (kind != LB_S_IFDIR && kind != LB_S_IFREG)
+            uint8_t kind = st.type;
+            if (kind != LC_DT_DIR && kind != LC_DT_REG)
                 continue;
             bool cut = false;
             size_t here = str_append(found, str_append(found, at, at ? "/" : "", max, &cut), entry, max, &cut);
             if (cut)
                 return -1;
             lc_sysret fd = lc_kernel_open_file_at(dirfd, entry, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC |
-                                                  (kind == LB_S_IFDIR ? O_DIRECTORY : 0), 0);
+                                                  (kind == LC_DT_DIR ? O_DIRECTORY : 0), 0);
             if (fd < 0)
                 return -1;
-            int rc = kind == LB_S_IFDIR ? upper_walk((int32_t)fd, found, max, here, depth + 1)
+            int rc = kind == LC_DT_DIR ? upper_walk((int32_t)fd, found, max, here, depth + 1)
                                         : overlay_left((int32_t)fd, of_files, 1) ? 0 : 1;
             lc_kernel_close_file((int32_t)fd);
             if (rc != 1)

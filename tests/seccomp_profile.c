@@ -124,7 +124,7 @@ static int64_t in_child(int64_t (*probe)(void)) {
 static bool allow_list;     /* --allow */
 
 static void install_profile(void) {
-    if (lc_kernel_prctl(LB_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+    if (lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
         die("seccomp_profile: failed to set no_new_privs");
     apply_seccomp(allow_list);
 }
@@ -289,7 +289,7 @@ static int64_t mode_call(int call, int64_t mode, const char *base, const char *t
         return sc(NR_MKDIR, (int64_t)path, mode, 0, 0);
 #endif
     default:
-        return -LB_EINVAL;
+        return -LC_ERR_INVAL;
     }
 }
 

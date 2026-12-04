@@ -195,7 +195,7 @@ static void text_whole(const struct text *t, const char *what) {
 
 static void sync_dir_or_die(const char *path) {
     lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_DIRECTORY, 0);
-    lc_sysret rc = fd < 0 ? fd : lb_sys_fsync((int32_t)fd);
+    lc_sysret rc = fd < 0 ? fd : lc_kernel_sync_file((int32_t)fd);
     if (fd >= 0)
         lc_kernel_close_file((int32_t)fd);
     if (rc < 0)
@@ -256,7 +256,7 @@ static void blob_of_tree(const char *tree, bool upper, uint32_t uid_start, uint3
     if (dirfd < 0)
         die2("Error: cannot read the container's files in ", tree);
     blob_path(fresh, ".layer.new");
-    lc_sysret fd = lc_kernel_open_file(fresh, O_WRONLY | O_CREAT | LB_O_EXCL, MODE_PRIVATE_FILE);
+    lc_sysret fd = lc_kernel_open_file(fresh, O_WRONLY | O_CREAT | O_EXCL, MODE_PRIVATE_FILE);
     if (fd < 0)
         die2("Error: cannot write ", fresh);
     made_file(fresh);
@@ -279,7 +279,7 @@ static void blob_of_tree(const char *tree, bool upper, uint32_t uid_start, uint3
         fail_now();
     }
     lc_kernel_close_file((int32_t)dirfd);
-    lc_sysret rc = lb_sys_fsync((int32_t)fd);
+    lc_sysret rc = lc_kernel_sync_file((int32_t)fd);
     lc_kernel_close_file((int32_t)fd);
     if (rc < 0)
         die2("Error: the layer is not known to be on the disk: ", fresh);
@@ -290,7 +290,7 @@ static void blob_of_tree(const char *tree, bool upper, uint32_t uid_start, uint3
     blob_path(path, blob->digest);
     /* the name it is given is the one that is taken away from here on */
     str_copy_or_die(made.files[made.nfiles - 1], path, MAX_PATH, "a layer of the image");
-    if (lb_sys_renameat(AT_FDCWD, fresh, AT_FDCWD, path) < 0) {
+    if (lc_kernel_renameat2(AT_FDCWD, fresh, AT_FDCWD, path, 0) < 0) {
         (void)lc_kernel_unlinkat(AT_FDCWD, fresh, 0);
         die2("Error: cannot give the layer its name: ", path);
     }
@@ -304,22 +304,22 @@ static void blob_of_tree(const char *tree, bool upper, uint32_t uid_start, uint3
 /* Whether a directory is another one or is under it, by what the two are
  * and not by how their paths are written. */
 static bool dir_is_under(const char *dir, const char *above) {
-    struct lb_statx top, at, before = { 0 };
-    if (lb_sys_statx(AT_FDCWD, above, 0, LB_STATX_INO, &top) < 0)
+    lc_file_info top, at, before = { 0 };
+    if (lc_file_stat_at(AT_FDCWD, above, 0, &top).error)
         return false;
-    lc_sysret fd = lc_kernel_open_file(dir, LB_O_PATH | O_DIRECTORY, 0);
+    lc_sysret fd = lc_kernel_open_file(dir, O_PATH | O_DIRECTORY, 0);
     bool under = false;
     for (int up = 0; fd >= 0 && up < TAR_PATH_MAX; up++) {
-        if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_INO, &at) < 0)
+        if (lc_file_stat_fd((int32_t)fd, &at).error)
             break;
-        under = at.stx_ino == top.stx_ino && at.stx_dev_major == top.stx_dev_major &&
-                at.stx_dev_minor == top.stx_dev_minor;
+        under = at.inode == top.inode && at.dev_major == top.dev_major &&
+                at.dev_minor == top.dev_minor;
         /* the root is the one directory that is its own parent */
-        if (under || (up && at.stx_ino == before.stx_ino && at.stx_dev_major == before.stx_dev_major &&
-                      at.stx_dev_minor == before.stx_dev_minor))
+        if (under || (up && at.inode == before.inode && at.dev_major == before.dev_major &&
+                      at.dev_minor == before.dev_minor))
             break;
         before = at;
-        lc_sysret parent = lc_kernel_open_file_at((int32_t)fd, "..", LB_O_PATH | O_DIRECTORY, 0);
+        lc_sysret parent = lc_kernel_open_file_at((int32_t)fd, "..", O_PATH | O_DIRECTORY, 0);
         lc_kernel_close_file((int32_t)fd);
         fd = parent;
     }
@@ -436,14 +436,14 @@ static void image_dir_before(const char *dir, const generation *gen) {
 }
 
 static void image_dir_take(const char *dir, const generation *gen) {
-    struct lb_statx st;
+    lc_file_info st;
     lc_sysret fd = lc_kernel_open_file(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
-    if (fd < 0 && lb_sys_statx(AT_FDCWD, dir, AT_SYMLINK_NOFOLLOW, LB_STATX_TYPE, &st) == 0 &&
-        (st.stx_mode & LB_S_IFMT) == LB_S_IFLNK)
+    if (fd < 0 && !lc_file_stat_at(AT_FDCWD, dir, AT_SYMLINK_NOFOLLOW, &st).error &&
+        st.type == LC_DT_LNK)
         die2("Error: export writes an image into a directory, and this is a link: ", dir);
     if (fd < 0)
         die2("Error: export writes an image into a directory, and this is none: ", dir);
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_UID, &st) < 0 || st.stx_uid != (uint32_t)lb_sys_geteuid())
+    if (lc_file_stat_fd((int32_t)fd, &st).error || st.uid != (uint32_t)lc_kernel_geteuid())
         die2("Error: export writes an image into a directory of its caller's own, and this is another user's: ", dir);
     /* empty before its mode is touched, and empty still once nobody else can
      * write in it; or with the image of an export of this container before in
@@ -453,7 +453,7 @@ static void image_dir_take(const char *dir, const generation *gen) {
         die2("Error: cannot read the directory the image is to be written into: ", dir);
     if (empty == 0)
         image_dir_before(dir, gen);     /* which ends the command where it is none: the directory is as it was */
-    if (lb_sys_fchmod((int32_t)fd, MODE_PRIVATE_DIR) < 0)
+    if (lc_kernel_fchmod((int32_t)fd, MODE_PRIVATE_DIR) < 0)
         die2("Error: cannot make the image's directory its owner's alone: ", dir);
     lc_kernel_close_file((int32_t)fd);
     if (empty == 1 && dir_is_empty(dir) != 1)
@@ -490,7 +490,7 @@ static void image_dir_make(const char *dir, const generation *gen) {
     lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, dir, MODE_PRIVATE_DIR);
     if (rc == 0) {
         made.made_dir = true;
-    } else if (rc != -LB_EEXIST) {
+    } else if (rc != -LC_ERR_EXIST) {
         die2("Error: cannot make the image's directory, which has to be in one that is there: ", dir);
     } else {
         image_dir_take(dir, gen);
@@ -868,11 +868,11 @@ static void descriptor_at(const char *dir, json_value v, const char *what, struc
 
 /* A file of the image's own directory, which is no blob: its text, and its length */
 static size_t image_file_read(const char *dir, int32_t dirfd, const char *name) {
-    struct lb_statx st;
+    lc_file_info st;
     lc_sysret fd = lc_kernel_open_file_at(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
     if (fd < 0)
         image_refused(dir, "it has no ", name);
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE, &st) < 0 || (st.stx_mode & LB_S_IFMT) != LB_S_IFREG)
+    if (lc_file_stat_fd((int32_t)fd, &st).error || st.type != LC_DT_REG)
         image_refused(dir, "it has no file ", name);
     lc_sysret n = lc_kernel_read_all((int32_t)fd, image_text, sizeof(image_text));
     lc_kernel_close_file((int32_t)fd);
@@ -889,7 +889,7 @@ static size_t image_file_read(const char *dir, int32_t dirfd, const char *name) 
  */
 static int32_t blob_held(const char *dir, int32_t blobs, const char *what, const struct descriptor *d, bool text) {
     static uint8_t piece[65536];
-    struct lb_statx st;
+    lc_file_info st;
     lc_sha256_context hash;
     uint8_t digest[LC_SHA256_BYTES];
     char hex[LC_SHA256_HEX + 1];
@@ -897,10 +897,10 @@ static int32_t blob_held(const char *dir, int32_t blobs, const char *what, const
     lc_sysret fd = lc_kernel_open_file_at(blobs, d->digest, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
     if (fd < 0)
         image_refused(dir, what, " is not among its blobs");
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE | LB_STATX_SIZE, &st) < 0 ||
-        (st.stx_mode & LB_S_IFMT) != LB_S_IFREG)
+    if (lc_file_stat_fd((int32_t)fd, &st).error ||
+        st.type != LC_DT_REG)
         image_refused(dir, what, " is no regular file");
-    if (st.stx_size != d->size)
+    if (st.size != d->size)
         image_refused(dir, what, " has another size than it is named with");
     if (text && d->size > JSON_TEXT_MAX)
         image_refused(dir, what, " is longer than is read");
@@ -1358,7 +1358,7 @@ static image_inflated inflate_all(int32_t blob, int32_t data) {
 static _Noreturn void inflate_and_end(int32_t blob, int32_t data, int32_t say) {
     image_inflated how = { INFLATE_CONFINE, 0, 0 };
     if (close_all_fds_but(blob, data, say) == 0 &&
-        lc_kernel_prctl(LB_PR_SET_SECCOMP, LB_SECCOMP_MODE_STRICT, 0, 0, 0) == 0)
+        lc_kernel_prctl(PR_SET_SECCOMP, LB_SECCOMP_MODE_STRICT, 0, 0, 0) == 0)
         how = inflate_all(blob, data);
     lb_sys_exit_thread(lc_kernel_write_all(say, &how, sizeof(how)) == (lc_sysret)sizeof(how) ? 0 : 1);
 }
@@ -1400,7 +1400,7 @@ image_inflated image_inflate_end(image_inflater *inflater) {
     bool waited = wait_child(inflater->pid, &status) == 0;
     int32_t signal = waited ? status & 0x7f : 0;
     /* the reader stopped, and closed its end, before it had all */
-    if (signal == LB_SIGPIPE)
+    if (signal == LC_SIGPIPE)
         return (image_inflated){ INFLATE_UNWRITTEN, LC_ERR_PIPE, 0 };
     /* what came back is not taken on trust */
     if (!waited || status != 0 || got != (lc_sysret)sizeof(how) || how.failure >= INFLATE_FAILURES ||

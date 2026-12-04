@@ -605,14 +605,14 @@ static bool gpu_compute_node(uint32_t major, uint32_t minor) {
     return (uvm && major == uvm) || (kfd && major == kfd);
 }
 
-const char *device_refused(const char *host, const struct lb_statx *stx, bool agent) {
+const char *device_refused(const char *host, const lc_file_info *stx, bool agent) {
     static char why[MAX_PATH + 160];
     bool cut = false;
     const char *wrong = NULL;
-    uint32_t major = stx->stx_rdev_major, minor = stx->stx_rdev_minor;
-    if ((stx->stx_mode & LB_S_IFMT) == LB_S_IFBLK)
+    uint32_t major = stx->rdev_major, minor = stx->rdev_minor;
+    if (stx->type == LC_DT_BLK)
         wrong = " is a block device: no container is given one";
-    else if ((stx->stx_mode & LB_S_IFMT) != LB_S_IFCHR)
+    else if (stx->type != LC_DT_CHR)
         wrong = " is not a character device";
     for (size_t i = 0; i < sizeof(DEVICES_REFUSED) / sizeof(DEVICES_REFUSED[0]) && !wrong; i++)
         if (major == DEVICES_REFUSED[i].major && minor >= DEVICES_REFUSED[i].minor_first &&
@@ -641,10 +641,10 @@ const char *device_on_nodev(const char *host) {
     return why;
 }
 
-const char *device_userns_group(const char *host, const struct lb_statx *stx, bool ro, uint32_t *gid) {
+const char *device_userns_group(const char *host, const lc_file_info *stx, bool ro, uint32_t *gid) {
     static char why[MAX_PATH + 160];
     bool cut = false;
-    uint32_t want = ro ? 04u : 06u, other = stx->stx_mode & 07u, group = (stx->stx_mode >> 3) & 07u;
+    uint32_t want = ro ? 04u : 06u, other = stx->mode & 07u, group = (stx->mode >> 3) & 07u;
     *gid = 0;
     if ((other & want) == want)
         return NULL;                        /* anyone may: nothing to map */
@@ -652,11 +652,11 @@ const char *device_userns_group(const char *host, const struct lb_statx *stx, bo
     if ((group & want) != want)
         wrong = ro ? " is read by its owner alone, whom no container of --userns stands for"
                    : " is read and written by its owner alone, whom no container of --userns stands for";
-    else if (stx->stx_gid == 0)
+    else if (stx->gid == 0)
         wrong = " opens to its group, which is root's, gid 0, and that a container of --userns never holds: give the "
                 "node a group of its own";
     else {
-        *gid = stx->stx_gid;
+        *gid = stx->gid;
         return NULL;
     }
     str_append(why, str_append(why, 0, host, sizeof(why), &cut), wrong, sizeof(why), &cut);
@@ -666,18 +666,18 @@ const char *device_userns_group(const char *host, const struct lb_statx *stx, bo
 const char *device_check(const device_spec *dev, bool agent, uint32_t *major, uint32_t *minor) {
     static char why[MAX_PATH + 40];
     bool cut = false;
-    struct lb_statx stx;
-    lc_sysret rc = lb_sys_statx(AT_FDCWD, dev->host, 0, LB_STATX_TYPE, &stx);
+    lc_file_info stx;
+    lc_sysret rc = -lc_file_stat_at(AT_FDCWD, dev->host, 0, &stx).error;
     if (rc < 0) {
         str_append(why, str_append(why, 0, dev->host, sizeof(why), &cut),
-                   rc == -LB_ENOENT ? " is not there" : " cannot be looked at", sizeof(why), &cut);
+                   rc == -LC_ERR_NOENT ? " is not there" : " cannot be looked at", sizeof(why), &cut);
         return why;
     }
-    struct lb_statfs sfs;
-    if ((stx.stx_mode & LB_S_IFMT) == LB_S_IFCHR && lb_sys_statfs(dev->host, &sfs) == 0 && (sfs.f_flags & LB_ST_NODEV))
+    lc_statfs sfs;
+    if (stx.type == LC_DT_CHR && lc_kernel_statfs(dev->host, &sfs) == 0 && (sfs.flags & ST_NODEV))
         return device_on_nodev(dev->host);
-    *major = stx.stx_rdev_major;
-    *minor = stx.stx_rdev_minor;
+    *major = stx.rdev_major;
+    *minor = stx.rdev_minor;
     return device_refused(dev->host, &stx, agent);
 }
 

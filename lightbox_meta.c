@@ -154,15 +154,15 @@ void cmd_logs(int argc, char **argv) {
         container_log_path(path, name);
     }
 
-    lc_sysret fd = -LB_ENOENT;
+    lc_sysret fd = -LC_ERR_NOENT;
     for (;;) {
         /* Look whether the container runs before reading, not after: what it
          * wrote before it ended is then in the file by the time of the read. */
         bool running = follow && is_running(name);
 
-        if (fd == -LB_ENOENT)
+        if (fd == -LC_ERR_NOENT)
             fd = lc_kernel_open_file(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
-        if (fd < 0 && fd != -LB_ENOENT) {
+        if (fd < 0 && fd != -LC_ERR_NOENT) {
             char digits[16];
             fmt_int(digits, (int)-fd);
             print_str(STDERR, audit ? "Error: cannot read the audit log " : "Error: cannot read the log of container '");
@@ -574,7 +574,7 @@ static void doc_yes_no(struct doctor *d, const char *name, bool ok, const char *
 
 static void check_root(struct doctor *d) {
     char detail[32];
-    uint32_t uid = (uint32_t)lb_sys_geteuid();
+    uint32_t uid = (uint32_t)lc_kernel_geteuid();
     bool cut = false;
     fmt_int(detail + str_append(detail, 0, "uid ", sizeof(detail), &cut), (int)uid);
     doc_yes_no(d, "root", uid == 0, detail,
@@ -621,12 +621,12 @@ static void check_kernel(struct doctor *d) {
  */
 static void check_syscalls(struct doctor *d) {
     const struct { const char *name; int64_t nr, a, b, c, e, f; } probes[] = {
-        { "pidfd_open",        LB_SYS_pidfd_open,        0, 0, 0, 0, 0 },                  /* pid 0 */
-        { "pidfd_send_signal", LB_SYS_pidfd_send_signal, -1, 0, 0, 0, 0 },                 /* no descriptor */
-        { "open_tree",         LB_SYS_open_tree,         -1, (int64_t)(uintptr_t)"", 0, 0, 0 },
-        { "move_mount",        LB_SYS_move_mount,        -1, (int64_t)(uintptr_t)"", -1, (int64_t)(uintptr_t)"", 0 },
-        { "openat2",           LB_SYS_openat2,           -1, 0, 0, 0, 0 },                 /* no how */
-        { "close_range",       LB_SYS_close_range,       1, 0, 0, 0, 0 },                  /* first after last */
+        { "pidfd_open",        SYS_pidfd_open,           0, 0, 0, 0, 0 },                  /* pid 0 */
+        { "pidfd_send_signal", SYS_pidfd_send_signal,    -1, 0, 0, 0, 0 },                 /* no descriptor */
+        { "open_tree",         SYS_open_tree,            -1, (int64_t)(uintptr_t)"", 0, 0, 0 },
+        { "move_mount",        SYS_move_mount,           -1, (int64_t)(uintptr_t)"", -1, (int64_t)(uintptr_t)"", 0 },
+        { "openat2",           SYS_openat2,              -1, 0, 0, 0, 0 },                 /* no how */
+        { "close_range",       SYS_close_range,          1, 0, 0, 0, 0 },                  /* first after last */
         { "faccessat2",        SYS_faccessat2,           AT_FDCWD, (int64_t)(uintptr_t)"/", F_OK, 0, 0 },
     };
     char missing[256] = "";
@@ -634,7 +634,7 @@ static void check_syscalls(struct doctor *d) {
     bool cut = false;
     for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
         lc_sysret rc = lc_syscall5(probes[i].nr, probes[i].a, probes[i].b, probes[i].c, probes[i].e, probes[i].f);
-        if (rc != -LB_ENOSYS)
+        if (rc != -LC_ERR_NOSYS)
             continue;
         pos = str_append(missing, pos, pos ? ", " : "missing: ", sizeof(missing), &cut);
         pos = str_append(missing, pos, probes[i].name, sizeof(missing), &cut);
@@ -648,8 +648,8 @@ static void check_syscalls(struct doctor *d) {
  * for one with --io-max, which is said and not counted. */
 static void check_cgroups(struct doctor *d) {
     const char *root = cfg_global.cgroup_root;
-    struct lb_statfs sfs;
-    bool v2 = lb_sys_statfs(root, &sfs) == 0 && sfs.f_type == LB_CGROUP2_SUPER_MAGIC;
+    lc_statfs sfs;
+    bool v2 = lc_kernel_statfs(root, &sfs) == 0 && sfs.type == CGROUP2_SUPER_MAGIC;
     doc_yes_no(d, "cgroup2", v2, root,
                "boot with cgroup_no_v1=all, or set cgroup_root to an empty directory, which setup and start mount cgroup2 on");
     if (!v2)
@@ -698,7 +698,7 @@ static void check_device_filter(struct doctor *d) {
         doc_yes_no(d, "device_filter", false, "the kernel has no bpf system call, which loads the program", fix);
         return;
     }
-    if (lb_sys_geteuid() != 0) {
+    if (lc_kernel_geteuid() != 0) {
         doc_yes_no(d, "device_filter", false, "not known: only root may load the program", "sudo lightbox doctor");
         return;
     }
@@ -731,7 +731,7 @@ static void check_firewall_kernel(struct doctor *d, const container_network *net
     if (cfg_global.firewall_backend == FIREWALL_NFTABLES) {
         static const char fix[] = "boot a kernel with nf_tables with NAT, masquerading, conntrack, rejection and the bridge "
                                   "family (CONFIG_NF_TABLES_BRIDGE, CONFIG_NFT_BRIDGE_META)";
-        if (lb_sys_geteuid() != 0) {
+        if (lc_kernel_geteuid() != 0) {
             doc_check(d, "firewall_kernel", false, "not known: only root may ask the kernel, with nft --check",
                       "sudo lightbox doctor");
             return;
@@ -867,7 +867,7 @@ static void check_agent_idmap(struct doctor *d) {
     const char *paths[2] = { path_is_directory(bases) ? bases : cfg_global.lightbox_dir, cfg_global.container_dir };
     char text[2 * MAX_PATH + 96];
     bool cut = false;
-    if (lb_sys_geteuid() != 0) {
+    if (lc_kernel_geteuid() != 0) {
         doc_yes_no(d, "agent.idmap", false, "not known: only root may make an idmapped mount",
                    "sudo lightbox doctor --profile agent");
         return;
@@ -1062,7 +1062,7 @@ void cmd_doctor(int argc, char **argv) {
     if (nftables && cfg_global.firewall) {
         /* told, not counted: it is the host's to change */
         static char drops[1024];
-        if (lb_sys_geteuid() != 0) {
+        if (lc_kernel_geteuid() != 0) {
             doc_setting(d, "forward_drops", "unknown (doctor is not run as root)", NULL);
         } else {
             forward_drops_on_host(drops, sizeof(drops));

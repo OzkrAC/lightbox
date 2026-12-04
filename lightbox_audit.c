@@ -275,23 +275,23 @@ static int append_line(const char *line, size_t len) {
     audit_log_path(path);
     int flags = O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
     lc_sysret fd = lc_kernel_open_file(path, flags, MODE_PRIVATE_FILE);
-    if (fd == -LB_ENOENT) {
+    if (fd == -LC_ERR_NOENT) {
         /* <lightbox_dir> is made by setup and create; made here as they make it */
         (void)lc_kernel_mkdirat(AT_FDCWD, cfg_global.lightbox_dir, MODE_PRIVATE_DIR);
         fd = lc_kernel_open_file(path, flags, MODE_PRIVATE_FILE);
     }
     if (fd < 0)
         return (int)fd;
-    struct lb_statx stx;
-    lc_sysret rc = lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE, &stx);
-    if (rc >= 0 && (stx.stx_mode & LB_S_IFMT) != LB_S_IFREG)
-        rc = -LB_EINVAL;
+    lc_file_info stx;
+    lc_sysret rc = -lc_file_stat_fd((int32_t)fd, &stx).error;
+    if (rc >= 0 && stx.type != LC_DT_REG)
+        rc = -LC_ERR_INVAL;
     if (rc >= 0) {
         lc_sysret n;
         do
             n = lc_kernel_write_bytes((int32_t)fd, line, len);
-        while (n == -LB_EINTR);
-        rc = n < 0 ? n : (size_t)n == len ? 0 : -LB_EIO;    /* a line cut short */
+        while (n == -LC_ERR_INTR);
+        rc = n < 0 ? n : (size_t)n == len ? 0 : -LC_ERR_IO;    /* a line cut short */
     }
     lc_kernel_close_file((int32_t)fd);
     return (int)rc;
@@ -309,7 +309,7 @@ static int record(size_t (*fmt)(char *, const void *, const char *), const void 
     size_t size = (len + 4095) & ~(size_t)4095;
     char *buf = lc_kernel_map_memory(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (buf == MAP_FAILED)
-        return -LB_ENOMEM;
+        return -LC_ERR_NOMEM;
     (void)fmt(buf, what, time);
     int rc = append_line(buf, len);
     lc_kernel_unmap_memory(buf, size);
