@@ -44,6 +44,8 @@ Three settings name the directories: [`lightbox_dir`](configuration.html#conf-li
         ├── .changed              started or reset since that generation
         ├── .overlay-whole        its own files are all in rootfs/
         ├── console.log           what its init, its hook and its services print
+        ├── console.log.1         the lines before, once console.log reached half its cap
+        ├── .boot                 started with --restart always, and not stopped since
         ├── .runner               in a box of run: the run it belongs to
         └── .creating             while create or reset has not finished with it
 
@@ -55,7 +57,9 @@ Three settings name the directories: [`lightbox_dir`](configuration.html#conf-li
     ├── state                     its state
     ├── exit                      the status its init ended with
     ├── firewall                  a record of the firewall rules of its links
-    └── egress                    a record of the firewall rules of its --net
+    ├── egress                    a record of the firewall rules of its --net
+    ├── monitor                   while it is restarting: the monitor that waits
+    └── restarts                  its restarts in a row
 ```
 
 The three directories and each container's directory are mode 0700, and lightbox's own files in them 0600, all root's: root filesystems hold setuid programs and secrets that other users of the host must not reach, and the records beside them say what each container may do. Inside a root filesystem, the modes and the owners are the image's.
@@ -78,7 +82,9 @@ The three directories and each container's directory are mode 0700, and lightbox
 | `…/.generation` | Mode 0600, written by `export` and `import`: `<line> <number> <token>,…`, the line the container is of, its generation, and the tokens of the last 32 generations ([Images](#images)) |
 | `…/.changed` | An empty mark that a `start` or a `reset` of a container with `.generation` makes, and the next `export` takes away |
 | `…/.overlay-whole` | An empty mark, of an overlay: its own files are all in `rootfs/` ([below](#overlay)). `create`, `import`, `reset` and `import --replace` make it, and the first `start` of a container made before 0.10 does once it has looked |
-| `…/console.log` | Mode 0600, made by the first `start`. Appended to at every start; never rotated ([logs](#logs)) |
+| `…/console.log` | Mode 0600, made by the first `start`. Written by the container's monitor, a stamp before each line, and kept to half of the container's cap ([logs](#logs)) |
+| `…/console.log.1` | Mode 0600: what `console.log` held when it reached half of the cap, in the place of the one before |
+| `…/.boot` | An empty mark that a `start` of a container of `--restart always` makes once it runs, and `stop` and the end of its `--ttl` take away: `lightbox boot` starts the containers that have it ([At boot](internals.html#boot)) |
 | `…/.runner` | Mode 0600, in a box that `run` made. The PID and the start time of that `run`, by which the next `run` finds a box whose `run` is gone |
 | `…/.creating` | An empty mark that `create` and `reset` make, and take away when the container is whole. A container that has it is shown as `creating`, and `start` refuses it |
 | `<run_dir>` | Mode 0700, made by `setup`, and by `start` after a reboot. `setup --teardown` removes it when it is empty |
@@ -337,12 +343,23 @@ So with `--userns`, give a container a directory that belongs to the user whose 
 {.ref}
 | File | What is in it | How it grows |
 |---|---|---|
-| `<container_dir>/<name>/console.log` | The standard output and error of the container's init, of its `/init.sh` and of every service that started: what `lightbox logs <name>` shows ([logs](commands.html#logs)) | Appended to from one start to the next. `reset` keeps it; `rm` removes it with the container |
+| `<container_dir>/<name>/console.log`, `console.log.1` | The standard output and error of the container's init, of its `/init.sh` and of every service that started, and what lightbox says of the container: what `lightbox logs <name>` shows ([logs](commands.html#logs)) | Appended to from one start to the next, to the container's cap. `reset` keeps them; `rm` removes them with the container |
 | `<lightbox_dir>/audit.log` | Two lines of JSON for every `exec`, and so for the command of every `run`, of every box of the host: what `lightbox logs --audit <name>` shows of one box ([the audit log](commands.html#audit-log)) | Appended to for as long as the host has it. It outlives the boxes it is about |
 
 Both are mode 0600 in a directory of mode 0700, and neither is ever followed through a link. No container has either mounted, so what runs in one can neither read nor change them. What a command run with `exec` prints is in neither: it goes to whoever ran `exec`.
 
-Neither is rotated or limited yet. A container that prints without end fills the disk that `container_dir` is on.
+No process of a container holds `console.log` open. What the container's processes print goes into a pipe, and the container's [monitor](internals.html#monitor) writes it into the file, with a stamp before each line, the time its first byte came, in UTC to the millisecond, as the audit log has it:
+
+```text
+2026-12-04T10:15:02.137Z nginx: ready, listening on 0.0.0.0:80
+2026-12-04T10:15:09.004Z lightbox: the container's init was killed by signal 9; its monitor clears away what it left
+```
+
+`logs` takes the stamps away unless `--timestamps` is given, and reads them for `--since`. A log written before 0.12 has none, and is shown whole.
+
+The two files together are kept to the container's cap: `--log-size` where `create` was given one, and otherwise [`log_size`](configuration.html#conf-log_size) of `lightbox.conf`, 16M unless set. When a write would take `console.log` past half of it, the monitor copies the file to `console.log.1`, in the place of the one before, and empties `console.log`. A log over half of the cap at a start, as one of 0.11 can be, becomes `console.log.1` first. With `max` neither is ever rotated, and the log grows as it did before 0.12.
+
+Where the monitor is killed, the container's init writes the log from then on, without the cap, and says so in it. The audit log is not rotated or limited.
 
 ## Disk {#disk}
 
@@ -357,16 +374,16 @@ What takes room:
 | An image | The container's files, the snapshot among them, not compressed, wherever it was written | `du -sh <dir>` |
 | An overlay container | What it wrote, changed or removed | `du -sh /var/lib/lightbox/containers/*/rootfs` |
 | A copy | The base's size, each, and what the container wrote | the same |
-| `console.log` | Everything the container's services printed | `ls -lh /var/lib/lightbox/containers/*/console.log` |
+| `console.log`, `console.log.1` | What the container's services printed, to its cap: 16M for the two unless set | `ls -lh /var/lib/lightbox/containers/*/console.log*` |
 | `audit.log` | Two lines for every `exec` | `ls -lh /var/lib/lightbox/audit.log` |
 | A volume | Whatever the container writes there, on the filesystem of its source | |
 
 To free it:
 
-- `lightbox rm <name>` removes a container with all its own files and its `console.log`. Its volumes' sources stay, and so do its lines in the audit log.
+- `lightbox rm <name>` removes a container with all its own files and its log. Its volumes' sources stay, and so do its lines in the audit log.
 - `lightbox reset <name>` throws away what an overlay container wrote in its root.
 - `lightbox base ls` shows the snapshots that no container is on, with `-`, and `lightbox base rm <id>` removes them; a snapshot that `base import` made is one of them until a container is made of it.
-- `console.log` is opened to append, so it can be emptied while the container runs: `truncate -s 0 /var/lib/lightbox/containers/web/console.log`.
+- `console.log` is written by appending, so it can be emptied while the container runs, `truncate -s 0 /var/lib/lightbox/containers/web/console.log`, and `console.log.1` removed. `update` does not change a cap: `log_size`, read at each start, is the cap of every container that `create` gave no `--log-size`.
 - `audit.log` is opened anew for every line, so it can be moved aside. `logs --audit` then shows what is in the file that is there.
 - A directory in `bases/` whose name begins with a dot and ends in `.new` is a snapshot that a killed command did not finish. Nothing uses it, and the next command that takes a snapshot removes it, since 0.11.
 
