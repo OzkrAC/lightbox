@@ -1356,7 +1356,7 @@ static const char *const create_value_options[] = {
     "--oom-score", "--ttl", "--link", "--dns", "--profile", "--workspace", "--device", "-p", "--publish",
     "--restart", "--log-size",
 };
-static const char *const create_flag_options[] = { "--userns", "--read-only", "--copy", "--privileged", "--gpu" };
+static const char *const create_flag_options[] = { "--userns", "--read-only", "--copy", "--privileged", "--gpu", "--ipv6" };
 
 /*
  * --profile agent (ROADMAP 8.10): what this phase built, with one switch. A
@@ -1373,6 +1373,9 @@ static void agent_profile(container_config *cfg, bool net_given, bool full_copy)
         die("Error: --profile agent refuses --link");
     if (net_given && cfg->net == NET_NAT)
         die("Error: --profile agent refuses --net nat");
+    /* by the maintainer's word of 2026-11-25: its rules are IPv4's (N.3) */
+    if (cfg->ipv6)
+        die("Error: --profile agent refuses --ipv6: an agent's box has IPv4 alone");
     if (!cfg->seccomp_allow)
         die("Error: --profile agent refuses --seccomp deny");
     if (full_copy)
@@ -1674,6 +1677,8 @@ static void cmd_create(int argc, char **argv) {
             cfg.read_only = true;
         } else if (streq(opt, "--gpu")) {
             cfg.gpu = true;
+        } else if (streq(opt, "--ipv6")) {
+            cfg.ipv6 = true;
         } else if (streq(opt, "--oom-score")) {
             const char *value = option_value(argc, argv, &i);
             if (!parse_oom_score(value, &cfg.oom_score))
@@ -1788,6 +1793,16 @@ static void cmd_create(int argc, char **argv) {
             "firewall = false; create the container with --net nat or --net none");
     if (cfg.net == NET_PROXY && !cfg_global.firewall)
         die("Error: --net proxy needs lightbox's firewall rules, and lightbox.conf has firewall = false");
+    /* --ipv6 (ROADMAP N.3): with nat and outside, on a host that opted in */
+    if (cfg.ipv6) {
+        if (cfg.net == NET_NONE)
+            die("Error: a container with --net none has no network for --ipv6");
+        if (cfg.net == NET_PROXY)
+            die("Error: a container with --net proxy reaches its proxy over IPv4 and nothing else: no --ipv6");
+        const char *wrong = ipv6_unusable();
+        if (wrong)
+            die2("Error: --ipv6 cannot be given here: ", wrong);
+    }
 
     /* check if container already exists */
     char cdir[MAX_PATH], root[MAX_PATH];
@@ -2195,6 +2210,9 @@ struct child_args {
     uint32_t     address;                   /* eth0's, on the network of prefix bits */
     int          prefix;
     uint32_t     gateway;                   /* the bridge's, eth0's default route */
+    bool         has6;                      /* --ipv6: eth0 has address6/64 too, and the route through gateway6 */
+    uint8_t      address6[16];
+    uint8_t      gateway6[16];
     int          stop_grace;                /* seconds the container gets to end, unless a stop says otherwise */
     /* The mount namespace start was run in, where start made the root of a
      * --userns box in one of its own: the monitor goes back to it once init
@@ -2721,15 +2739,24 @@ static int open_target_path(int target_pid, const char *suffix) {
 }
 
 /*
- * Switch IPv6 off in the network namespace of a process, for the interfaces
- * it has and the ones it gets. A container gets an IPv4 address and IPv4
- * firewall rules; left on, IPv6 would give its interface a link-local address
- * by itself, and a way to its neighbours that none of those rules cover.
+ * IPv6 in the network namespace of a process, for the interfaces it has and
+ * the ones it gets, before eth0 is there.
  *
- * The setting is read and written through /proc/sys of whoever asks, so a
- * child joins the namespace and writes it there. 0, or -1.
+ * Off, for a box without --ipv6: it gets an IPv4 address and IPv4 firewall
+ * rules; left on, IPv6 would give its interface a link-local address by
+ * itself, and a way to its neighbours that none of those rules cover.
+ *
+ * On, for a box of --ipv6 (ROADMAP N.3): the address init gives eth0 and
+ * nothing else. No router advertisement is taken, so no other box, nor one
+ * of --privileged, can give it a route or a prefix; no address is made of a
+ * prefix or a temporary one; no redirect is taken; none is solicited; and
+ * no duplicate detection, which lightbox's addresses need none of and which
+ * would hold an address back for a second.
+ *
+ * The settings are read and written through /proc/sys of whoever asks, so a
+ * child joins the namespace and writes them there. 0, or -1.
  */
-static int netns_disable_ipv6(int target_pid) {
+static int netns_ipv6(int target_pid, bool on) {
     lc_sysret child = lc_kernel_fork();
     if (child < 0)
         return -1;
@@ -2739,10 +2766,32 @@ static int netns_disable_ipv6(int target_pid) {
         if (fd < 0 || lc_kernel_setns(fd, CLONE_NEWNET) < 0)
             lc_kernel_exit(failure_status);
         if (!lc_file_exists("/proc/sys/net/ipv6/conf").value)
-            lc_kernel_exit(0);      /* a kernel without IPv6 has nothing to switch off */
-        if (write_text("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1", 0, LC_FILE_WRITE_EXISTING).error ||
-            write_text("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1", 0, LC_FILE_WRITE_EXISTING).error)
-            lc_kernel_exit(failure_status);
+            lc_kernel_exit(on ? failure_status : 0);   /* without IPv6 there is nothing to switch off */
+        static const char *const off[] = { "disable_ipv6=1" };
+        static const char *const settings[] = {
+            "accept_ra=0", "autoconf=0", "accept_redirects=0", "router_solicitations=0", "accept_dad=0",
+            "use_tempaddr=0", "disable_ipv6=0",
+        };
+        const char *const *list = on ? settings : off;
+        size_t count = on ? sizeof(settings) / sizeof(settings[0]) : 1;
+        for (int which = 0; which < 2; which++) {
+            for (size_t i = 0; i < count; i++) {
+                char path[96], value[4];
+                size_t eq = 0;
+                while (list[i][eq] != '=')
+                    eq++;
+                bool cut = false;
+                size_t pos = str_append(path, 0, which ? "/proc/sys/net/ipv6/conf/default/"
+                                                       : "/proc/sys/net/ipv6/conf/all/", sizeof(path), &cut);
+                if (pos + eq >= sizeof(path))
+                    lc_kernel_exit(failure_status);
+                lc_bytes_copy(path + pos, list[i], eq);
+                path[pos + eq] = '\0';
+                str_append(value, 0, list[i] + eq + 1, sizeof(value), &cut);
+                if (cut || write_text(path, value, 0, LC_FILE_WRITE_EXISTING).error)
+                    lc_kernel_exit(failure_status);
+            }
+        }
         lc_kernel_exit(0);
     }
 
@@ -5513,7 +5562,8 @@ static void build_container(const struct child_args *ca) {
      * of the image is run: its tools are not needed, and not trusted with
      * what init may do. */
     if (loopback_up() != 0 ||
-        (ca->address && container_interface_up(ca->address, ca->prefix, ca->gateway) != 0))
+        (ca->address && container_interface_up(ca->address, ca->prefix, ca->gateway, ca->has6 ? ca->address6 : NULL,
+                                                ca->gateway6) != 0))
         lc_kernel_exit(failure_status);
 }
 
@@ -5982,6 +6032,22 @@ static void start_one(const char *name, int hook_wait) {
         if (why)
             die_about_address(ip, why);
     }
+    /* --ipv6 (ROADMAP N.3): its address is its IPv4 one's in subnet6 */
+    bool has6 = networked && config.ipv6;
+    uint8_t address6[16] = { 0 }, gateway6[16] = { 0 };
+    if (has6) {
+        const char *why6 = ipv6_unusable();
+        if (why6) {
+            print_str(STDERR, "Error: container '");
+            print_str(STDERR, name);
+            print_str(STDERR, "' has --ipv6, and IPv6 cannot be given it here: ");
+            print_str(STDERR, why6);
+            lc_print_char(STDERR, '\n');
+            lc_kernel_exit(failure_status);
+        }
+        address6_of(&net, addr, address6);
+        address6_of(&net, net.gateway, gateway6);
+    }
 
     /* --net outside and proxy are lightbox's firewall rules, which it is not
      * started without */
@@ -6226,6 +6292,7 @@ static void start_one(const char *name, int hook_wait) {
         .address = addr,
         .prefix = net.prefix,
         .gateway = net.gateway,
+        .has6 = has6,
         .stop_grace = cfg_global.stop_timeout,
         .can_restart = restart_copy >= 0,
         .restart_fd = (int32_t)restart_copy,
@@ -6234,6 +6301,8 @@ static void start_one(const char *name, int hook_wait) {
         .read_only = read_only,
         .seccomp_allow = config.seccomp_allow,
     };
+    lc_bytes_copy(ca.address6, address6, sizeof(ca.address6));
+    lc_bytes_copy(ca.gateway6, gateway6, sizeof(ca.gateway6));
     int clone_flags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET |
                       (config.userns ? CLONE_NEWUSER : 0);
 
@@ -6284,8 +6353,9 @@ static void start_one(const char *name, int hook_wait) {
         goto fail_start;
 
     /* before the namespace has an interface that could come up with it */
-    if (netns_disable_ipv6(child_pid) != 0) {
-        start_err = "failed to switch IPv6 off in the container";
+    if (netns_ipv6(child_pid, config.ipv6 && networked) != 0) {
+        start_err = config.ipv6 && networked ? "failed to set IPv6 up in the container"
+                                             : "failed to switch IPv6 off in the container";
         goto fail_start;
     }
 
@@ -8351,8 +8421,9 @@ static void cmd_teardown(void) {
 
 /* ─── Usage ─────────────────────────────────────────────────────────────── */
 
-/* Each command's lines of the usage, as `lightbox <command> --help` prints them. */
-static const struct { const char *name; const char *text; } command_help[] = {
+/* Each command's lines of the usage, as `lightbox <command> --help` prints
+ * them; more, where they do not fit in one string as C has it. */
+static const struct { const char *name; const char *text; const char *more; } command_help[] = {
     { "create",
         "  create <name> [<ip>] [options]\n"
         "                                Create a new container; without <ip>, the lowest free address\n"
@@ -8384,7 +8455,10 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "                                only (the default); nat, the network as before 0.8; none,\n"
         "                                nothing; proxy:<port>, that port of the gateway, where a\n"
         "                                proxy listens, and nothing else\n"
-        "         --oom-score <n>        OOM score adjustment (default: 500)\n"
+        "         --ipv6                 IPv6 too, with --net outside or nat: an address of subnet6 of\n"
+        "                                lightbox.conf, under the same rules; needs ipv6 = true there\n"
+        "         --oom-score <n>        OOM score adjustment (default: 500)\n",
+        /* more */
         "         --ttl <duration>       How long it may run from each start, such as 30m or 8h; then\n"
         "                                it stops as stop stops it, and is expired\n"
         "         --restart <policy>     When its monitor starts it again after it ended by itself:\n"
@@ -8406,25 +8480,25 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "         --workspace <dir>      The directory at /workspace, where every exec runs\n" },
     { "start",
         "  start  <name>... [-t <seconds>]  Start stopped containers, one after the other\n"
-        "         -t <seconds>            How long to wait for /init.sh (default: 30, 0: do not wait)\n" },
+        "         -t <seconds>            How long to wait for /init.sh (default: 30, 0: do not wait)\n", NULL },
     { "stop",
         "  stop   <name>... [-t <seconds>]  Stop running containers, one after the other\n"
-        "         -t <seconds>            How long their processes get to end (default: 10)\n" },
+        "         -t <seconds>            How long their processes get to end (default: 10)\n", NULL },
     { "add-vol",
-        "  add-vol <name> <src:dst[:ro]> Add a volume to an existing container\n" },
+        "  add-vol <name> <src:dst[:ro]> Add a volume to an existing container\n", NULL },
     { "rm-vol",
-        "  rm-vol <name> <dst>           Remove the volume at a destination\n" },
+        "  rm-vol <name> <dst>           Remove the volume at a destination\n", NULL },
     { "restart",
-        "  restart <name>... [-t <seconds>]  Stop containers that run, as stop does, and start them\n" },
+        "  restart <name>... [-t <seconds>]  Stop containers that run, as stop does, and start them\n", NULL },
     { "reset",
         "  reset  <name>... [-t <seconds>]  Make the root filesystem of containers their base's again,\n"
-        "                                without a copy; one that runs is stopped first. Volumes are kept\n" },
+        "                                without a copy; one that runs is stopped first. Volumes are kept\n", NULL },
     { "update",
         "  update <name> [--mem <limit>] [--pids <limit>] [--cpu <num>]\n"
         "                                Change a container's limits, live if it runs and from its next\n"
-        "                                start in any case\n" },
+        "                                start in any case\n", NULL },
     { "rm",
-        "  rm     [-f] <name>...         Remove containers; -f kills one that runs first\n" },
+        "  rm     [-f] <name>...         Remove containers; -f kills one that runs first\n", NULL },
     { "exec",
         "  exec   <name> [options] [--] [cmd [args...]]  Run a command in a running container\n"
         "         --user <name|uid[:gid]> Who to run it as (default: root)\n"
@@ -8433,7 +8507,7 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "         --timeout <duration>    End it, and all it started, after this long, such as 30s,\n"
         "                                 5m or 1.5h; exec then exits with 124\n"
         "         exec exits with the command's status, or 128 plus the signal that ended it; with\n"
-        "         125 when lightbox failed, 126 when the command could not be run, 127 when not found\n" },
+        "         125 when lightbox failed, 126 when the command could not be run, 127 when not found\n", NULL },
     { "cp",
         "  cp     [-a] <host path> <box>:<path>  Copy a file, a link or a directory into a box, or out\n"
         "  cp     [-a] <box>:<path> <host path>  of one: into <path> where it is a directory, and else\n"
@@ -8442,32 +8516,32 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "                                owner's of the directory it goes into. No setuid or setgid bit\n"
         "                                and no device either way. A box that does not run has its\n"
         "                                root mounted for the copy, without its volumes, /tmp, /run,\n"
-        "                                /dev, /proc or /sys\n" },
+        "                                /dev, /proc or /sys\n", NULL },
     { "run",
         "  run    [create options] [exec options] [--] [cmd [args...]]\n"
         "                                Create a box, start it, run a command in it as exec runs it,\n"
         "                                and remove it; run exits as exec does. A box whose run was\n"
-        "                                killed is removed by the next run\n" },
+        "                                killed is removed by the next run\n", NULL },
     { "logs",
         "  logs   <name> [-f] [--since <time>] [--timestamps] [--audit]\n"
         "                                Show what the container has printed; -f follows it. --audit\n"
         "                                shows what exec and run asked of it, kept after it is removed\n"
         "         --since <time>         The lines from a time on: 2026-12-04T22:00:00Z, a date, or a\n"
         "                                duration back from now, such as 10m\n"
-        "         --timestamps           Each line with the time it was printed, in UTC\n" },
+        "         --timestamps           Each line with the time it was printed, in UTC\n", NULL },
     { "inspect",
-        "  inspect <name> [--json]       Show a container's configuration and state; --json as JSON\n" },
+        "  inspect <name> [--json]       Show a container's configuration and state; --json as JSON\n", NULL },
     { "doctor",
         "  doctor [--json] [--profile agent]\n"
         "                                Check what lightbox needs of this host, and say how to fix what\n"
         "                                is missing; --json as JSON. --profile agent checks what a box of\n"
-        "                                that profile needs too\n" },
+        "                                that profile needs too\n", NULL },
     { "ls",
-        "  ls [--json]                   List all containers\n" },
+        "  ls [--json]                   List all containers\n", NULL },
     { "export",
         "  export <name> <dir>           Write a container that is not running as an image in <dir>,\n"
         "                                which is made, or holds the image of its export before: an OCI\n"
-        "                                image layout, as skopeo and oras carry one to a registry\n" },
+        "                                image layout, as skopeo and oras carry one to a registry\n", NULL },
     { "import",
         "  import <dir> <name> --replace [--force]\n"
         "                                Put the image in the place of a container that is there and not\n"
@@ -8478,30 +8552,36 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "                                Make a container of the image in <dir>, an OCI image layout, with\n"
         "                                the options of create but --rootfs and --base. Every blob is held to the\n"
         "                                digest it is named by first. The limits no option gives are the\n"
-        "                                image's, where they are no more than lightbox.conf's; as root\n" },
+        "                                image's, where they are no more than lightbox.conf's; as root\n", NULL },
     { "base",
         "  base ls                       List the snapshots of bases that containers overlay\n"
         "  base add <dir>                Take a new snapshot of a base, for the containers made after it\n"
         "  base import <dir>             Unpack the image in <dir>, an OCI image layout as skopeo copies\n"
         "                                one from a registry, into a snapshot, for create --base; as root\n"
-        "  base rm <id>...               Remove snapshots that no container uses\n" },
+        "  base rm <id>...               Remove snapshots that no container uses\n", NULL },
     { "setup",
         "  setup                         Setup host networking\n"
-        "  setup --teardown              Take lightbox's host network away, when no container runs\n" },
+        "  setup --teardown              Take lightbox's host network away, when no container runs\n", NULL },
     { "reload",
         "  reload                        Put lightbox's firewall rules and bridge in again, and the links\n"
-        "                                of running containers, after a firewall's reload took them\n" },
+        "                                of running containers, after a firewall's reload took them\n", NULL },
     { "boot",
         "  boot                          Start the containers of --restart always that ran and that no\n"
-        "                                stop stopped, as a host's init system asks at boot\n" },
+        "                                stop stopped, as a host's init system asks at boot\n", NULL },
 };
 #define COMMANDS (sizeof(command_help) / sizeof(command_help[0]))
 
-static const char *help_of(const char *command) {
+static int help_index(const char *command) {
     for (size_t i = 0; i < COMMANDS; i++)
         if (streq(command_help[i].name, command))
-            return command_help[i].text;
-    return NULL;
+            return (int)i;
+    return -1;
+}
+
+static void print_help_of(int32_t fd, size_t i) {
+    print_str(fd, command_help[i].text);
+    if (command_help[i].more)
+        print_str(fd, command_help[i].more);
 }
 
 static bool asks_for_help(const char *arg) {
@@ -8512,12 +8592,12 @@ static bool asks_for_help(const char *arg) {
 static void print_usage(int32_t fd, const char *command) {
     print_str(fd, "Usage: lightbox [--config <path>] <command> [args]\n\n");
     if (command) {
-        print_str(fd, help_of(command));
+        print_help_of(fd, (size_t)help_index(command));
         return;
     }
     print_str(fd, "Commands:\n");
     for (size_t i = 0; i < COMMANDS; i++)
-        print_str(fd, command_help[i].text);
+        print_help_of(fd, i);
     print_str(fd,
         "\n"
         "  --config <path>                              The lightbox.conf to read (default:\n"
@@ -8599,7 +8679,7 @@ int main(int argc, char **argv, char **envp) {
     if (asks_for_help(args[0]) || streq(args[0], "help")) {
         if (nargs == 1)
             help(NULL);
-        if (nargs == 2 && help_of(args[1]))
+        if (nargs == 2 && help_index(args[1]) >= 0)
             help(args[1]);
         die2(nargs == 2 ? "Error: there is no such command: " : "Error: unexpected argument: ", args[nargs == 2 ? 1 : 2]);
     }
@@ -8608,7 +8688,7 @@ int main(int argc, char **argv, char **envp) {
             die2("Error: unexpected argument: ", args[1]);
         version();
     }
-    if (nargs > 1 && asks_for_help(args[1]) && help_of(args[0]))
+    if (nargs > 1 && asks_for_help(args[1]) && help_index(args[0]) >= 0)
         help(args[0]);
 
     /* load configuration: built-in defaults → lightbox.conf → env vars */

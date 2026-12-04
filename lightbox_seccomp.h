@@ -113,6 +113,24 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
 #define LB_SECCOMP_NR_SOCKET_AARCH64      198
 #define LB_SECCOMP_NR_SOCKETPAIR_X86_64   53
 #define LB_SECCOMP_NR_SOCKETPAIR_AARCH64  199
+#define LB_SECCOMP_NR_SETSOCKOPT_X86_64   54
+#define LB_SECCOMP_NR_SETSOCKOPT_AARCH64  208
+
+/*
+ * The socket options that let a socket send from an address that is not
+ * its own, the same on both targets: IP_FREEBIND of SOL_IP and
+ * IPV6_FREEBIND of SOL_IPV6. In both profiles, setsockopt of either answers
+ * EPERM (ROADMAP N.3). With either, IPv6 takes any source address that a
+ * socket gives with IPV6_PKTINFO, or binds to, though the box has no
+ * capability: the rules of --net outside, which know a box by its source
+ * address, would not know it. IPv4 refuses a source that is not the
+ * host's own without IP_TRANSPARENT, which needs CAP_NET_ADMIN; a box has
+ * no use for either option.
+ */
+#define LB_SECCOMP_SOL_IP            0
+#define LB_SECCOMP_IP_FREEBIND       15
+#define LB_SECCOMP_SOL_IPV6          41
+#define LB_SECCOMP_IPV6_FREEBIND     78
 
 /* AF_UNIX, AF_INET, AF_INET6 and AF_NETLINK, the same on both targets */
 #define LB_SECCOMP_AF_UNIX           1
@@ -659,6 +677,7 @@ struct lb_seccomp_mode {
 #  define LB_SECCOMP_NR_CLONE     LB_SECCOMP_NR_CLONE_X86_64
 #  define LB_SECCOMP_NR_SOCKET    LB_SECCOMP_NR_SOCKET_X86_64
 #  define LB_SECCOMP_NR_SOCKETPAIR LB_SECCOMP_NR_SOCKETPAIR_X86_64
+#  define LB_SECCOMP_NR_SETSOCKOPT LB_SECCOMP_NR_SETSOCKOPT_X86_64
 #  define LB_SECCOMP_PROG_HEAD    6
 #  define LB_SC_ROW(name, x86_64, aarch64, err)  { x86_64, err },
 #  define LB_SC_ROW_X86_64(name, nr, err)        { nr, err },
@@ -676,6 +695,7 @@ struct lb_seccomp_mode {
 #  define LB_SECCOMP_NR_CLONE     LB_SECCOMP_NR_CLONE_AARCH64
 #  define LB_SECCOMP_NR_SOCKET    LB_SECCOMP_NR_SOCKET_AARCH64
 #  define LB_SECCOMP_NR_SOCKETPAIR LB_SECCOMP_NR_SOCKETPAIR_AARCH64
+#  define LB_SECCOMP_NR_SETSOCKOPT LB_SECCOMP_NR_SETSOCKOPT_AARCH64
 #  define LB_SECCOMP_PROG_HEAD    4
 #  define LB_SC_ROW(name, x86_64, aarch64, err)  { aarch64, err },
 #  define LB_SC_ROW_X86_64(name, nr, err)
@@ -734,9 +754,10 @@ static const uint32_t LB_SECCOMP_SOCKETPAIR_FAMILY_TABLE[] = { LB_SECCOMP_SOCKET
 #define LB_SECCOMP_SOCKETPAIR_FAMILY_LEN \
     (sizeof(LB_SECCOMP_SOCKETPAIR_FAMILY_TABLE) / sizeof(LB_SECCOMP_SOCKETPAIR_FAMILY_TABLE[0]))
 
-/* four and one per family for socket and for socketpair, in both */
+/* four and one per family for socket and for socketpair, and ten for
+ * setsockopt, in both */
 #define LB_SECCOMP_SOCKET_PROG_LEN \
-    (4 + LB_SECCOMP_SOCKET_FAMILY_LEN + 4 + LB_SECCOMP_SOCKETPAIR_FAMILY_LEN)
+    (4 + LB_SECCOMP_SOCKET_FAMILY_LEN + 4 + LB_SECCOMP_SOCKETPAIR_FAMILY_LEN + 10)
 
 /* Instructions in the deny-list: the head, two per row, those of the mode
  * rows and of socket and socketpair, four for clone and the final allow.
@@ -831,6 +852,20 @@ static inline size_t lb_seccomp_program(struct lb_sock_filter *prog, int allow) 
         LB_STMT(LB_BPF_RET_K, LB_SECCOMP_RET_ERRNO | LB_SC_EAFNOSUPPORT);
         LB_STMT(LB_BPF_RET_K, LB_SECCOMP_RET_ALLOW);
     }
+
+    /* setsockopt: EPERM for IP_FREEBIND of SOL_IP and IPV6_FREEBIND of
+     * SOL_IPV6, the level its second argument and the option its third;
+     * any other is allowed, as both profiles allow the call */
+    LB_JUMP(LB_BPF_JEQ_K, LB_SECCOMP_NR_SETSOCKOPT, 0, 9);
+    LB_STMT(LB_BPF_LD_W_ABS, LB_SECCOMP_DATA_ARG_LO(1));
+    LB_JUMP(LB_BPF_JEQ_K, LB_SECCOMP_SOL_IPV6, 0, 2);
+    LB_STMT(LB_BPF_LD_W_ABS, LB_SECCOMP_DATA_ARG_LO(2));
+    LB_JUMP(LB_BPF_JEQ_K, LB_SECCOMP_IPV6_FREEBIND, 3, 4);
+    LB_JUMP(LB_BPF_JEQ_K, LB_SECCOMP_SOL_IP, 0, 3);
+    LB_STMT(LB_BPF_LD_W_ABS, LB_SECCOMP_DATA_ARG_LO(2));
+    LB_JUMP(LB_BPF_JEQ_K, LB_SECCOMP_IP_FREEBIND, 0, 1);
+    LB_STMT(LB_BPF_RET_K, LB_SECCOMP_RET_ERRNO | LB_SC_EPERM);
+    LB_STMT(LB_BPF_RET_K, LB_SECCOMP_RET_ALLOW);
 
     if (!allow) {
         /* clone may create processes and threads but not namespaces, which

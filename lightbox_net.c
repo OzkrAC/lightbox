@@ -88,6 +88,140 @@ void format_ipv4(char out[IPV4_TEXT_MAX], uint32_t addr) {
     }
 }
 
+static int hex_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool parse_ipv6(const char *text, uint8_t addr[16]) {
+    if (!text)
+        return false;
+    uint16_t groups[8];
+    int n = 0, gap = -1;
+    const char *p = text;
+    if (p[0] == ':') {
+        if (p[1] != ':')
+            return false;
+        gap = 0;
+        p += 2;
+    }
+    while (*p) {
+        uint32_t value = 0;
+        int digits = 0;
+        for (int h; (h = hex_value(*p)) >= 0; p++) {
+            if (digits == 4)
+                return false;
+            value = value * 16u + (uint32_t)h;
+            digits++;
+        }
+        if (digits == 0 || n == 8)
+            return false;
+        groups[n++] = (uint16_t)value;
+        if (*p == '\0')
+            break;
+        if (*p != ':')
+            return false;
+        p++;
+        if (*p == ':') {
+            if (gap >= 0)
+                return false;
+            gap = n;
+            p++;
+        } else if (*p == '\0') {
+            return false;           /* one colon at the end */
+        }
+    }
+    if (gap < 0 ? n != 8 : n > 7)
+        return false;
+    uint16_t full[8] = { 0 };
+    int head = gap < 0 ? n : gap;
+    for (int i = 0; i < head; i++)
+        full[i] = groups[i];
+    for (int i = head; i < n; i++)
+        full[8 - (n - i)] = groups[i];
+    for (int i = 0; i < 8; i++) {
+        addr[2 * i] = (uint8_t)(full[i] >> 8);
+        addr[2 * i + 1] = (uint8_t)full[i];
+    }
+    return true;
+}
+
+void format_ipv6(char out[IPV6_TEXT_MAX], const uint8_t addr[16]) {
+    uint16_t g[8];
+    for (int i = 0; i < 8; i++)
+        g[i] = (uint16_t)((addr[2 * i] << 8) | addr[2 * i + 1]);
+    int best = -1, best_len = 1;
+    for (int i = 0; i < 8; ) {
+        int len = 0;
+        while (i + len < 8 && g[i + len] == 0)
+            len++;
+        if (len > best_len) {
+            best = i;
+            best_len = len;
+        }
+        i += len ? len : 1;
+    }
+    static const char digits[] = "0123456789abcdef";
+    size_t pos = 0;
+    for (int i = 0; i < 8; i++) {
+        if (i == best) {
+            out[pos++] = ':';
+            out[pos++] = ':';
+            i += best_len - 1;
+            continue;
+        }
+        if (i > 0 && i != best + best_len)
+            out[pos++] = ':';
+        bool started = false;
+        for (int shift = 12; shift >= 0; shift -= 4) {
+            int d = (g[i] >> shift) & 0xf;
+            if (d || started || shift == 0) {
+                out[pos++] = digits[d];
+                started = true;
+            }
+        }
+    }
+    out[pos] = '\0';
+}
+
+const char *subnet6_parse(const char *text, uint8_t prefix[16]) {
+    const char *slash = text;
+    while (*slash && *slash != '/')
+        slash++;
+    size_t len = (size_t)(slash - text);
+    char address[IPV6_TEXT_MAX];
+    if (*slash != '/' || len >= sizeof(address) || !streq(slash + 1, "64"))
+        return "is not <IPv6 address>/64";
+    lc_bytes_copy(address, text, len);
+    address[len] = '\0';
+    if (!parse_ipv6(address, prefix))
+        return "is not <IPv6 address>/64";
+    if (prefix[0] != 0xfd)
+        return "is not in fd00::/8, the unique local addresses a host draws for itself";
+    for (int i = 8; i < 16; i++)
+        if (prefix[i])
+            return "has bits set past its 64th";
+    return NULL;
+}
+
+void subnet6_text(char out[CIDR6_TEXT_MAX], const container_network *net) {
+    format_ipv6(out, net->prefix6);
+    char digits[4];
+    bool cut = false;
+    fmt_int(digits, SUBNET6_PREFIX);
+    str_append(out, str_append(out, lc_string_length(out), "/", CIDR6_TEXT_MAX, &cut), digits, CIDR6_TEXT_MAX, &cut);
+}
+
+void address6_of(const container_network *net, uint32_t addr, uint8_t out[16]) {
+    uint32_t host = addr & ~(0xffffffffu << (32 - net->prefix));
+    lc_bytes_copy(out, net->prefix6, 8);
+    lc_bytes_fill(out + 8, 0, 4);
+    for (int i = 0; i < 4; i++)
+        out[12 + i] = (uint8_t)(host >> (24 - 8 * i));
+}
+
 static void with_prefix(char out[CIDR_TEXT_MAX], uint32_t addr, int prefix) {
     format_ipv4(out, addr);
     size_t pos = lc_string_length(out);
@@ -114,6 +248,7 @@ void subnet_text(char out[CIDR_TEXT_MAX], const container_network *net) {
 const char *container_network_parse(const char *subnet, const char *gw, container_network *net,
                                     const char **setting) {
     *setting = "subnet";
+    net->has6 = false;          /* subnet6 is container_network_load_or_die's */
     const char *slash = subnet;
     while (*slash && *slash != '/')
         slash++;
@@ -145,9 +280,44 @@ const char *container_network_parse(const char *subnet, const char *gw, containe
     return NULL;
 }
 
+/* ipv6 = true without subnet6, or with one that is no /64 of fd00::/8: said,
+ * with one drawn at random for this host as RFC 4193 asks, to be written. */
+[[noreturn]] static void die_subnet6(const char *wrong) {
+    print_str(STDERR, "Error: ipv6 = true in lightbox.conf, and subnet6 ");
+    if (wrong) {
+        print_str(STDERR, wrong);
+        print_str(STDERR, ": ");
+        print_str(STDERR, cfg_global.subnet6);
+    } else {
+        print_str(STDERR, "is not set");
+    }
+    uint8_t drawn[16] = { 0xfd };
+    if (!lc_random_bytes(drawn + 1, 5).error) {
+        char text[IPV6_TEXT_MAX];
+        format_ipv6(text, drawn);
+        print_str(STDERR, ".\nIt is the /64 of fd00::/8 that boxes of --ipv6 and the bridge are on, its 40 bits\n"
+                          "after fd drawn at random once for this host. One drawn just now:\n  subnet6 = ");
+        print_str(STDERR, text);
+        print_str(STDERR, "/64\n");
+    } else {
+        print_str(STDERR, ".\nIt is the /64 of fd00::/8 that boxes of --ipv6 and the bridge are on, its 40 bits\n"
+                          "after fd drawn at random once for this host\n");
+    }
+    lc_kernel_exit(failure_status);
+}
+
 void container_network_load_or_die(container_network *net) {
     const char *setting;
     const char *wrong = container_network_parse(cfg_global.subnet, cfg_global.gw, net, &setting);
+    net->has6 = false;
+    if (!wrong && cfg_global.ipv6) {
+        if (!cfg_global.subnet6[0])
+            die_subnet6(NULL);
+        const char *wrong6 = subnet6_parse(cfg_global.subnet6, net->prefix6);
+        if (wrong6)
+            die_subnet6(wrong6);
+        net->has6 = true;
+    }
     if (!wrong)
         return;
     print_str(STDERR, "Error: ");
@@ -305,6 +475,20 @@ static const char *const OUTSIDE_REFUSED[] = {
     "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3",
 };
 #define NOUTSIDE_REFUSED (sizeof(OUTSIDE_REFUSED) / sizeof(OUTSIDE_REFUSED[0]))
+/*
+ * The same over IPv6 (ROADMAP N.3): the unspecified address, loopback and
+ * the old IPv4-compatible ones (::/96); IPv4-mapped (::ffff:0:0/96); the
+ * well-known and the local-use prefixes of NAT64, which a translator takes
+ * to an IPv4 address, private ones too; discard; Teredo and 6to4, which
+ * carry an IPv4 address too; the benchmark range; unique local addresses,
+ * the boxes' and any of the host's networks among them; link-local;
+ * site-local, which is no more; and multicast.
+ */
+static const char *const OUTSIDE_REFUSED6[] = {
+    "::/96", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001::/32", "2001:2::/48",
+    "2002::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+};
+#define NOUTSIDE_REFUSED6 (sizeof(OUTSIDE_REFUSED6) / sizeof(OUTSIDE_REFUSED6[0]))
 /* How what is refused is refused, at once: TCP with a reset, the rest with
  * ICMP "administratively prohibited". Not TCP with the ICMP: it comes back
  * across the veth while connect() still holds its socket, and the kernel
@@ -492,6 +676,56 @@ int firewall_remove_links(const char *name) {
 
 bool net_has_rules(int mode) { return mode == NET_OUTSIDE || mode == NET_PROXY; }
 
+static bool ipv6_forwarding_on(void) {
+    char forwarding[8];
+    return read_file("/proc/sys/net/ipv6/conf/all/forwarding", forwarding, sizeof(forwarding)) > 0 &&
+           forwarding[0] == '1';
+}
+
+/* Why the bridge's IPv6 and the rules for it cannot be made here, or NULL. */
+static const char *ipv6_unmakeable(void) {
+    if (!cfg_global.ipv6)
+        return "lightbox.conf has ipv6 = false. ipv6 = true and subnet6 give the boxes of this host\n"
+               "that ask for it IPv6, and setup makes the bridge the gateway of subnet6";
+    if (cfg_global.firewall && cfg_global.firewall_backend == FIREWALL_IPTABLES)
+        return "firewall_backend = iptables in lightbox.conf, and lightbox has no ip6tables rules yet;\n"
+               "firewall_backend = nftables has the rules for IPv6";
+    if (!lc_file_exists("/proc/sys/net/ipv6/conf").value)
+        return "this kernel has no IPv6: it was built without it, or booted with ipv6.disable=1";
+    return NULL;
+}
+
+/* Why a box cannot be given IPv6 here, or NULL: that, or forwarding off. */
+const char *ipv6_unusable(void) {
+    const char *why = ipv6_unmakeable();
+    if (why)
+        return why;
+    if (cfg_global.firewall && !ipv6_forwarding_on())
+        return "IPv6 forwarding is off, and lightbox does not turn it on. With it on, this host\n"
+               "forwards IPv6 between all of its interfaces but where its own rules say otherwise, and an\n"
+               "interface takes router advertisements, and the default route they give, only with\n"
+               "accept_ra = 2. Turn it on with rules of this host's, and set accept_ra = 2 on the\n"
+               "interface whose IPv6 route comes from router advertisements:\n"
+               "  sysctl -w net.ipv6.conf.all.forwarding=1\n"
+               "  sysctl -w net.ipv6.conf.<interface>.accept_ra=2";
+    return NULL;
+}
+
+bool box_ipv6_text(const char *ip, char out[IPV6_TEXT_MAX]) {
+    container_network net;
+    const char *setting;
+    uint32_t addr;
+    if (!cfg_global.ipv6 || container_network_parse(cfg_global.subnet, cfg_global.gw, &net, &setting) != NULL ||
+        subnet6_parse(cfg_global.subnet6, net.prefix6) != NULL || !parse_ipv4(ip, &addr) ||
+        address_unusable(&net, addr) != NULL)
+        return false;
+    net.has6 = true;
+    uint8_t six[16];
+    address6_of(&net, addr, six);
+    format_ipv6(out, six);
+    return true;
+}
+
 /* An address as format_ipv4 writes it, and no other text. */
 static bool plain_ipv4(const char *text) {
     uint32_t addr;
@@ -598,9 +832,10 @@ bool firewall_egress_text(const char *name, const char *ip, const char *gw, cons
 #define NFT_PROXY_LINE "proxy "
 
 /* nftables: the record of --net outside is the container's address, then
- * its name servers, a line each; of --net proxy one line: "proxy", the
- * container's address, its proxy's address and port, and its port on the
- * bridge. */
+ * for one of --ipv6 "ip6 " and its IPv6 address (ROADMAP N.3), then its name
+ * servers, a line each; of --net proxy one line: "proxy", the container's
+ * address, its proxy's address and port, and its port on the bridge. */
+#define NFT_IPV6_LINE "ip6 "
 bool nft_egress_record(const char *name, const char *ip, const char *gw, const container_config *config,
                        char *text, size_t max) {
     struct text_out out = { .text = text, .max = max, .pos = 0, .cut = false };
@@ -621,6 +856,14 @@ bool nft_egress_record(const char *name, const char *ip, const char *gw, const c
     }
     out_put(&out, ip);
     out_put(&out, "\n");
+    if (config->ipv6) {
+        char six[IPV6_TEXT_MAX];
+        if (!box_ipv6_text(ip, six))
+            return false;
+        out_put(&out, NFT_IPV6_LINE);
+        out_put(&out, six);
+        out_put(&out, "\n");
+    }
     for (int i = 0; i < config->ndns; i++) {
         if (!plain_ipv4(config->dns[i]))
             return false;
@@ -630,20 +873,45 @@ bool nft_egress_record(const char *name, const char *ip, const char *gw, const c
     return !out.cut;
 }
 
+/* An IPv6 address as format_ipv6 writes it, and no other text. */
+static bool plain_ipv6(const char *text) {
+    uint8_t addr[16];
+    char back[IPV6_TEXT_MAX];
+    if (!parse_ipv6(text, addr))
+        return false;
+    format_ipv6(back, addr);
+    return streq(back, text);
+}
+
 /* Is the record, after its head, one of --net proxy? */
 static bool nft_record_is_proxy(const char *body) {
     return lc_string_starts_with(body, lc_string_length(body), NFT_PROXY_LINE, sizeof(NFT_PROXY_LINE) - 1);
 }
 
-/* The elements of a record of --net outside, a line for each set. */
-static bool outside_elements(const char *body, struct text_out *list) {
+/* The elements of a record of --net outside, a line for each set; its IPv6
+ * address's only with6, as the table ip6 lightbox may be gone. */
+static bool outside_elements(const char *body, struct text_out *list, bool with6) {
     char addrs[1 + MAX_DNS][IPV4_TEXT_MAX];
+    char six[IPV6_TEXT_MAX] = "";
     int n = 0;
+    size_t six_head = sizeof(NFT_IPV6_LINE) - 1;
     for (const char *line = body; *line; ) {
         const char *end = line;
         while (*end && *end != '\n') end++;
         size_t len = (size_t)(end - line);
-        if (*end != '\n' || len == 0 || len >= IPV4_TEXT_MAX || n >= 1 + MAX_DNS)
+        if (*end != '\n' || len == 0)
+            return false;
+        if (n == 1 && !six[0] && lc_string_starts_with(line, len, NFT_IPV6_LINE, six_head)) {
+            if (len - six_head >= sizeof(six))
+                return false;
+            lc_bytes_copy(six, line + six_head, len - six_head);
+            six[len - six_head] = '\0';
+            if (!plain_ipv6(six))
+                return false;
+            line = end + 1;
+            continue;
+        }
+        if (len >= IPV4_TEXT_MAX || n >= 1 + MAX_DNS)
             return false;
         lc_bytes_copy(addrs[n], line, len);
         addrs[n][len] = '\0';
@@ -657,6 +925,11 @@ static bool outside_elements(const char *body, struct text_out *list) {
     out_put(list, "element ip lightbox outside { ");
     out_put(list, addrs[0]);
     out_put(list, " }\n");
+    if (six[0] && with6) {
+        out_put(list, "element ip6 lightbox outside { ");
+        out_put(list, six);
+        out_put(list, " }\n");
+    }
     if (n > 1) {
         out_put(list, "element ip lightbox outside_dns { ");
         for (int i = 1; i < n; i++) {
@@ -711,7 +984,7 @@ static bool proxy_elements(const char *body, struct text_out *list) {
 /* From a record, the elements of the sets; with removal, put in and taken
  * out again in one transaction, so that what is gone already does not keep
  * the rest in. */
-bool nft_egress_text(const char *record, bool removal, char *text, size_t max) {
+bool nft_egress_text(const char *record, bool removal, bool with6, char *text, size_t max) {
     size_t head = lc_string_length(NFT_RECORD_HEAD);
     if (!lc_string_starts_with(record, lc_string_length(record), NFT_RECORD_HEAD, head))
         return false;
@@ -719,7 +992,7 @@ bool nft_egress_text(const char *record, bool removal, char *text, size_t max) {
     struct text_out list = { .text = sets, .max = sizeof(sets), .pos = 0, .cut = false };
     sets[0] = '\0';
     const char *body = record + head;
-    if (!(nft_record_is_proxy(body) ? proxy_elements(body, &list) : outside_elements(body, &list)))
+    if (!(nft_record_is_proxy(body) ? proxy_elements(body, &list) : outside_elements(body, &list, with6)))
         return false;
     struct text_out out = { .text = text, .max = max, .pos = 0, .cut = list.cut };
     text[0] = '\0';
@@ -743,8 +1016,9 @@ bool nft_egress_text(const char *record, bool removal, char *text, size_t max) {
 }
 
 static int nft_remove_egress(const char *record, const char *recorded) {
-    static char text[FIREWALL_TEXT_MAX];
-    if (!nft_egress_text(recorded, true, text, sizeof(text))) {
+    static char text[FIREWALL_TEXT_MAX], without6[FIREWALL_TEXT_MAX];
+    if (!nft_egress_text(recorded, true, true, text, sizeof(text)) ||
+        !nft_egress_text(recorded, true, false, without6, sizeof(without6))) {
         print_str(STDERR, "Error: the record of the container's --net rules is not one lightbox writes: ");
         print_str(STDERR, record);
         lc_print_char(STDERR, '\n');
@@ -752,6 +1026,13 @@ static int nft_remove_egress(const char *record, const char *recorded) {
     }
     const char *nft[] = { "nft", "-f", "-", NULL };
     bool gone = run_cmd_input(tool_path_nft(), nft, text, true) == 0;
+    /* its IPv6 address's element went with the table ip6 lightbox, where a
+     * setup with ipv6 = false took that away (ROADMAP N.3) */
+    if (!gone && !streq(text, without6)) {
+        const char *look6[] = { "nft", "list", "table", "ip6", "lightbox", NULL };
+        if (run_cmd_quiet(tool_path_nft(), look6) != 0)
+            gone = run_cmd_input(tool_path_nft(), nft, without6, true) == 0;
+    }
     if (!gone) {
         /* without lightbox's set nothing of them is left */
         bool proxy = nft_record_is_proxy(recorded + lc_string_length(NFT_RECORD_HEAD));
@@ -872,7 +1153,7 @@ static bool egress_plan(const char *name, const char *ip, const container_config
         return false;
     if (nftables)
         return nft_egress_record(name, ip, gw, config, plan->record, sizeof(plan->record)) &&
-               nft_egress_text(plan->record, false, plan->text, sizeof(plan->text));
+               nft_egress_text(plan->record, false, ipv6_unmakeable() == NULL, plan->text, sizeof(plan->text));
     char chain[IFNAME_TEXT_MAX];
     bool cut = false;
     egress_chain_name(name, chain);
@@ -1154,6 +1435,84 @@ static void out_mark_accept(struct text_out *out, const char *family, const char
  * changes nothing. The set of links is declared and not flushed: its
  * elements are the running containers'.
  */
+/*
+ * The table ip6 lightbox (ROADMAP N.3), as ip lightbox is IPv4's: what goes
+ * into the bridge from beyond it only as an answer; what leaves it from an
+ * address of subnet6 alone; masqueraded behind the host's address, as the
+ * boxes' unique local addresses are no one's beyond it; and for a box of
+ * --net outside, in the set outside by its IPv6 address, the ranges that
+ * are no one's on the internet and the host refused, but the neighbour
+ * discovery that IPv6 needs to reach the gateway at all. No name server is
+ * asked over IPv6: a box's are IPv4's.
+ */
+static void nft_setup_text6(const container_network *net, struct text_out *out) {
+    const char *br = cfg_global.bridge;
+    char subnet6[CIDR6_TEXT_MAX];
+    subnet6_text(subnet6, net);
+    out_put(out,
+        "table ip6 lightbox {\n"
+        "\tset outside {\n\t\ttype ipv6_addr\n\t}\n"
+        "\tset refused {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t}\n"
+        "\tchain egress {\n\t}\n"
+        "\tchain egress_host {\n\t}\n"
+        "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t}\n"
+        "\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t}\n"
+        "\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t}\n"
+        "}\n"
+        "flush chain ip6 lightbox egress\n"
+        "flush chain ip6 lightbox egress_host\n"
+        "flush chain ip6 lightbox forward\n"
+        "flush chain ip6 lightbox input\n"
+        "flush chain ip6 lightbox postrouting\n"
+        "flush set ip6 lightbox refused\n"
+        "add element ip6 lightbox refused { ");
+    for (size_t i = 0; i < NOUTSIDE_REFUSED6; i++) {
+        out_put(out, i ? ", " : "");
+        out_put(out, OUTSIDE_REFUSED6[i]);
+    }
+    out_put(out, " }\n");
+    if (cfg_global.accept_fwmark_set) {
+        out_mark_accept(out, "ip6", "forward");
+        out_mark_accept(out, "ip6", "input");
+    }
+    const char *const forward[] = {
+        "oifname \"", br, "\" ct state established,related accept\n",
+        "oifname \"", br, "\" iifname != \"", br, "\" drop\n",
+        "iifname \"", br, "\" oifname != \"", br, "\" ip6 saddr != ", subnet6, " drop\n",
+        "iifname \"", br, "\" oifname != \"", br, "\" ip6 saddr @outside jump egress\n",
+    };
+    for (size_t i = 0; i < sizeof(forward) / sizeof(forward[0]); i++) {
+        if (i == 0 || forward[i - 1][lc_string_length(forward[i - 1]) - 1] == '\n')
+            out_put(out, "add rule ip6 lightbox forward ");
+        out_put(out, forward[i]);
+    }
+    /* What reaches the host from the bridge from another address than one
+     * of subnet6 is neighbour discovery and nothing else: each box has a
+     * link-local address of its own, which no set of lightbox's names and
+     * no box needs to be given, and from which a box of --net outside would
+     * reach the host past egress_host. Two rules, as an icmpv6 type matches
+     * no packet of another protocol. */
+    out_put(out, "add rule ip6 lightbox input iifname \""); out_put(out, br);
+    out_put(out, "\" ip6 saddr != "); out_put(out, subnet6); out_put(out, " meta l4proto != ipv6-icmp drop\n");
+    out_put(out, "add rule ip6 lightbox input iifname \""); out_put(out, br);
+    out_put(out, "\" ip6 saddr != "); out_put(out, subnet6);
+    out_put(out, " icmpv6 type != { nd-neighbor-solicit, nd-neighbor-advert } drop\n");
+    out_put(out, "add rule ip6 lightbox input iifname \""); out_put(out, br);
+    out_put(out, "\" ip6 saddr @outside jump egress_host\n");
+    out_put(out,
+        "add rule ip6 lightbox egress ct state established,related return\n"
+        "add rule ip6 lightbox egress ip6 daddr @refused meta l4proto tcp reject with tcp reset\n"
+        "add rule ip6 lightbox egress ip6 daddr @refused reject with icmpv6 type admin-prohibited\n"
+        "add rule ip6 lightbox egress_host ct state established,related return\n"
+        "add rule ip6 lightbox egress_host icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } return\n"
+        "add rule ip6 lightbox egress_host meta l4proto tcp reject with tcp reset\n"
+        "add rule ip6 lightbox egress_host reject with icmpv6 type admin-prohibited\n");
+    if (cfg_global.ip_masq) {
+        out_put(out, "add rule ip6 lightbox postrouting ip6 saddr "); out_put(out, subnet6);
+        out_put(out, " oifname != \""); out_put(out, br); out_put(out, "\" masquerade\n");
+    }
+}
+
 bool nft_setup_text(const container_network *net, char *text, size_t max) {
     struct text_out out = { .text = text, .max = max, .pos = 0, .cut = false };
     const char *br = cfg_global.bridge;
@@ -1244,13 +1603,43 @@ bool nft_setup_text(const container_network *net, char *text, size_t max) {
         out_put(&out, "add rule ip lightbox postrouting ip saddr "); out_put(&out, subnet);
         out_put(&out, " oifname != \""); out_put(&out, br); out_put(&out, "\" masquerade\n");
     }
+    if (net->has6)
+        nft_setup_text6(net, &out);
+    else        /* what an earlier setup with ipv6 = true made, gone, there or not */
+        out_put(&out, "add table ip6 lightbox\ndelete table ip6 lightbox\n");
+    char gw[IPV4_TEXT_MAX];
+    format_ipv4(gw, net->gateway);
     out_put(&out,
         "table bridge lightbox {\n"
         "\tset links {\n\t\ttype ifname . ifname\n\t}\n"
         "\tset sealed {\n\t\ttype ifname\n\t}\n"
         "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t}\n"
+        "\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n\t}\n"
         "}\n"
-        "flush chain bridge lightbox forward\n");
+        "flush chain bridge lightbox forward\n"
+        "flush chain bridge lightbox output\n");
+    /* What the host sends into the bridge from an address of the boxes'
+     * network that is not the bridge's own is a box's packet that the host
+     * routed back into the bridge: a box with CAP_NET_ADMIN could reach one
+     * it has no link to by way of the gateway, past the forward chain below,
+     * which sees what one port switches to another. Here and not in the
+     * forward chain of ip lightbox, where br_netfilter would show the
+     * bridge's own traffic between linked boxes too (ROADMAP N.3). */
+    if (cfg_global.accept_fwmark_set)
+        out_mark_accept(&out, "bridge", "output");
+    out_put(&out, "add rule bridge lightbox output meta obrname \""); out_put(&out, br);
+    out_put(&out, "\" ether type ip ip saddr "); out_put(&out, subnet);
+    out_put(&out, " ip saddr != "); out_put(&out, gw); out_put(&out, " drop\n");
+    if (net->has6) {
+        char subnet6[CIDR6_TEXT_MAX], gw6[IPV6_TEXT_MAX];
+        uint8_t gateway6[16];
+        subnet6_text(subnet6, net);
+        address6_of(net, net->gateway, gateway6);
+        format_ipv6(gw6, gateway6);
+        out_put(&out, "add rule bridge lightbox output meta obrname \""); out_put(&out, br);
+        out_put(&out, "\" ether type ip6 ip6 saddr "); out_put(&out, subnet6);
+        out_put(&out, " ip6 saddr != "); out_put(&out, gw6); out_put(&out, " drop\n");
+    }
     if (cfg_global.accept_fwmark_set)
         out_mark_accept(&out, "bridge", "forward");
     /* the ports of containers of --net proxy, before any link: what names
@@ -1639,7 +2028,7 @@ bool running_kernel_modules(char out[MAX_PATH]) {
 
 int nft_kernel_check(const container_network *net, char *said, size_t max) {
     said[0] = '\0';
-    static char text[FIREWALL_TEXT_MAX];
+    static char text[NFT_SETUP_TEXT_MAX];
     if (!plain_ifname(cfg_global.bridge) || !nft_setup_text(net, text, sizeof(text)) ||
         !path_executable(tool_path_nft()))
         return -1;
@@ -1808,20 +2197,36 @@ static void forget_nft_tables(void) {
     const char *list[] = { "nft", "list", "tables", NULL };
     if (run_cmd_capture_quiet(tool_path_nft(), list, tables, sizeof(tables)) != 0)
         return;
-    bool ip = false, bridge = false;
+    static const char *const names[] = { "ip", "ip6", "bridge" };
+    bool there[3] = { false, false, false }, any = false;
     for (char *line = tables; *line; ) {
         char *end = line;
         while (*end && *end != '\n') end++;
         bool last = *end == '\0';
         *end = '\0';
-        ip = ip || streq(line, "table ip lightbox");
-        bridge = bridge || streq(line, "table bridge lightbox");
+        for (int i = 0; i < 3; i++) {
+            char table[32];
+            bool cut = false;
+            str_append(table, str_append(table, str_append(table, 0, "table ", sizeof(table), &cut), names[i],
+                                         sizeof(table), &cut), " lightbox", sizeof(table), &cut);
+            if (streq(line, table))
+                there[i] = any = true;
+        }
         line = last ? end : end + 1;
     }
-    if (!ip && !bridge)
+    if (!any)
         return;
-    const char *text = ip && bridge ? "delete table ip lightbox\ndelete table bridge lightbox\n"
-                     : ip ? "delete table ip lightbox\n" : "delete table bridge lightbox\n";
+    char text[96];
+    bool cut = false;
+    size_t pos = 0;
+    text[0] = '\0';
+    for (int i = 0; i < 3; i++) {
+        if (!there[i])
+            continue;
+        pos = str_append(text, pos, "delete table ", sizeof(text), &cut);
+        pos = str_append(text, pos, names[i], sizeof(text), &cut);
+        pos = str_append(text, pos, " lightbox\n", sizeof(text), &cut);
+    }
     const char *nft[] = { "nft", "-f", "-", NULL };
     if (run_cmd_input(tool_path_nft(), nft, text, false) != 0)
         print_str(STDERR, "Warning: the nftables tables that lightbox made with firewall_backend = nftables\n"
@@ -1855,17 +2260,23 @@ static void nft_firewall_setup(const container_network *net) {
     require_tool("nft", tool_path_nft());
     if (!plain_ifname(cfg_global.bridge))
         die2("Error: bridge in lightbox.conf is not an interface name nft can be given: ", cfg_global.bridge);
-    static char text[FIREWALL_TEXT_MAX];
+    static char text[NFT_SETUP_TEXT_MAX];
     if (!nft_setup_text(net, text, sizeof(text)))
         die("Error: setup's firewall rules are too long");
     const char *nft[] = { "nft", "-f", "-", NULL };
     if (run_cmd_input(tool_path_nft(), nft, text, false) != 0)
-        die("Error: setup's nftables rules could not be put in. They need nf_tables with NAT,\n"
-            "masquerading, connection tracking and the bridge family (CONFIG_NF_TABLES_BRIDGE)");
+        die(net->has6 ? "Error: setup's nftables rules could not be put in. They need nf_tables with NAT,\n"
+                        "masquerading, connection tracking, rejects and the bridge family\n"
+                        "(CONFIG_NF_TABLES_BRIDGE), for IPv4 and, as ipv6 = true, for IPv6"
+                      : "Error: setup's nftables rules could not be put in. They need nf_tables with NAT,\n"
+                        "masquerading, connection tracking and the bridge family (CONFIG_NF_TABLES_BRIDGE)");
     forget_iptables_chains(net, false);
-    print_str(STDOUT, "Firewall rules are in the nftables tables ip lightbox and bridge lightbox. To accept\n"
-                      "what they drop, give it the mark of bridge_accept_fwmark in a chain of this host's\n"
-                      "that comes before theirs\n");
+    print_str(STDOUT, net->has6 ? "Firewall rules are in the nftables tables ip lightbox, ip6 lightbox and bridge\n"
+                                  "lightbox. To accept what they drop, give it the mark of bridge_accept_fwmark in a\n"
+                                  "chain of this host's that comes before theirs\n"
+                                : "Firewall rules are in the nftables tables ip lightbox and bridge lightbox. To accept\n"
+                                  "what they drop, give it the mark of bridge_accept_fwmark in a chain of this host's\n"
+                                  "that comes before theirs\n");
     warn_forward_drops();
 }
 
@@ -1991,6 +2402,52 @@ static void forwarding_record_path(char out[MAX_PATH]) {
  * The bridge, the firewall rules and forwarding, which setup makes and start
  * makes again when a reboot took them. Under the store's lock.
  */
+/*
+ * The bridge as the gateway of subnet6 (ROADMAP N.3): its address there,
+ * ::1 where its IPv4 one ends in 1, and no router advertisement taken on it,
+ * which only a box could send there.
+ */
+static void bridge_ipv6_setup(rtnl *nl, int index, const container_network *net) {
+    const char *br = cfg_global.bridge;
+    static const char *const settings[][2] = { { "accept_ra", "0" }, { "accept_dad", "0" }, { "disable_ipv6", "0" } };
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
+        char path[MAX_PATH];
+        bool cut = false;
+        size_t pos = str_append(path, 0, "/proc/sys/net/ipv6/conf/", sizeof(path), &cut);
+        pos = str_append(path, pos, br, sizeof(path), &cut);
+        pos = str_append(path, pos, "/", sizeof(path), &cut);
+        str_append(path, pos, settings[i][0], sizeof(path), &cut);
+        if (cut || write_text(path, settings[i][1], 0, LC_FILE_WRITE_EXISTING).error)
+            die2("Error: cannot write the bridge's IPv6 setting: ", path);
+    }
+    uint8_t gateway6[16];
+    address6_of(net, net->gateway, gateway6);
+    int rc = rtnl_addr6_add(nl, index, gateway6, SUBNET6_PREFIX);
+    if (rc < 0 && rc != -LC_ERR_EXIST)
+        die_errno("cannot give its IPv6 address to the bridge ", br, rc);
+}
+
+/*
+ * The bridge without IPv6 where none is set up for it, so that no rule of
+ * lightbox's needs to be there for what a box sends over IPv6: the kernel
+ * takes none of it in on the bridge and routes none of it on, and the
+ * addresses an earlier setup with ipv6 = true gave the bridge are gone. A
+ * box with IPv6 that a setup with ipv6 = true started, and one of
+ * --privileged that turned it on in its own namespace, reach nothing of the
+ * host's over it but other boxes it is linked to (ROADMAP N.3).
+ */
+static void bridge_ipv6_off(void) {
+    char path[MAX_PATH];
+    bool cut = false;
+    size_t pos = str_append(path, 0, "/proc/sys/net/ipv6/conf/", sizeof(path), &cut);
+    pos = str_append(path, pos, cfg_global.bridge, sizeof(path), &cut);
+    str_append(path, pos, "/disable_ipv6", sizeof(path), &cut);
+    if (!lc_file_exists("/proc/sys/net/ipv6/conf").value)
+        return;                     /* no IPv6 in this kernel */
+    if (cut || write_text(path, "1", 0, LC_FILE_WRITE_EXISTING).error)
+        die2("Error: cannot turn IPv6 off on the bridge: ", path);
+}
+
 static void host_network_setup(const container_network *net) {
     bool nftables = cfg_global.firewall_backend == FIREWALL_NFTABLES;
     require_forwarding_for_nftables();
@@ -2020,6 +2477,10 @@ static void host_network_setup(const container_network *net) {
             print_str(STDOUT, br);
             print_str(STDOUT, " already exists, skipping\n");
         }
+        if (net->has6)
+            bridge_ipv6_setup(&nl, index, net);
+        else
+            bridge_ipv6_off();
         rtnl_close(&nl);
     }
 
@@ -2164,6 +2625,12 @@ static void setup_or_reload(bool reload) {
     container_network net;
     container_network_load_or_die(&net);
     require_forwarding_for_nftables();
+    /* IPv6 for boxes of --ipv6, which lightbox never turns on (ROADMAP N.3) */
+    if (net.has6) {
+        const char *why6 = ipv6_unusable();
+        if (why6)
+            die2("Error: ipv6 = true in lightbox.conf, and IPv6 cannot be given to boxes here: ", why6);
+    }
     /* and a host without cgroup v2 cannot run containers, so setup stops
      * here and leaves no bridge behind. */
     ensure_cgroup2_root();
@@ -2229,8 +2696,10 @@ static bool bridge_present(void) {
 /* lightbox's firewall rules: the jumps to LIGHTBOX-FORWARD and
  * LIGHTBOX-INPUT with iptables; with nftables, looked at with one process,
  * both tables and the chain of --net proxy, which the setup that made it
- * made with all of 0.8's others, and a setup before that did not. A flush by
- * a firewall service that loads its own rules takes those as well. */
+ * made with all of 0.8's others, and a setup before that did not; and with
+ * ipv6 = true the table ip6 lightbox, where IPv6 can be given, so that the
+ * first start after forwarding is turned on makes it. A flush by a firewall
+ * service that loads its own rules takes those as well. */
 static bool firewall_present(void) {
     if (!cfg_global.firewall)
         return true;
@@ -2239,7 +2708,7 @@ static bool firewall_present(void) {
         const char *list[] = { "nft", "list", "chains", NULL };
         if (run_cmd_capture_quiet(tool_path_nft(), list, chains, sizeof(chains)) != 0)
             return false;
-        bool in_ip = false, ip = false, egress = false, bridge = false;
+        bool in_ip = false, ip = false, egress = false, bridge = false, ip6 = false;
         for (char *line = chains; *line; ) {
             char *end = line;
             while (*end && *end != '\n') end++;
@@ -2249,12 +2718,13 @@ static bool firewall_present(void) {
                 in_ip = streq(line, "table ip lightbox {");
                 ip = ip || in_ip;
                 bridge = bridge || streq(line, "table bridge lightbox {");
+                ip6 = ip6 || streq(line, "table ip6 lightbox {");
             } else if (in_ip && streq(line, "\tchain egress_proxy {")) {
                 egress = true;
             }
             line = last ? end : end + 1;
         }
-        return ip && egress && bridge;
+        return ip && egress && bridge && (ip6 || ipv6_unmakeable() != NULL);
     }
     const char *jump[] = { "iptables", "-C", "FORWARD", "-j", "LIGHTBOX-FORWARD", NULL };
     const char *in_jump[] = { "iptables", "-C", "INPUT", "-j", "LIGHTBOX-INPUT", NULL };
@@ -2286,6 +2756,12 @@ void ensure_host_network(const char *starting) {
         return;
     container_network net;
     container_network_load_or_die(&net);
+    /* IPv6 where it can be made, forwarding off or on, so that a box of
+     * --ipv6 still running is under its rules; where it cannot, the bridge
+     * without it, and a box of --ipv6 is refused by its own start, which
+     * says why, and the others start (ROADMAP N.3) */
+    if (net.has6 && ipv6_unmakeable() != NULL)
+        net.has6 = false;
     /* as setup, one at a time; and whoever waited finds it made */
     int32_t lock = store_lock();
     if (!host_network_ready()) {

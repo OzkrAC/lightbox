@@ -54,6 +54,8 @@ void cfg_global_init(void) {
     cfg_global.start_timeout = START_TIMEOUT_DEFAULT;
     cfg_global.stop_timeout = STOP_TIMEOUT_DEFAULT;
     cfg_global.dns[0] = '\0';
+    cfg_global.ipv6 = false;
+    cfg_global.subnet6[0] = '\0';
     cfg_global.firewall = true;
     cfg_global.ip_forward = true;
     cfg_global.ip_forward_no_drop = false;
@@ -158,6 +160,10 @@ static bool cfg_set(const char *key, const char *val, bool derived[3]) {
         cfg_set_text(key, val, cfg_global.subnet, sizeof(cfg_global.subnet));
     } else if (streq(key, "gw")) {
         cfg_set_text(key, val, cfg_global.gw, sizeof(cfg_global.gw));
+    } else if (streq(key, "ipv6")) {
+        cfg_set_flag(key, val, &cfg_global.ipv6);
+    } else if (streq(key, "subnet6")) {
+        cfg_set_text(key, val, cfg_global.subnet6, sizeof(cfg_global.subnet6));
     } else if (streq(key, "default_mem")) {
         cfg_set_default(key, val, cfg_global.default_mem, sizeof(cfg_global.default_mem),
                         mem_limit_ok(val), "<number>[K|M|G|T] or max");

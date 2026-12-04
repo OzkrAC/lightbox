@@ -227,6 +227,24 @@ socket_families() { # the probe's output, the profile's name
 t_socket_families()       { socket_families "$PROBE" deny-list; }
 t_allow_socket_families() { socket_families "$PROBE_ALLOW" allow-list; }
 
+# ROADMAP N.3: IP_FREEBIND and IPV6_FREEBIND, with which IPv6 takes any
+# source address from a socket of a box without a capability, answer EPERM,
+# on an IPv6 socket too, where the kernel took them before the profile; the
+# socket options of other kinds are taken as before.
+socket_options() { # the probe's output, the profile's name
+    printf '%s\n' "$1" | awk -v eperm=1 -v profile="$2" '
+        $1 == "sockopt" {
+            n++
+            refused = ($3 == 0 && $4 == 15) || ($3 == 41 && $4 == 78)
+            printf "option %s of level %s, family %s: %s before, %s under the %s\n", $4, $3, $2, $5, $6, profile
+            if (refused && ($5 != 1 || $6 != -eperm)) bad++
+            if (!refused && ($5 != 1 || $6 != 1)) bad++
+        }
+        END { exit (bad > 0 || n < 5) }'
+}
+t_socket_options()       { socket_options "$PROBE" deny-list; }
+t_allow_socket_options() { socket_options "$PROBE_ALLOW" allow-list; }
+
 # x32, clone with a namespace flag and a plain clone answer as in the deny-list.
 t_allow_same_rules() {
     a=$(printf '%s\n' "$PROBE" | awk '$1 == "x32" || $1 ~ /^clone_/ { print $1, $3 }')
@@ -303,12 +321,14 @@ check 'clone with a namespace flag is refused'                  t_clone_namespac
 check 'clone without a namespace flag still works'              t_plain_clone_allowed
 check 'no call makes a file setuid or setgid, and a plain mode is taken' t_mode_bits_refused
 check 'a socket is of a family agents use'                       t_socket_families
+check 'no socket sends from an address not its own (IP_FREEBIND, IPV6_FREEBIND)' t_socket_options
 
 check 'the harness installs the allow-list and probes it'       t_allow_probe_ran
 check 'an ordinary program runs under the allow-list'           t_allow_program_runs
 check 'under the allow-list every denied syscall returns its errno' t_allow_documented_errno
 check 'under the allow-list a call it does not name answers ENOSYS' t_allow_unlisted_enosys
 check 'under the allow-list a socket is of a family agents use' t_allow_socket_families
+check 'under the allow-list no socket sends from an address not its own' t_allow_socket_options
 check 'under the allow-list x32 and clone are as in the deny-list' t_allow_same_rules
 check 'under the allow-list the calls that set a mode answer as in the deny-list' t_allow_modes_same
 check 'a program that starts a thread runs under the allow-list' t_allow_threaded_program_runs

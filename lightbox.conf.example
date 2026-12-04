@@ -80,6 +80,19 @@
 # subnet = 10.0.0.0/24
 # gw = 10.0.0.1
 
+# IPv6, for a box created with --ipv6 and no other. subnet6 is a /64 of the
+# unique local addresses, fd00::/8, that this host draws at random for
+# itself; the bridge has its address there that ends as gw's does, and a box
+# the one that ends as its IPv4 address does. What a box sends beyond the
+# host is masqueraded behind the host's address, as over IPv4. lightbox does
+# not turn IPv6 forwarding on: setup, create and start ask that it be on,
+# and an interface whose IPv6 route comes from router advertisements then
+# needs accept_ra = 2. With firewall_backend = nftables only, for now; the
+# rules are in the table ip6 lightbox. With ipv6 = false the bridge has no
+# IPv6 at all.
+# ipv6 = false
+# subnet6 = fd3a:91c2:7e05::/64
+
 # Default container resource limits, for a container that `create` is not
 # given the option for. Each takes what its option takes:
 #   default_mem    a number of bytes, optionally with K, M, G or T, or max

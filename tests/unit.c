@@ -33,7 +33,8 @@
  *                                             up <ifname>; delete <ifname>;
  *                                             addr <ifname> <address> <prefix>; route <gateway> <ifname>;
  *                                             wan (the default route's interface, or none);
- *                                             inside <address> <prefix> <gateway> (container_interface_up)
+ *                                             inside <address> <prefix> <gateway> [<address6> <gateway6>]
+ *                                             (container_interface_up)
  *   unit chain <text>                         link_chain_ok: ok or refused
  *   unit firewall links <name> [<link>...]    firewall_links_text for a container with those links;
  *                                             links-into-64 gives it 64 bytes to write into
@@ -41,11 +42,15 @@
  *                                             firewall_setup_text for that network
  *   unit firewall nft-setup <subnet> <gw> <bridge> <ip_masq> [<fwmark>]
  *                                             nft_setup_text, with bridge_accept_fwmark if given
+ *   unit firewall nft-setup6 <subnet> <gw> <bridge> <ip_masq> <subnet6> [<fwmark>]
+ *                                             the same with ipv6 = true and that subnet6
  *   unit firewall nft-record <name> [<link>...]
  *                                             nft_links_record for a container with those links
  *   unit firewall egress <name> <ip> [<dns>...]
  *                                             firewall_egress_text for a container of --net outside
  *   unit firewall nft-egress <ip> [<dns>...]  nft_egress_record for it
+ *   unit firewall nft-egress6 <subnet6> <ip> [<dns>...]
+ *                                             the same for one of --ipv6, on 10.0.0.0/24 and that subnet6
  *   unit firewall both <name> <ip> <dns> <link>
  *                                             what a start gives iptables-restore for a container
  *                                             of --net outside with that name server and link
@@ -69,7 +74,8 @@
  *   unit caps                                 drop_capabilities, then this process's own sets
  *   unit sandbox <program> [args...]          apply_sandbox, then the program in its place
  *   unit maskproc                             mask_proc_paths
- *   unit noipv6  <pid>                        netns_disable_ipv6
+ *   unit noipv6  <pid>                        netns_ipv6, off
+ *   unit ipv6on  <pid>                        netns_ipv6, on
  *   unit seconds <text>                       parse_seconds
  *   unit backoff <policy> failed|exited|expired <ran ms> <restarts>
  *                                             restart_backoff of a box of that --restart that
@@ -388,8 +394,12 @@ static uint32_t ipv4_arg(const char *text) {
 /* "unit rtnl <request> [args...]" */
 static int unit_rtnl(int argc, char **argv) {
     const char *op = argv[0];
-    if (argc == 4 && streq(op, "inside")) {
-        put_result(container_interface_up(ipv4_arg(argv[1]), number_arg(argv[2]), ipv4_arg(argv[3])));
+    if ((argc == 4 || argc == 6) && streq(op, "inside")) {
+        uint8_t addr6[16], gw6[16];
+        if (argc == 6 && (!parse_ipv6(argv[4], addr6) || !parse_ipv6(argv[5], gw6)))
+            die("unit: rtnl inside <address> <prefix> <gateway> [<IPv6 address> <IPv6 gateway>]");
+        put_result(container_interface_up(ipv4_arg(argv[1]), number_arg(argv[2]), ipv4_arg(argv[3]),
+                                          argc == 6 ? addr6 : NULL, gw6));
         return 0;
     }
     rtnl nl;
@@ -425,6 +435,12 @@ static int unit_rtnl(int argc, char **argv) {
     } else if (argc == 4 && streq(op, "addr")) {
         int index = rtnl_link_get(&nl, argv[1], NULL, 0);
         rc = index < 0 ? index : rtnl_addr_add(&nl, index, ipv4_arg(argv[2]), number_arg(argv[3]));
+    } else if (argc == 4 && streq(op, "addr6")) {
+        uint8_t addr6[16];
+        if (!parse_ipv6(argv[2], addr6))
+            die2("unit: not an IPv6 address: ", argv[2]);
+        int index = rtnl_link_get(&nl, argv[1], NULL, 0);
+        rc = index < 0 ? index : rtnl_addr6_add(&nl, index, addr6, number_arg(argv[3]));
     } else if (argc == 3 && streq(op, "route")) {
         int index = rtnl_link_get(&nl, argv[2], NULL, 0);
         rc = index < 0 ? index : rtnl_default_route_add(&nl, ipv4_arg(argv[1]), index);
@@ -1400,6 +1416,40 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc >= 3 && streq(argv[1], "rtnl"))
         return unit_rtnl(argc - 2, argv + 2);
+    if (argc == 3 && streq(argv[1], "ipv6")) {
+        uint8_t addr[16];
+        char text[IPV6_TEXT_MAX];
+        if (!parse_ipv6(argv[2], addr)) {
+            put("invalid\n");
+            return 0;
+        }
+        format_ipv6(text, addr);
+        put_line("", text);
+        return 0;
+    }
+    if (argc == 5 && streq(argv[1], "subnet6")) {
+        container_network net;
+        const char *setting;
+        if (container_network_parse(argv[3], "10.0.0.1", &net, &setting) != NULL)
+            die("unit: subnet6 <subnet6> <IPv4 subnet with 10.0.0.1 in it> <IPv4 address>");
+        const char *wrong = subnet6_parse(argv[2], net.prefix6);
+        if (wrong) {
+            put_line("wrong: ", wrong);
+            return 0;
+        }
+        net.has6 = true;
+        char text[CIDR6_TEXT_MAX], addr[IPV6_TEXT_MAX];
+        uint8_t six[16];
+        uint32_t v4;
+        subnet6_text(text, &net);
+        put_line("", text);
+        if (!parse_ipv4(argv[4], &v4))
+            die("unit: subnet6 <subnet6> <IPv4 subnet> <IPv4 address>");
+        address6_of(&net, v4, six);
+        format_ipv6(addr, six);
+        put_line("", addr);
+        return 0;
+    }
     if (argc == 3 && streq(argv[1], "chain")) {
         put(link_chain_ok(argv[2]) ? "ok\n" : "refused\n");
         return 0;
@@ -1413,7 +1463,7 @@ int main(int argc, char **argv, char **envp) {
         return 0;
     }
     if (argc >= 4 && streq(argv[1], "firewall")) {
-        static char text[FIREWALL_TEXT_MAX];
+        static char text[NFT_SETUP_TEXT_MAX];
         static container_config config;
         bool fits = false;
         cfg_global_init();
@@ -1431,15 +1481,24 @@ int main(int argc, char **argv, char **envp) {
                 die("unit: firewall setup <subnet> <gw> <bridge> <true|false>");
             cfg_global.ip_masq = streq(argv[6], "true");
             fits = firewall_setup_text(&net, text, sizeof(text));
-        } else if (streq(argv[2], "nft-setup") && (argc == 7 || argc == 8)) {
+        } else if ((streq(argv[2], "nft-setup") && (argc == 7 || argc == 8)) ||
+                   (streq(argv[2], "nft-setup6") && (argc == 8 || argc == 9))) {
             container_network net;
             const char *setting;
+            bool six = streq(argv[2], "nft-setup6");
             if (container_network_parse(argv[3], argv[4], &net, &setting) != NULL ||
                 !str_copy(cfg_global.bridge, argv[5], sizeof(cfg_global.bridge)))
-                die("unit: firewall nft-setup <subnet> <gw> <bridge> <true|false> [<fwmark>]");
+                die("unit: firewall nft-setup <subnet> <gw> <bridge> <true|false> [<fwmark>],\n"
+                    "      firewall nft-setup6 <subnet> <gw> <bridge> <true|false> <subnet6> [<fwmark>]");
             cfg_global.ip_masq = streq(argv[6], "true");
-            if (argc == 8) {
-                if (!parse_fwmark(argv[7], &cfg_global.accept_fwmark, &cfg_global.accept_fwmask))
+            const char *mark = six ? (argc == 9 ? argv[8] : NULL) : (argc == 8 ? argv[7] : NULL);
+            if (six) {
+                if (subnet6_parse(argv[7], net.prefix6) != NULL)
+                    die2("unit: subnet6_parse refuses ", argv[7]);
+                net.has6 = true;
+            }
+            if (mark) {
+                if (!parse_fwmark(mark, &cfg_global.accept_fwmark, &cfg_global.accept_fwmask))
                     die("unit: a fwmark that parse_fwmark refuses");
                 cfg_global.accept_fwmark_set = true;
             }
@@ -1471,10 +1530,20 @@ int main(int argc, char **argv, char **envp) {
             fits = firewall_links_text(argv[3], &config, links_text, sizeof(links_text)) &&
                    firewall_egress_text(argv[3], argv[4], "", &config, egress_text, sizeof(egress_text)) &&
                    firewall_rules_text(false, links_text, egress_text, text, sizeof(text));
-        } else if (streq(argv[2], "nft-egress")) {
+        } else if (streq(argv[2], "nft-egress") || (streq(argv[2], "nft-egress6") && argc >= 5)) {
             container_config_init(&config);
             config.net = NET_OUTSIDE;
-            for (int i = 4; i < argc && config.ndns < MAX_DNS; i++)
+            int first = 4;
+            if (streq(argv[2], "nft-egress6")) {
+                /* the built-in subnet, 10.0.0.0/24, and this subnet6 */
+                cfg_global.ipv6 = true;
+                if (!str_copy(cfg_global.subnet6, argv[3], sizeof(cfg_global.subnet6)))
+                    die("unit: a subnet6 that is too long");
+                config.ipv6 = true;
+                argv++;
+                argc--;
+            }
+            for (int i = first; i < argc && config.ndns < MAX_DNS; i++)
                 if (!str_copy(config.dns[config.ndns++], argv[i], sizeof(config.dns[0])))
                     die("unit: a name server that is too long");
             fits = nft_egress_record("unit", argv[3], "", &config, text, sizeof(text));
@@ -1500,7 +1569,7 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc == 4 && streq(argv[1], "nftegress")) {
         static char text[FIREWALL_TEXT_MAX];
-        put(nft_egress_text(argv[3], streq(argv[2], "remove"), text, sizeof(text)) ? text : "refused\n");
+        put(nft_egress_text(argv[3], streq(argv[2], "remove"), true, text, sizeof(text)) ? text : "refused\n");
         return 0;
     }
     if (argc == 4 && streq(argv[1], "nftlinks")) {
@@ -1594,8 +1663,8 @@ int main(int argc, char **argv, char **envp) {
         put_result(0);
         return 0;
     }
-    if (argc == 3 && streq(argv[1], "noipv6")) {
-        put_result(netns_disable_ipv6(number_arg(argv[2])));
+    if (argc == 3 && (streq(argv[1], "noipv6") || streq(argv[1], "ipv6on"))) {
+        put_result(netns_ipv6(number_arg(argv[2]), streq(argv[1], "ipv6on")));
         return 0;
     }
     if (argc == 6 && streq(argv[1], "backoff")) {

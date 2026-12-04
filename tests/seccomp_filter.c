@@ -376,7 +376,40 @@ static void check_program(int allow) {
         }
     }
 
-    printf("  %s %s: %zu instructions, %zu table rows, %zu mode rows, the families of a socket%s, "
+    /* setsockopt, in both: IP_FREEBIND of SOL_IP and IPV6_FREEBIND of
+     * SOL_IPV6 refused, the level the second argument and the option the
+     * third, by their low words; any other allowed */
+    {
+        static const struct { uint64_t level, name; int refused; } opts[] = {
+            { LB_SECCOMP_SOL_IP, LB_SECCOMP_IP_FREEBIND, 1 },
+            { LB_SECCOMP_SOL_IPV6, LB_SECCOMP_IPV6_FREEBIND, 1 },
+            { LB_SECCOMP_SOL_IP | 0xffffffff00000000ULL, LB_SECCOMP_IP_FREEBIND | 0xffffffff00000000ULL, 1 },
+            { LB_SECCOMP_SOL_IPV6 | 0x100000000ULL, LB_SECCOMP_IPV6_FREEBIND | 0x100000000ULL, 1 },
+            { LB_SECCOMP_SOL_IP, LB_SECCOMP_IPV6_FREEBIND, 0 },
+            { LB_SECCOMP_SOL_IPV6, LB_SECCOMP_IP_FREEBIND, 0 },
+            { 1, 2, 0 },                                /* SOL_SOCKET, SO_REUSEADDR */
+            { 6, LB_SECCOMP_IP_FREEBIND, 0 },           /* SOL_TCP */
+            { 17, LB_SECCOMP_IPV6_FREEBIND, 0 },        /* SOL_UDP */
+            { LB_SECCOMP_SOL_IP, 14, 0 }, { LB_SECCOMP_SOL_IP, 16, 0 },
+            { LB_SECCOMP_SOL_IPV6, 77, 0 }, { LB_SECCOMP_SOL_IPV6, 79, 0 },
+            { LB_SECCOMP_SOL_IPV6, 26, 0 },             /* IPV6_V6ONLY */
+            { 0xffffffffU, LB_SECCOMP_IP_FREEBIND, 0 },
+        };
+        for (size_t o = 0; o < sizeof(opts) / sizeof(opts[0]); o++) {
+            d = (struct data){ .nr = LB_SECCOMP_NR_SETSOCKOPT, .arch = LB_SECCOMP_AUDIT_ARCH,
+                               .args = { 3, opts[o].level, opts[o].name, UINT64_MAX, 4, 0 } };
+            expect(opts[o].refused ? "a socket option that sends from another address"
+                                   : "a socket option of another kind", &d,
+                   opts[o].refused ? DENY(LB_SC_EPERM) : LB_SECCOMP_RET_ALLOW);
+        }
+        /* the level and the option elsewhere do not count */
+        d = (struct data){ .nr = LB_SECCOMP_NR_SETSOCKOPT, .arch = LB_SECCOMP_AUDIT_ARCH,
+                           .args = { LB_SECCOMP_SOL_IP, 1, 2, LB_SECCOMP_IP_FREEBIND, LB_SECCOMP_SOL_IPV6,
+                                     LB_SECCOMP_IPV6_FREEBIND } };
+        expect("the options in other arguments", &d, LB_SECCOMP_RET_ALLOW);
+    }
+
+    printf("  %s %s: %zu instructions, %zu table rows, %zu mode rows, the families of a socket, two socket options%s, "
            "%lu verdicts checked, %lu wrong\n",
            TARGET, which, prog_len, (size_t)LB_SECCOMP_TABLE_LEN, (size_t)LB_SECCOMP_MODE_TABLE_LEN,
            allow ? " and the allowed calls" : "",

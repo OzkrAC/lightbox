@@ -37,6 +37,7 @@
  *   clone_plain <returned before> <returned after>
  *   socket <family> <returned before> <returned after>
  *   socketpair <family> <returned before> <returned after>
+ *   sockopt <family> <level> <option> <returned before> <returned after>
  *
  * and with --allow, for a call the allow-list does not name (vhangup) and a
  * number past every table:
@@ -160,6 +161,32 @@ static int64_t opened(int64_t rc) {
 
 static int64_t probe_socket(int family) {
     return opened(lc_syscall6(NR_SOCKET, family, family == 16 ? SOCK_DGRAM_ : SOCK_STREAM_ | O_CLOEXEC, 0, 0, 0, 0));
+}
+
+/* setsockopt of an int 1, on a UDP socket of the family: 1 is success */
+#if defined(__x86_64__)
+#define NR_SETSOCKOPT  54
+#else
+#define NR_SETSOCKOPT  208
+#endif
+static const struct { int family, level, option; } SOCKET_OPTIONS[] = {
+    { 2, 0, 15 },       /* IP_FREEBIND, refused */
+    { 10, 41, 78 },     /* IPV6_FREEBIND, refused */
+    { 10, 0, 15 },      /* IP_FREEBIND of an IPv6 socket, refused */
+    { 2, 1, 2 },        /* SO_REUSEADDR */
+    { 10, 41, 26 },     /* IPV6_V6ONLY */
+};
+#define NSOCKET_OPTIONS (int)(sizeof(SOCKET_OPTIONS) / sizeof(SOCKET_OPTIONS[0]))
+
+static int64_t probe_sockopt(int i) {
+    int64_t fd = lc_syscall6(NR_SOCKET, SOCKET_OPTIONS[i].family, SOCK_DGRAM_ | O_CLOEXEC, 0, 0, 0, 0);
+    if (fd < 0)
+        return fd;
+    int one = 1;
+    int64_t rc = lc_syscall6(NR_SETSOCKOPT, fd, SOCKET_OPTIONS[i].level, SOCKET_OPTIONS[i].option, (int64_t)&one,
+                             sizeof(one), 0);
+    lc_kernel_close_file((int32_t)fd);
+    return rc == 0 ? 1 : rc;
 }
 
 static int64_t probe_socketpair(int family) {
@@ -360,6 +387,9 @@ static void cmd_probe(void) {
         socket_before[i] = probe_socket(SOCKET_FAMILIES[i]);
     for (int i = 0; i < NSOCKETPAIR_FAMILIES; i++)
         socketpair_before[i] = probe_socketpair(SOCKETPAIR_FAMILIES[i]);
+    int64_t sockopt_before[NSOCKET_OPTIONS];
+    for (int i = 0; i < NSOCKET_OPTIONS; i++)
+        sockopt_before[i] = probe_sockopt(i);
 
     install_profile();
 
@@ -396,6 +426,14 @@ static void cmd_probe(void) {
         bool cut = false;
         str_append(what, str_append(what, 0, "socketpair ", sizeof(what), &cut), digits, sizeof(what), &cut);
         put_pair(what, socketpair_before[i], probe_socketpair(SOCKETPAIR_FAMILIES[i]));
+    }
+    for (int i = 0; i < NSOCKET_OPTIONS; i++) {
+        put("sockopt ");    put_num(SOCKET_OPTIONS[i].family);
+        put(" ");           put_num(SOCKET_OPTIONS[i].level);
+        put(" ");           put_num(SOCKET_OPTIONS[i].option);
+        put(" ");           put_num(sockopt_before[i]);
+        put(" ");           put_num(probe_sockopt(i));
+        put("\n");
     }
     if (!allow_list)
         return;

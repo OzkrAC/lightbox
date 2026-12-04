@@ -598,6 +598,11 @@ void cmd_inspect(int argc, char **argv) {
         char mode[NET_MODE_TEXT_MAX];
         net_mode_text(mode, config.net, config.proxy_port);
         report_text(&r, "net", mode);
+        /* its IPv6 address, made of its IPv4 one where this host has
+         * subnet6 (ROADMAP N.3) */
+        char ip6[IPV6_TEXT_MAX];
+        report_flag(&r, "ipv6", config.ipv6, "1", "0");
+        report_text(&r, "ip6", config.ipv6 && have_ip && box_ipv6_text(ip, ip6) ? ip6 : NULL);
         report_text(&r, "ttl", config.ttl[0] ? config.ttl : NULL);
         char restart[RESTART_TEXT_MAX];
         restart_policy_text(restart, config.restart, config.restart_tries);
@@ -862,6 +867,42 @@ static void check_device_filter(struct doctor *d) {
  * kernel has neither registered nor can load. What only a container with
  * --link needs is said and not counted, as bridge_filtering is.
  */
+/* With ipv6 = true: subnet6, and whether a box of --ipv6 can be given IPv6
+ * here, as create and start ask; net gets subnet6 where it is usable, for
+ * the check of the rules. */
+static void check_ipv6(struct doctor *d, container_network *net) {
+    const char *wrong = subnet6_parse(cfg_global.subnet6, net->prefix6);
+    if (wrong) {
+        char text[160];
+        bool cut = false;
+        str_append(text, str_append(text, 0, "unusable (subnet6 ", sizeof(text), &cut), wrong, sizeof(text), &cut);
+        str_append(text, lc_string_length(text), ")", sizeof(text), &cut);
+        doc_check(d, "network6", false, text,
+                  "set subnet6 in lightbox.conf to a /64 of fd00::/8 drawn at random, as create's error suggests");
+        return;
+    }
+    net->has6 = true;
+    char subnet6[CIDR6_TEXT_MAX];
+    subnet6_text(subnet6, net);
+    doc_check(d, "network6", true, subnet6, NULL);
+    char forwarding[8];
+    bool on = read_file("/proc/sys/net/ipv6/conf/all/forwarding", forwarding, sizeof(forwarding)) > 0 &&
+              forwarding[0] == '1';
+    if (cfg_global.firewall && cfg_global.firewall_backend == FIREWALL_IPTABLES)
+        doc_check(d, "ipv6_ready", false, "no (firewall_backend = iptables has no rules for IPv6 yet)",
+                  "firewall_backend = nftables, or ipv6 = false, in lightbox.conf");
+    else if (!lc_file_exists("/proc/sys/net/ipv6/conf").value)
+        doc_check(d, "ipv6_ready", false, "no (this kernel has no IPv6: built without it, or booted with ipv6.disable=1)",
+                  "boot a kernel with IPv6, or set ipv6 = false in lightbox.conf");
+    else if (cfg_global.firewall && !on)
+        doc_check(d, "ipv6_ready", false, "no (IPv6 forwarding is off, and lightbox does not turn it on)",
+                  "sysctl -w net.ipv6.conf.all.forwarding=1, with rules of this host's against forwarding between "
+                  "its other interfaces, and accept_ra = 2 on the interface whose IPv6 route comes from router "
+                  "advertisements; or ipv6 = false in lightbox.conf");
+    else
+        doc_check(d, "ipv6_ready", true, "yes (a box created with --ipv6 has an address of subnet6)", NULL);
+}
+
 static void check_firewall_kernel(struct doctor *d, const container_network *net) {
     if (!cfg_global.firewall)
         return;
@@ -1178,6 +1219,8 @@ void cmd_doctor(int argc, char **argv) {
     doc_setting(d, "bridge", cfg_global.bridge, NULL);
     doc_setting(d, "subnet", cfg_global.subnet, NULL);
     doc_setting(d, "gw", cfg_global.gw, NULL);
+    doc_flag(d, "ipv6", cfg_global.ipv6, "true", "false (no box has IPv6)");
+    doc_setting(d, "subnet6", cfg_global.subnet6[0] ? cfg_global.subnet6 : "none", cfg_global.subnet6[0] ? NULL : "null");
     doc_flag(d, "firewall", cfg_global.firewall, "true", "false (lightbox makes no firewall rules)");
     doc_flag(d, "ip_forward", cfg_global.ip_forward, "true", "false");
     doc_flag(d, "ip_forward_no_drop", cfg_global.ip_forward_no_drop, "true", "false");
@@ -1269,6 +1312,8 @@ void cmd_doctor(int argc, char **argv) {
         } else {
             subnet_text(subnet, &net);
             doc_check(d, "network", true, subnet, NULL);
+            if (cfg_global.ipv6)
+                check_ipv6(d, &net);
         }
     }
     check_cgroups(d);

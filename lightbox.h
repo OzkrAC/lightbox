@@ -93,6 +93,10 @@ typedef struct {
     char bridge[32];
     char subnet[20];
     char gw[16];
+    /* IPv6 for boxes of --ipv6 (ROADMAP N.3), which the host opts in to;
+     * subnet6 is the /64 of fd00::/8 they and the bridge are on, as written */
+    bool ipv6;
+    char subnet6[48];
     /* A default_* setting that cannot be used is an empty string here, and
      * default_oom_ok is false: said once when the settings are read, and
      * refused by the command that would have needed it. */
@@ -228,6 +232,7 @@ typedef struct {
     int  ndevs;
     device_spec devs[MAX_DEVICES];
     bool gpu;                   /* --gpu: the host's GPUs, found at each start (ROADMAP G.3) */
+    bool ipv6;                  /* --ipv6: an address of subnet6 too, with its rules (ROADMAP N.3) */
     int  nports;
     port_spec ports[MAX_PORTS];
     int  nlinks;
@@ -1179,7 +1184,32 @@ typedef struct {
     uint32_t broadcast;     /* the last, which is everybody's */
     uint32_t gateway;       /* the bridge's */
     int      prefix;        /* how many bits of an address name the subnet */
+    bool     has6;          /* ipv6 = true: the /64 of subnet6 (ROADMAP N.3) */
+    uint8_t  prefix6[16];   /* its 64 bits, and 64 of 0 */
 } container_network;
+
+#define IPV6_TEXT_MAX      40       /* eight groups of four, seven colons, and its end */
+#define CIDR6_TEXT_MAX     44       /* with "/64" */
+/* subnet6's length, the one an IPv6 subnet has that its hosts make their
+ * own addresses in; a box's and the bridge's IPv6 address have it */
+#define SUBNET6_PREFIX 64
+
+/* An IPv6 address as RFC 4291 writes it: up to eight groups of one to four
+ * hex digits, with one "::" for a run of groups of 0. Not the forms with an
+ * IPv4 address or a zone in them. */
+[[nodiscard]] bool parse_ipv6(const char *text, uint8_t addr[16]);
+/* As RFC 5952 writes it: lowercase, no 0 in front of a group, and the first
+ * longest run of two groups of 0 or more as "::". */
+void format_ipv6(char out[IPV6_TEXT_MAX], const uint8_t addr[16]);
+/* NULL, or what is wrong with subnet6: a /64 of fd00::/8, nothing after its
+ * 64 bits. */
+const char *subnet6_parse(const char *text, uint8_t prefix[16]);
+/* "<network>/64" */
+void subnet6_text(char out[CIDR6_TEXT_MAX], const container_network *net);
+/* The IPv6 address of whoever has the IPv4 address addr on the network: its
+ * /64, and the part of addr that the IPv4 subnet does not name, so that the
+ * bridge is ::1 where its IPv4 address ends in 1. */
+void address6_of(const container_network *net, uint32_t addr, uint8_t out[16]);
 
 /* Four numbers of 0 to 255 with dots between them and nothing else. A number
  * with a zero in front of it is refused. */
@@ -1266,12 +1296,17 @@ void rtnl_close(rtnl *nl);
 [[nodiscard]] int rtnl_link_delete(rtnl *nl, const char *ifname);
 [[nodiscard]] int rtnl_addr_add(rtnl *nl, int index, uint32_t addr, int prefix);
 [[nodiscard]] int rtnl_default_route_add(rtnl *nl, uint32_t gateway, int index);
+[[nodiscard]] int rtnl_addr6_add(rtnl *nl, int index, const uint8_t addr[16], int prefix);
+[[nodiscard]] int rtnl_default_route6_add(rtnl *nl, const uint8_t gateway[16], int index);
 /* The index of the interface of the main table's default route, 0 for none. */
 [[nodiscard]] int rtnl_default_route_index(rtnl *nl);
 /* Init, in the container's network namespace: eth0 up, with its address and
  * the default route through the gateway. 0, or -1 once it has said why not. */
-[[nodiscard]] int container_interface_up(uint32_t addr, int prefix, uint32_t gateway);
+[[nodiscard]] int container_interface_up(uint32_t addr, int prefix, uint32_t gateway, const uint8_t *addr6,
+                                         const uint8_t *gateway6);
 #define FIREWALL_TEXT_MAX 4096
+/* setup's nftables text: both families and the bridge's (ROADMAP N.3) */
+#define NFT_SETUP_TEXT_MAX 8192
 /* What iptables-restore is given: for a container's links, or for setup.
  * False when it does not fit. */
 [[nodiscard]] bool firewall_links_text(const char *name, const container_config *config, char *out, size_t outsz);
@@ -1288,9 +1323,15 @@ int firewall_remove_links(const char *name);
                                         const container_config *config, char *out, size_t outsz);
 [[nodiscard]] bool nft_egress_record(const char *name, const char *ip, const char *gw,
                                      const container_config *config, char *out, size_t outsz);
-[[nodiscard]] bool nft_egress_text(const char *record, bool removal, char *out, size_t outsz);
+[[nodiscard]] bool nft_egress_text(const char *record, bool removal, bool with6, char *out, size_t outsz);
 /* Whether a --net has rules of its own: outside and proxy. */
 bool net_has_rules(int mode);
+/* NULL where a box of --ipv6 can have IPv6 on this host, or why not
+ * (ROADMAP N.3). */
+const char *ipv6_unusable(void);
+/* The IPv6 address of the box at the IPv4 address ip, where this host has
+ * subnet6; false where it has none, or ip is no address of its network. */
+bool box_ipv6_text(const char *ip, char out[IPV6_TEXT_MAX]);
 /* The rules of --net outside or proxy for the container at ip put in: 0, or
  * -1 once said. Nothing for another --net. */
 int firewall_add_egress(const char *name, const char *ip, const container_config *config);

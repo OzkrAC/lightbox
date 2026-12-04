@@ -422,6 +422,37 @@ t_ipv6_failure_is_an_error() {
     [ "$out" = "result -1" ]
 }
 
+# The same for a container of --ipv6 (ROADMAP N.3): IPv6 on, and nothing
+# of it that the container's address does not come from. No router
+# advertisement taken, no address made of a prefix, none temporary, no
+# redirect, no solicitation, no duplicate detection; this namespace as it was.
+t_ipv6_set_up() {
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    command -v nsenter >/dev/null 2>&1 || { echo "no nsenter to look with"; return 77; }
+    unshare -r --net true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    unshare -r --net -- bash -c '
+        unshare --net -- sleep 60 >/dev/null 2>&1 </dev/null &
+        holder=$!
+        i=0
+        until [ -n "$(readlink /proc/$holder/ns/net 2>/dev/null)" ] &&
+              [ "$(readlink /proc/$holder/ns/net)" != "$(readlink /proc/self/ns/net)" ]; do
+            i=$((i + 1)); [ $i -lt 50 ] || exit 1; sleep 0.1
+        done
+        there() { nsenter -t "$holder" -n "$@"; }
+        keys="accept_ra autoconf accept_redirects router_solicitations accept_dad use_tempaddr disable_ipv6"
+        settings() { for k in $keys; do printf "%s=%s " "$k" "$($2 cat /proc/sys/net/ipv6/conf/$1/$k)"; done; }
+        mine=$(settings all "")
+        result=$("$1" ipv6on "$holder" 2>&1)
+        all=$(settings all there)
+        default=$(settings default there)
+        kill "$holder"
+        want="accept_ra=0 autoconf=0 accept_redirects=0 router_solicitations=0 accept_dad=0 use_tempaddr=0 disable_ipv6=0 "
+        echo "$result; there, all: $all"
+        echo "there, default: $default"
+        [ "$result" = "result 0" ] && [ "$all" = "$want" ] && [ "$default" = "$want" ] &&
+            [ "$(settings all "")" = "$mine" ]' _ "$UNIT"
+}
+
 # ─── rtnetlink ──────────────────────────────────────────────────────────────
 
 # A network namespace of a user namespace, where this user may make
@@ -479,6 +510,40 @@ t_rtnl_makes_what_ip_made() {
             { echo "eth0 is not as init makes it"; bad=1; }
         if command -v ping >/dev/null 2>&1; then
             there ping -c 1 -W 2 10.9.0.1 >/dev/null 2>&1 || { echo "the container does not reach the bridge"; bad=1; }
+        fi
+        exit $bad'
+}
+
+# A container of --ipv6: the bridge with its IPv6 address too, setup's
+# ::1 of subnet6; init gives eth0 its own, the one that ends as its IPv4
+# address does, with no duplicate detection, and the default route through
+# the bridge. Then the container reaches the bridge over IPv6.
+t_rtnl_gives_ipv6() {
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    # shellcheck disable=SC2016     # the script is for the shell in the namespaces
+    in_two_namespaces '
+        bad=0
+        step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
+        step bridge lbt0 && step addr lbt0 10.9.0.1 24 && step addr6 lbt0 fd3a:91c2:7e05::1 64 && step up lbt0
+        on=$("$U" ipv6on "$holder" 2>&1)
+        step veth vb-x eth0 "$holder" && step attach vb-x lightbox:x lbt0 && step up vb-x
+        inside=$(there "$U" rtnl inside 10.9.0.124 24 10.9.0.1 fd3a:91c2:7e05::7c fd3a:91c2:7e05::1 2>&1)
+        global=$(there ip -o -6 addr show dev eth0 scope global | awk "{ print \$4 }")
+        echo "the bridge: $(ip -o -6 addr show dev lbt0 scope global | awk "{ print \$4 }")"
+        echo "ipv6on: $on; init: $inside"
+        echo "eth0 there: $global, $(there ip -o -6 addr show dev eth0 scope global | grep -o "nodad\|tentative" | paste -sd" ")"
+        echo "routes there: $(there ip -6 route show default | paste -sd"|")"
+        [ "$(ip -o -6 addr show dev lbt0 scope global | awk "{ print \$4 }")" = fd3a:91c2:7e05::1/64 ] ||
+            { echo "the bridge has not its IPv6 address"; bad=1; }
+        [ "$on" = "result 0" ] && [ "$inside" = "result 0" ] && [ "$global" = fd3a:91c2:7e05::7c/64 ] &&
+            there ip -o -6 addr show dev eth0 scope global | grep -q " nodad" &&
+            ! there ip -o -6 addr show dev eth0 scope global | grep -q tentative &&
+            [ "$(there ip -6 route show default | awk "{ print \$1, \$2, \$3, \$4, \$5 }")" = "default via fd3a:91c2:7e05::1 dev eth0" ] ||
+            { echo "eth0 is not as init makes it for --ipv6"; bad=1; }
+        # the IPv4 side as without --ipv6
+        [ "$(there ip -o -4 addr show dev eth0 | awk "{ print \$4 }")" = 10.9.0.124/24 ] || { echo "eth0 has not its IPv4 address"; bad=1; }
+        if command -v ping >/dev/null 2>&1; then
+            there ping -6 -c 1 -W 2 fd3a:91c2:7e05::1 >/dev/null 2>&1 || { echo "the container does not reach the bridge over IPv6"; bad=1; }
         fi
         exit $bad'
 }
@@ -1959,6 +2024,69 @@ t_network_settings() {
     return $bad
 }
 
+# IPv6 addresses as lightbox reads them, from lightbox.conf and its own
+# records, and writes them, in the form of RFC 5952: lower case, the longest
+# run of zeros as ::, the first of two as long, never one zero alone; no
+# IPv4 form and no zone, which no setting of lightbox's has.
+t_ipv6_text() {
+    bad=0
+    while read -r text want; do
+        got=$("$UNIT" ipv6 "$text")
+        [ "$got" = "$want" ] || { echo "$text: $got, not $want"; bad=1; }
+    done <<'END'
+2001:DB8:0:0:0:0:0:1 2001:db8::1
+:: ::
+0:0:0:0:0:0:0:0 ::
+::1 ::1
+1:: 1::
+2001:db8:0:1:1:1:1:1 2001:db8:0:1:1:1:1:1
+2001:0:0:1:0:0:0:1 2001:0:0:1::1
+1:0:0:2:0:0:3:4 1::2:0:0:3:4
+fd3a:91c2:7e05:0000:0000:0000:0000:007c fd3a:91c2:7e05::7c
+1:2:3:4:5:6:7::8 invalid
+1:2:3 invalid
+::: invalid
+1::2::3 invalid
+::ffff:1.2.3.4 invalid
+fe80::1%eth0 invalid
+12345:: invalid
+g:: invalid
+1:2:3:4:5:6:7:8:9 invalid
+:1:2:3:4:5:6:7 invalid
+1:2:3:4:5:6:7: invalid
+END
+    got=$("$UNIT" ipv6 "")
+    [ "$got" = invalid ] || { echo "nothing: $got"; bad=1; }
+    return $bad
+}
+
+# subnet6: a /64 of the unique local addresses, fd00::/8, and nothing set
+# past its 64 bits. A box's address is the prefix and its IPv4 address's
+# host part, so that one tells the other; the gateway's is ::1 where gw is
+# the subnet's .1.
+t_subnet6() {
+    bad=0
+    while IFS='|' read -r subnet6 subnet addr want; do
+        got=$("$UNIT" subnet6 "$subnet6" "$subnet" "$addr" 2>&1 | paste -sd' ' -)
+        [ "$got" = "$want" ] || { echo "$subnet6 $subnet $addr: $got"; echo "   not: $want"; bad=1; }
+    done <<'END'
+fd3a:91c2:7e05::/64|10.0.0.0/24|10.0.0.124|fd3a:91c2:7e05::/64 fd3a:91c2:7e05::7c
+fd3a:91c2:7e05::/64|10.0.0.0/24|10.0.0.1|fd3a:91c2:7e05::/64 fd3a:91c2:7e05::1
+FD3A:91C2:7E05:0::/64|10.0.0.0/16|10.0.5.3|fd3a:91c2:7e05::/64 fd3a:91c2:7e05::503
+fd00::/64|10.0.0.0/8|10.255.255.254|fd00::/64 fd00::ff:fffe
+fd3a:91c2:7e05::/48|10.0.0.0/24|10.0.0.2|wrong: is not <IPv6 address>/64
+fd3a:91c2:7e05::|10.0.0.0/24|10.0.0.2|wrong: is not <IPv6 address>/64
+fd3a:91c2:7e05::/064|10.0.0.0/24|10.0.0.2|wrong: is not <IPv6 address>/64
+fd3a:91c2:7e05::1/64|10.0.0.0/24|10.0.0.2|wrong: has bits set past its 64th
+fd3a:91c2:7e05:0:8000::/64|10.0.0.0/24|10.0.0.2|wrong: has bits set past its 64th
+fc00::/64|10.0.0.0/24|10.0.0.2|wrong: is not in fd00::/8, the unique local addresses a host draws for itself
+2001:db8::/64|10.0.0.0/24|10.0.0.2|wrong: is not in fd00::/8, the unique local addresses a host draws for itself
+fe80::/64|10.0.0.0/24|10.0.0.2|wrong: is not in fd00::/8, the unique local addresses a host draws for itself
+10.0.0.0/64|10.0.0.0/24|10.0.0.2|wrong: is not <IPv6 address>/64
+END
+    return $bad
+}
+
 # The prefix of every address an interface is given comes from subnet: no
 # source names one of its own.
 t_no_prefix_of_its_own() {
@@ -2147,6 +2275,8 @@ add rule ip lightbox egress_proxy ip saddr . ip daddr . tcp dport @proxy_to retu
 add rule ip lightbox egress_proxy meta l4proto tcp reject with tcp reset
 add rule ip lightbox egress_proxy reject with icmp type admin-prohibited
 add rule ip lightbox postrouting ip saddr 10.9.0.0/16 oifname != \"br7\" masquerade
+add table ip6 lightbox
+delete table ip6 lightbox
 table bridge lightbox {
 ${tab}set links {
 ${tab}${tab}type ifname . ifname
@@ -2157,8 +2287,13 @@ ${tab}}
 ${tab}chain forward {
 ${tab}${tab}type filter hook forward priority filter; policy accept;
 ${tab}}
+${tab}chain output {
+${tab}${tab}type filter hook output priority filter; policy accept;
+${tab}}
 }
 flush chain bridge lightbox forward
+flush chain bridge lightbox output
+add rule bridge lightbox output meta obrname \"br7\" ether type ip ip saddr 10.9.0.0/16 ip saddr != 10.9.0.1 drop
 add rule bridge lightbox forward meta ibrname \"br7\" iifname @sealed drop
 add rule bridge lightbox forward meta ibrname \"br7\" oifname @sealed drop
 add rule bridge lightbox forward meta ibrname \"br7\" iifname . oifname @links accept
@@ -2166,11 +2301,13 @@ add rule bridge lightbox forward meta ibrname \"br7\" drop"
     [ "$got" = "$want" ] || { printf '%s\n' "$got"; return 1; }
     got=$("$UNIT" firewall nft-setup 10.0.0.0/24 10.0.0.1 br0 false | grep -c masquerade)
     [ "$got" = 0 ] || { echo "with ip_masq = false, masquerade rules: $got"; return 1; }
-    # bridge_accept_fwmark: accepted before anything is dropped, in both tables
+    # bridge_accept_fwmark: accepted before anything is dropped, in every chain
+    # that drops
     got=$("$UNIT" firewall nft-setup 10.0.0.0/24 10.0.0.1 br0 true 0x10/0xf0 | grep -n 'mark')
     [ "$got" = '42:add rule ip lightbox forward meta mark & 0xf0 == 0x10 accept
 43:add rule ip lightbox input meta mark & 0xf0 == 0x10 accept
-77:add rule bridge lightbox forward meta mark & 0xf0 == 0x10 accept' ] || { printf '%s\n' "$got"; return 1; }
+83:add rule bridge lightbox output meta mark & 0xf0 == 0x10 accept
+85:add rule bridge lightbox forward meta mark & 0xf0 == 0x10 accept' ] || { printf '%s\n' "$got"; return 1; }
     got=$("$UNIT" firewall nft-setup 10.0.0.0/24 10.0.0.1 br0 true 0x10 | grep 'mark' | head -n 1)
     [ "$got" = 'add rule ip lightbox forward meta mark 0x10 accept' ] || { echo "a mark without a mask: $got"; return 1; }
     # a bridge whose name would not stay between the quotes gets no rules
@@ -2178,6 +2315,200 @@ add rule bridge lightbox forward meta ibrname \"br7\" drop"
         got=$("$UNIT" firewall nft-setup 10.0.0.0/24 10.0.0.1 "$br" true)
         [ "$got" = 'too long' ] || { echo "bridge '$br': $got"; return 1; }
     done
+}
+
+# With ipv6 = true (ROADMAP N.3) the table ip6 lightbox comes after ip
+# lightbox, as it is to IPv6: what comes into the bridge from beyond it only
+# as an answer; what leaves it from subnet6 alone, masqueraded; for a box of
+# --net outside, in the set outside, the ranges that are no one's on the
+# internet and the host refused. What reaches the host from the bridge from
+# another address than subnet6's is neighbour discovery and nothing else, as
+# each box has a link-local address of its own. The bridge drops in its
+# output what the host would send it from an address of a box's.
+t_nft_setup_text6() {
+    got=$("$UNIT" firewall nft-setup6 10.9.5.0/16 10.9.0.1 br7 true fd3a:91c2:7e05::/64 | sed -n '/^table ip6 lightbox/,/^table bridge lightbox/p')
+    tab=$(printf '\t')
+    want="table ip6 lightbox {
+${tab}set outside {
+${tab}${tab}type ipv6_addr
+${tab}}
+${tab}set refused {
+${tab}${tab}type ipv6_addr
+${tab}${tab}flags interval
+${tab}}
+${tab}chain egress {
+${tab}}
+${tab}chain egress_host {
+${tab}}
+${tab}chain forward {
+${tab}${tab}type filter hook forward priority filter; policy accept;
+${tab}}
+${tab}chain input {
+${tab}${tab}type filter hook input priority filter; policy accept;
+${tab}}
+${tab}chain postrouting {
+${tab}${tab}type nat hook postrouting priority srcnat; policy accept;
+${tab}}
+}
+flush chain ip6 lightbox egress
+flush chain ip6 lightbox egress_host
+flush chain ip6 lightbox forward
+flush chain ip6 lightbox input
+flush chain ip6 lightbox postrouting
+flush set ip6 lightbox refused
+add element ip6 lightbox refused { ::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001::/32, 2001:2::/48, 2002::/16, fc00::/7, fe80::/10, fec0::/10, ff00::/8 }
+add rule ip6 lightbox forward oifname \"br7\" ct state established,related accept
+add rule ip6 lightbox forward oifname \"br7\" iifname != \"br7\" drop
+add rule ip6 lightbox forward iifname \"br7\" oifname != \"br7\" ip6 saddr != fd3a:91c2:7e05::/64 drop
+add rule ip6 lightbox forward iifname \"br7\" oifname != \"br7\" ip6 saddr @outside jump egress
+add rule ip6 lightbox input iifname \"br7\" ip6 saddr != fd3a:91c2:7e05::/64 meta l4proto != ipv6-icmp drop
+add rule ip6 lightbox input iifname \"br7\" ip6 saddr != fd3a:91c2:7e05::/64 icmpv6 type != { nd-neighbor-solicit, nd-neighbor-advert } drop
+add rule ip6 lightbox input iifname \"br7\" ip6 saddr @outside jump egress_host
+add rule ip6 lightbox egress ct state established,related return
+add rule ip6 lightbox egress ip6 daddr @refused meta l4proto tcp reject with tcp reset
+add rule ip6 lightbox egress ip6 daddr @refused reject with icmpv6 type admin-prohibited
+add rule ip6 lightbox egress_host ct state established,related return
+add rule ip6 lightbox egress_host icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } return
+add rule ip6 lightbox egress_host meta l4proto tcp reject with tcp reset
+add rule ip6 lightbox egress_host reject with icmpv6 type admin-prohibited
+add rule ip6 lightbox postrouting ip6 saddr fd3a:91c2:7e05::/64 oifname != \"br7\" masquerade
+table bridge lightbox {"
+    [ "$got" = "$want" ] || { printf '%s\n' "$got"; return 1; }
+    got=$("$UNIT" firewall nft-setup6 10.9.5.0/16 10.9.0.1 br7 true fd3a:91c2:7e05::/64 | grep 'bridge lightbox output')
+    [ "$got" = 'flush chain bridge lightbox output
+add rule bridge lightbox output meta obrname "br7" ether type ip ip saddr 10.9.0.0/16 ip saddr != 10.9.0.1 drop
+add rule bridge lightbox output meta obrname "br7" ether type ip6 ip6 saddr fd3a:91c2:7e05::/64 ip6 saddr != fd3a:91c2:7e05::1 drop' ] ||
+        { echo "the bridge's output:"; printf '%s\n' "$got"; return 1; }
+    # the IPv4 part as with ipv6 = false
+    got=$("$UNIT" firewall nft-setup6 10.9.5.0/16 10.9.0.1 br7 true fd3a:91c2:7e05::/64 | sed -n '1,/^table ip6 lightbox/p' | sed '$d')
+    four=$("$UNIT" firewall nft-setup 10.9.5.0/16 10.9.0.1 br7 true | sed -n '1,/^add table ip6 lightbox/p' | sed '$d')
+    [ "$got" = "$four" ] || { echo "the table ip lightbox is not as with ipv6 = false"; return 1; }
+    got=$("$UNIT" firewall nft-setup6 10.0.0.0/24 10.0.0.1 br0 false fd3a:91c2:7e05::/64 | grep -c masquerade)
+    [ "$got" = 0 ] || { echo "with ip_masq = false, masquerade rules: $got"; return 1; }
+    got=$("$UNIT" firewall nft-setup6 10.0.0.0/24 10.0.0.1 br0 true fd3a:91c2:7e05::/64 0x10/0xf0 | grep 'mark' | grep -c 'ip6 lightbox \(forward\|input\) meta mark & 0xf0 == 0x10 accept')
+    [ "$got" = 2 ] || { echo "bridge_accept_fwmark in the table ip6 lightbox: $got rules"; return 1; }
+    # each mark rule before the first of its chain that drops
+    "$UNIT" firewall nft-setup6 10.0.0.0/24 10.0.0.1 br0 true fd3a:91c2:7e05::/64 0x10 | awk '
+        /^add rule (ip|ip6|bridge) lightbox [a-z_]+ / { c = $3 " " $5 }
+        /^add rule .* accept$/ && / meta mark / { marked[c] = 1 }
+        /^add rule .* (drop|reject.*|jump .*)$/ && ($5 == "forward" || $5 == "input" || $5 == "output") && !marked[c] {
+            print "drops before its mark: " $0; bad = 1 }
+        END { exit bad }' || return 1
+}
+
+# The same table, loaded into a network namespace of a user namespace, as
+# setup loads it, twice, with traffic through it: this namespace the host,
+# with the bridge; a box of --ipv6 on it; and a stand-in for what is beyond
+# the host on 2001:db8:1::/64, which the boxes' addresses mean nothing to.
+t_nft_ip6_table_holds() {
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    for tool in nft ip nsenter python3; do
+        command -v "$tool" >/dev/null 2>&1 || { echo "no $tool to try it with"; return 77; }
+    done
+    unshare -r --net -- bash -c 'ip link add lbt-try type bridge' 2>/dev/null ||
+        { echo "a bridge cannot be made in a user namespace here"; return 77; }
+    probe='table ip6 lbtry {
+        chain p { type nat hook postrouting priority srcnat; masquerade; }
+        chain f { type filter hook forward priority filter; ct state established accept; meta l4proto tcp reject with tcp reset; reject with icmpv6 type admin-prohibited; }
+    }'
+    printf '%s\n' "$probe" | unshare -r --net -- nft -f - 2>/dev/null ||
+        { echo "nftables takes no table with NAT and rejects in a user namespace here: the kernel loads no module for one"; return 77; }
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    "$UNIT" firewall nft-setup6 10.9.0.0/24 10.9.0.1 lbt0 true fd3a:91c2:7e05::/64 |
+        sed -n '/^table ip6 lightbox/,/^table bridge lightbox/p' | sed '$d' > "$dir/rules"
+    # the box's element of ip6 lightbox, as start puts it in from its record
+    record=$(printf 'nftables\n10.9.0.124\nip6 fd3a:91c2:7e05::7c\nx')
+    "$UNIT" nftegress add "${record%x}" | grep ' ip6 ' > "$dir/outside"
+    [ -s "$dir/outside" ] || { echo "no element of ip6 lightbox from the record"; rm -rf -- "$dir"; return 1; }
+    cat > "$dir/sock.py" <<'PYEND'
+import socket, sys
+mode, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+if mode == "serve":
+    s = socket.socket(socket.AF_INET6)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, port)); s.listen(8)
+    while True:
+        c, a = s.accept(); print(a[0], flush=True); c.close()
+src = sys.argv[4] if len(sys.argv) > 4 else ""
+s = socket.socket(socket.AF_INET6); s.settimeout(2)
+try:
+    if src: s.bind((src, 0))
+    if "%" in host:
+        a, scope = host.split("%"); s.connect((a, port, 0, socket.if_nametoindex(scope)))
+    else:
+        s.connect((host, port))
+    print("connected")
+except ConnectionRefusedError: print("reset")
+except socket.timeout: print("dropped")
+except OSError as e: print("error:", e.strerror)
+PYEND
+    # shellcheck disable=SC2016     # the script is for the shell in the namespaces
+    unshare -r --net -- bash -c '
+        U=$1 D=$2
+        hold() { unshare --net -- sleep 60 >/dev/null 2>&1 </dev/null & echo $!; }
+        box=$(hold); out=$(hold)
+        for p in $box $out; do
+            i=0
+            until [ -n "$(readlink /proc/$p/ns/net 2>/dev/null)" ] && [ "$(readlink /proc/$p/ns/net)" != "$(readlink /proc/self/ns/net)" ]; do
+                i=$((i + 1)); [ $i -lt 50 ] || exit 1; sleep 0.1
+            done
+        done
+        inbox() { nsenter -t "$box" -n "$@"; }
+        inout() { nsenter -t "$out" -n "$@"; }
+        bad=0
+        step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
+        ip link set lo up
+        step bridge lbt0; step addr lbt0 10.9.0.1 24; step up lbt0
+        echo 0 > /proc/sys/net/ipv6/conf/lbt0/accept_dad
+        step addr6 lbt0 fd3a:91c2:7e05::1 64
+        "$U" ipv6on "$box" >/dev/null
+        step veth vb-x eth0 "$box"; step attach vb-x lightbox:x lbt0; step up vb-x
+        inbox "$U" rtnl inside 10.9.0.124 24 10.9.0.1 fd3a:91c2:7e05::7c fd3a:91c2:7e05::1 >/dev/null
+        ip link add wan0 type veth peer name eth0 netns "$out"
+        ip addr add 2001:db8:1::1/64 dev wan0 nodad && ip link set wan0 up
+        inout ip link set lo up && inout ip addr add 2001:db8:2::1/128 dev lo
+        inout ip addr add 2001:db8:1::2/64 dev eth0 nodad && inout ip link set eth0 up
+        ip -6 route add default via 2001:db8:1::2 dev wan0
+        echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+        nft -f "$D/rules" && nft -f "$D/rules" || { echo "nft does not take the table, twice"; bad=1; }
+        python3 -I "$D/sock.py" serve :: 8080 > "$D/host.peers" 2>&1 &
+        inout python3 -I "$D/sock.py" serve :: 8080 > "$D/out.peers" 2>&1 &
+        i=0
+        until inbox python3 -I "$D/sock.py" connect fd3a:91c2:7e05::1 8080 | grep -q connected; do
+            i=$((i + 1)); [ $i -lt 20 ] || { echo "the host does not listen"; break; }; sleep 0.2
+        done
+        ll=$(ip -o -6 addr show dev lbt0 scope link | awk "{ sub(\"/.*\", \"\", \$4); print \$4 }")
+        try() { # what to where [from] wanted
+            got=$(inbox python3 -I "$D/sock.py" connect "$2" 8080 $3)
+            printf "%-46s %s\n" "$1" "$got"
+            [ "$got" = "$4" ] || { echo "   not $4"; bad=1; }
+        }
+        echo "-- --net nat"
+        try "beyond the host" 2001:db8:2::1 "" connected
+        [ "$(tail -n 1 "$D/out.peers")" = 2001:db8:1::1 ] || { echo "   seen beyond from $(tail -n 1 "$D/out.peers"), not the host"; bad=1; }
+        try "the host, at the gateway" fd3a:91c2:7e05::1 "" connected
+        try "the host, at its link-local address" "$ll%eth0" "" dropped
+        # a source of its own, as one of --privileged could give itself,
+        # with a way back to it: dropped, and not for want of one
+        inbox ip addr add fd3b::5/128 dev eth0 nodad; ip -6 route add fd3b::5 dev lbt0
+        inout ip -6 route add fd3b::/16 via 2001:db8:1::1
+        try "beyond, from fd3b::5" 2001:db8:2::1 fd3b::5 dropped
+        nft delete rule ip6 lightbox forward handle "$(nft -a list chain ip6 lightbox forward | awk "/saddr != fd3a/ { print \$NF }")"
+        try "beyond, from fd3b::5, without its rule" 2001:db8:2::1 fd3b::5 connected
+        nft -f "$D/rules"
+        inbox ip addr del fd3b::5/128 dev eth0
+        echo "-- --net outside"
+        nft -f "$D/outside" || { echo "nft does not take the outside element"; bad=1; }
+        try "beyond the host" 2001:db8:2::1 "" connected
+        try "the host, at the gateway" fd3a:91c2:7e05::1 "" reset
+        try "the host, at its link-local address" "$ll%eth0" "" dropped
+        try "6to4, refused" 2002::1 "" reset
+        try "a unique local address, refused" fd99::1 "" reset
+        kill $box $out $(jobs -p) 2>/dev/null
+        exit $bad' _ "$UNIT" "$dir"
+    rc=$?
+    rm -rf -- "$dir"
+    return $rc
 }
 
 # A container's links under nftables: a record of the pairs of ports, each
@@ -2558,6 +2889,35 @@ delete element ip lightbox outside_dns { 10.199.0.5 . 10.0.0.2, 10.199.0.5 . 1.1
 1.1.1.4
 '; do
         got=$("$UNIT" nftegress add "$wrong")
+        [ "$got" = refused ] || { printf 'record %s: %s\n' "$wrong" "$got"; return 1; }
+    done
+}
+
+# A box of --net outside and --ipv6: its record has its IPv6 address after
+# its IPv4 one, and the set outside of ip6 lightbox gets it. Its IPv6
+# address in no other place and in no other form is refused.
+t_nft_egress_ipv6() {
+    nl='
+'
+    got=$("$UNIT" firewall nft-egress6 fd3a:91c2:7e05::/64 10.0.0.124 10.0.0.2 1.1.1.1)
+    [ "$got" = 'nftables
+10.0.0.124
+ip6 fd3a:91c2:7e05::7c
+10.0.0.2
+1.1.1.1' ] || { printf '%s\n' "$got"; return 1; }
+    got=$("$UNIT" nftegress add "$got$nl")
+    [ "$got" = 'add element ip lightbox outside { 10.0.0.124 }
+add element ip6 lightbox outside { fd3a:91c2:7e05::7c }
+add element ip lightbox outside_dns { 10.0.0.124 . 10.0.0.2, 10.0.0.124 . 1.1.1.1 }' ] || { printf '%s\n' "$got"; return 1; }
+    got=$("$UNIT" nftegress remove "nftables${nl}10.0.0.124${nl}ip6 fd3a:91c2:7e05::7c${nl}")
+    [ "$got" = 'add element ip lightbox outside { 10.0.0.124 }
+add element ip6 lightbox outside { fd3a:91c2:7e05::7c }
+delete element ip lightbox outside { 10.0.0.124 }
+delete element ip6 lightbox outside { fd3a:91c2:7e05::7c }' ] || { printf '%s\n' "$got"; return 1; }
+    for wrong in "ip6 fd3a::2${nl}10.0.0.2" "10.0.0.2${nl}ip6 fd3a::2${nl}ip6 fd3a::3" "10.0.0.2${nl}ip6 FD3A::2" \
+                 "10.0.0.2${nl}ip6 fd3a:0::2" "10.0.0.2${nl}ip6 10.0.0.3" "10.0.0.2${nl}ip6 fd3a::2 }" \
+                 "10.0.0.2${nl}ip6 " "10.0.0.2${nl}1.1.1.1${nl}ip6 fd3a::2" "10.0.0.2${nl}ip6  fd3a::2"; do
+        got=$("$UNIT" nftegress add "nftables${nl}${wrong}${nl}")
         [ "$got" = refused ] || { printf 'record %s: %s\n' "$wrong" "$got"; return 1; }
     done
 }
@@ -3523,7 +3883,9 @@ check 'paths of /proc and /sys are masked or made read-only'     t_paths_are_mas
 
 check 'IPv6 is switched off in another network namespace'        t_ipv6_switched_off
 check 'a namespace that cannot be joined is an error'            t_ipv6_failure_is_an_error
+check 'IPv6 for --ipv6: on, and nothing of it but its address'     t_ipv6_set_up
 check 'rtnetlink makes the bridge, the pair, the port and eth0 as ip made them' t_rtnl_makes_what_ip_made
+check 'rtnetlink gives a box of --ipv6 its IPv6 address and route, and the bridge its own' t_rtnl_gives_ipv6
 check 'rtnetlink finds interfaces by name and alias, and answers a refusal with its errno' t_rtnl_reads_and_refuses
 
 check 'init reports ready, then the end of a hook it does not have' t_handshake_without_hook
@@ -3599,8 +3961,11 @@ check 'a record of link rules names a chain of lightbox'"'"'s or is refused' t_l
 check 'a container'"'"'s link rules are a chain of its own, by port and not address' t_firewall_links_text
 check 'setup'"'"'s rules: links between ports, out by any interface, masquerade if set' t_firewall_setup_text
 check 'nftables: setup'"'"'s two tables, flushed chains, a set of links that is kept' t_nft_setup_text
+check 'nftables: the table ip6 lightbox, and the bridge'"'"'s output, with ipv6 = true' t_nft_setup_text6
+check 'the table ip6 lightbox, loaded twice, holds a box'"'"'s IPv6 traffic as it says' t_nft_ip6_table_holds
 check '--net outside under iptables: a chain of the container'"'"'s own, its name servers and the rest refused' t_firewall_egress_text
 check '--net outside under nftables: a record of the address and name servers, and the sets'"'"' elements' t_nft_egress_text
+check '--net outside and --ipv6: the record'"'"'s IPv6 line, and the element of ip6 lightbox' t_nft_egress_ipv6
 check '--net proxy under iptables: its proxy'"'"'s port of the gateway, the rest refused, and no link' t_firewall_proxy_text
 check '--net proxy under nftables: a record of the address, the proxy and the port, and the sets'"'"' elements' t_nft_proxy_text
 check 'a start puts in links and --net outside as one table, the chains before the rules' t_firewall_both_text
@@ -3613,6 +3978,8 @@ check 'doctor asks for Linux 5.10 or later, read from the release'     t_kernel_
 check 'an address is four numbers and three dots, and no zero in front' t_addresses_are_strict
 check 'subnet and gw are one network, and an address on it is one a container can have' t_network_settings
 check 'no prefix is written into the source: subnet gives it'      t_no_prefix_of_its_own
+check 'IPv6 addresses read and written as RFC 5952 has them'     t_ipv6_text
+check 'subnet6 is a /64 of fd00::/8; a box'"'"'s address ends as its IPv4 one' t_subnet6
 check 'a .conf is read into one structure, whole'                t_config_is_read_whole
 check 'what a .conf leaves out is the default, if that is usable' t_config_defaults
 check 'userns=1 is read with a uid_start and a gid_start, and refused without' t_config_userns_keys

@@ -704,7 +704,8 @@ t_profile_option() {
     local before msg opt setting key root='Error: lightbox create --profile agent must be run as root'
     before=$(kept_sum)
     for opt in '--privileged:--privileged' '--link db:--link' '--net nat:--net nat' \
-               '--seccomp deny:--seccomp deny' '--copy:--copy: its root is an overlay of its base'; do
+               '--seccomp deny:--seccomp deny' '--copy:--copy: its root is an overlay of its base' \
+               '--ipv6:--ipv6: an agent'"'"'s box has IPv4 alone'; do
         # shellcheck disable=SC2086     # the option and its value
         msg=$(lb create a --profile agent ${opt%%:*} 2>&1) && { echo "--profile agent took ${opt%%:*}"; return 1; }
         [ "$msg" = "Error: --profile agent refuses ${opt#*:}" ] || { echo "${opt%%:*}: $msg"; return 1; }
@@ -712,7 +713,7 @@ t_profile_option() {
         msg=$(lb create a ${opt%%:*} --profile agent 2>&1) && return 1
         [ "$msg" = "Error: --profile agent refuses ${opt#*:}" ] || { echo "${opt%%:*} first: $msg"; return 1; }
     done
-    echo "refused, each by its name: --privileged, --link, --net nat, --seccomp deny, --copy"
+    echo "refused, each by its name: --privileged, --link, --net nat, --seccomp deny, --copy, --ipv6"
     for opt in '' --read-only '--net none' '--net outside' '--net proxy:3128' '--seccomp allow' --userns \
                '--mem 512M --pids 64 --cpu 1 --ttl 1h' "--workspace $W/vol"; do
         # shellcheck disable=SC2086
@@ -828,6 +829,79 @@ firewall = false; create the container with --net nat or --net none' || { cp "$W
     echo 'net=internet' >> "$C/b/.conf"
     msg=$(lb inspect b 2>&1) && { echo "a .conf of net=internet was used"; return 1; }
     case $msg in *'net is not nat, outside, none or proxy:<port>'*) ;; *) echo "$msg"; return 1 ;; esac
+}
+
+# create --ipv6 (ROADMAP N.3): refused where IPv6 cannot be given, each time
+# saying why, and with nothing made; taken where it can, stored, and shown
+# by inspect with the address it has, the one that ends as its IPv4 one.
+# ipv6 = true asks for a subnet6 of every command that needs the network,
+# and offers one drawn at random.
+t_ipv6_option() {
+    expect_refused() { # what it says, create arguments...
+        local want=$1
+        shift
+        msg=$(lb create e "$@" 2>&1) && { echo "create e $* was taken"; return 1; }
+        [ "$msg" = "$want" ] || { echo "create e $*: $msg"; return 1; }
+        [ ! -e "$C/e" ] || { echo "create e $* left a container"; return 1; }
+    }
+    cp "$CONF" "$W/conf.good"
+    expect_refused 'Error: --ipv6 cannot be given here: lightbox.conf has ipv6 = false. ipv6 = true and subnet6 give the boxes of this host
+that ask for it IPv6, and setup makes the bridge the gateway of subnet6' --ipv6 || return 1
+    expect_refused 'Error: a container with --net none has no network for --ipv6' --net none --ipv6 || return 1
+    expect_refused 'Error: a container with --net proxy reaches its proxy over IPv4 and nothing else: no --ipv6' \
+        --net proxy:3128 --ipv6 || return 1
+    echo 'ipv6 = true' >> "$CONF"
+    msg=$(lb create e 2>&1) && { echo "ipv6 = true without subnet6 was taken"; return 1; }
+    printf '%s\n' "$msg" | head -n 1 | grep -qx 'Error: ipv6 = true in lightbox.conf, and subnet6 is not set.' &&
+        printf '%s\n' "$msg" | tail -n 1 | grep -qx '  subnet6 = fd[0-9a-f]\{2\}:[0-9a-f]\{1,4\}:[0-9a-f]\{1,4\}::/64' ||
+        { echo "without subnet6: $msg"; return 1; }
+    echo 'subnet6 = 2001:db8::/64' >> "$CONF"
+    msg=$(lb create e 2>&1) && { echo "a subnet6 of 2001:db8::/64 was taken"; return 1; }
+    printf '%s\n' "$msg" | head -n 1 | grep -qxF 'Error: ipv6 = true in lightbox.conf, and subnet6 is not in fd00::/8, the unique local addresses a host draws for itself: 2001:db8::/64.' ||
+        { echo "a subnet6 beyond fd00::/8: $msg"; return 1; }
+    [ ! -e "$C/e" ] || { echo "a refused box is there"; return 1; }
+    cp "$W/conf.good" "$CONF"
+    printf 'ipv6 = true\nsubnet6 = fd3a:91c2:7e05::/64\n' >> "$CONF"
+    expect_refused 'Error: --ipv6 cannot be given here: firewall_backend = iptables in lightbox.conf, and lightbox has no ip6tables rules yet;
+firewall_backend = nftables has the rules for IPv6' --ipv6 || return 1
+    # doctor: the settings, subnet6, and why a box cannot have IPv6 here
+    shown=$(lb doctor 2>/dev/null | grep '^ipv6\|^subnet6\|^network6' | paste -sd'|' -)
+    echo "doctor: $shown"
+    [ "$shown" = 'ipv6: true|subnet6: fd3a:91c2:7e05::/64|network6: fd3a:91c2:7e05::/64|ipv6_ready: no (firewall_backend = iptables has no rules for IPv6 yet)' ] ||
+        return 1
+    shown=$(HOME="$W/home" LIGHTBOX_CONFIG=/dev/null "$LB" doctor 2>/dev/null | grep '^ipv6\|^subnet6\|^network6' | paste -sd'|' -)
+    [ "$shown" = 'ipv6: false (no box has IPv6)|subnet6: none' ] || { echo "doctor with ipv6 = false: $shown"; return 1; }
+    printf 'ipv6 = true\nsubnet6 = fd3a:91c2:7e05::1/64\n' > "$W/bad6.conf"
+    shown=$(HOME="$W/home" LIGHTBOX_CONFIG="$W/bad6.conf" "$LB" doctor 2>/dev/null | grep '^network6\|^ipv6_ready' | paste -sd'|' -)
+    [ "$shown" = 'network6: unusable (subnet6 has bits set past its 64th)' ] || { echo "doctor with a subnet6 of an address: $shown"; return 1; }
+    echo 'firewall_backend = nftables' >> "$CONF"
+    # forwarding as in a network namespace of the suite's own, where it is off
+    if unshare -r --net true 2>/dev/null; then
+        msg=$(HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --net "$LB" create e --ipv6 2>&1) &&
+            { echo "--ipv6 was taken with IPv6 forwarding off"; return 1; }
+        [ "$(printf '%s\n' "$msg" | head -n 1)" = 'Error: --ipv6 cannot be given here: IPv6 forwarding is off, and lightbox does not turn it on. With it on, this host' ] &&
+            printf '%s\n' "$msg" | grep -qx '  sysctl -w net.ipv6.conf.all.forwarding=1' ||
+            { echo "with forwarding off: $msg"; return 1; }
+        [ ! -e "$C/e" ] || { echo "a refused box is there"; return 1; }
+    fi
+    # with firewall = false lightbox has no rules to ask forwarding for
+    echo 'firewall = false' >> "$CONF"
+    lb create e --net nat --ipv6 >/dev/null && lb create f --net nat >/dev/null || return 1
+    conf_has e 'ipv6=1' && ! grep -q '^ipv6=' "$C/f/.conf" || { echo "ipv6=1 is not stored, or stored without --ipv6"; return 1; }
+    shown=$(lb inspect e | grep '^ip:\|^ipv6:\|^ip6:' | paste -sd'|' -)
+    echo "e: $shown"
+    [ "$shown" = 'ip: 10.0.0.2|ipv6: 1|ip6: fd3a:91c2:7e05::2' ] || return 1
+    shown=$(lb inspect f | grep '^ipv6:\|^ip6:' | paste -sd'|' -)
+    [ "$shown" = 'ipv6: 0|ip6: -' ] || { echo "f: $shown"; return 1; }
+    command -v python3 >/dev/null 2>&1 && {
+        lb inspect e --json | python3 -I -c 'import json, sys; c = json.load(sys.stdin)[0]; assert c["ipv6"] is True and c["ip6"] == "fd3a:91c2:7e05::2"' &&
+        lb inspect f --json | python3 -I -c 'import json, sys; c = json.load(sys.stdin)[0]; assert c["ipv6"] is False and c["ip6"] is None' ||
+            { echo "inspect --json does not say it"; return 1; }
+    }
+    echo 'ipv6=2' >> "$C/f/.conf"
+    msg=$(lb inspect f 2>&1) && { echo "a .conf of ipv6=2 was used"; return 1; }
+    case $msg in *'ipv6 is not 0 or 1'*) ;; *) echo "$msg"; return 1 ;; esac
+    cp "$W/conf.good" "$CONF"
 }
 
 # A whole disk of this host, as <major>:<minor>; with "partition", one of its
@@ -2687,6 +2761,7 @@ check 'two creates at once get two addresses'                 t_creates_at_once_
 check '--swap takes what --mem does and 0, and is none unless given' t_swap_option
 check '--seccomp takes allow or deny, allow is the default, and it is stored and shown' t_seccomp_option
 check '--net takes nat, outside, none or proxy:<port>, outside is the default, and it is stored and shown' t_net_option
+check 'create --ipv6: refused with its reason where IPv6 cannot be given, and inspect shows it' t_ipv6_option
 check '--ttl takes a duration, which is stored as given and shown'  t_ttl_option
 check '--restart takes no, always or on-failure[:<n>], stored and shown' t_restart_option
 check '--log-size takes a size of 1M or more or max, stored and shown, and lightbox.conf'"'"'s without it' t_log_size_option

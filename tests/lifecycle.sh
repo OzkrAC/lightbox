@@ -261,7 +261,12 @@ in_own_root()  { root_changed "$1" && mounted_in "$1" /run; }
 # or run a command in, a container that is still being built.
 settled() { # name
     local pid
-    pid=$(pid_of "$1") || return 1
+    pid=$(pid_of "$1" 2>/dev/null) || {
+        # its init ended before start was looked at: what came of it
+        echo "start returned, and no init of $1 is on record: state $(state_of "$1")"
+        tail -n 5 "$C/$1/console.log" 2>/dev/null
+        return 1
+    }
     in_own_root "$pid" || { echo "start returned before init $pid had its own root and /run"; return 1; }
     if grep -qx 'readonly=1' "$C/$1/.conf"; then
         mounted_in "$pid" /var/tmp || { echo "start returned before init $pid had mounted /var/tmp"; return 1; }
@@ -449,8 +454,11 @@ tcp_listener() { # address port line [pid of the namespace]
     # written once: a second listener does not rewrite what the first reads
     [ -e "$T/listener.py" ] || cat > "$T/listener.py" <<'PYTHON'
 import socket, sys
-s = socket.socket()
+six = ":" in sys.argv[1]
+s = socket.socket(socket.AF_INET6 if six else socket.AF_INET)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+if six:
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
 s.bind((sys.argv[1], int(sys.argv[2])))
 s.listen(8)
 while True:
@@ -5123,6 +5131,122 @@ t_nft_net_proxy() {
 }
 with_alt_start() { LIGHTBOX_CONFIG="$ALT_CONF" start "$1"; }
 
+# The stand-in for the internet over IPv6 too (ROADMAP N.3): $OUTSIDE6 on
+# its side of the pair, the host's default IPv6 route through it, and the
+# listeners of port 7 on IPv6 there and on the host. Made once, for the
+# cases of --ipv6; the stand-in knows no way to a subnet6, so an answer
+# from it shows that what a box sent was masqueraded.
+OUTSIDE6=2001:db8::1
+outside6() {
+    [ -e "$T/have_outside6" ] && return 0
+    local outside
+    outside=$(cat "$T/outside")
+    ip addr add 2001:db8::2/64 dev "$WAN" nodad &&
+    nsenter -t "$outside" -n ip addr add "$OUTSIDE6/64" dev lbt-out nodad &&
+    ip -6 route add default via "$OUTSIDE6" dev "$WAN" || return 1
+    (tcp_listener :: "$ECHO_PORT" here >/dev/null) && (tcp_listener :: "$ECHO_PORT" here "$outside" >/dev/null) || return 1
+    : > "$T/have_outside6"
+}
+
+# IPv6 for a box of --ipv6 (ROADMAP N.3), with firewall_backend = nftables.
+# setup with ipv6 = true refuses while IPv6 forwarding is off, which
+# lightbox does not turn on, and makes nothing of IPv6; with it on the
+# bridge is the gateway of subnet6, takes no router advertisement, and the
+# table ip6 lightbox is there, the same after a second setup. A box of
+# --net nat and --ipv6 has the address that ends as its IPv4 one does and
+# the route through the bridge, and reaches the host and the stand-in over
+# IPv6, masqueraded; one of --net outside reaches the stand-in, is refused
+# at once the host and the ranges that are no one's on the internet, and
+# is in the set outside of ip6 lightbox until it stops. A box without
+# --ipv6 beside them has no IPv6 at all. With ipv6 = false again, setup
+# takes the table away, the bridge has no IPv6, and a box of --ipv6 is
+# refused at start, saying why.
+t_nft_ipv6() {
+    nft_ok || return 77
+    need_nc || return 77
+    need_listeners || return 77
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    outside6 || { echo "the stand-in for the internet cannot be given IPv6"; return 1; }
+    local sub6=fd3a:91c2:7e05::/64 gw6=fd3a:91c2:7e05::1 said six before n a
+    alt_conf nft6 'firewall_backend = nftables' 'ipv6 = true' "subnet6 = $sub6" || return 1
+    iptables -P FORWARD ACCEPT || return 1
+    echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
+    said=$(alt_lb setup 2>&1) && { echo "setup took ipv6 = true with IPv6 forwarding off"; return 1; }
+    printf '%s\n' "$said" | head -n 1
+    case $said in *'IPv6 forwarding is off, and lightbox does not turn it on'*) ;; *) printf '%s\n' "$said"; return 1 ;; esac
+    ! nft list table ip6 lightbox >/dev/null 2>&1 || { echo "the setup it refused made the table ip6 lightbox"; return 1; }
+    echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+    alt_lb setup >"$OUT/nft6.setup" 2>&1 || { cat "$OUT/nft6.setup"; return 1; }
+    nft list table ip6 lightbox >/dev/null || { echo "no table ip6 lightbox"; return 1; }
+    said=$(ip -o -6 addr show dev "$BR" scope global | awk '{ print $4 }')
+    echo "the bridge: $said; accept_ra $(cat "/proc/sys/net/ipv6/conf/$BR/accept_ra")"
+    [ "$said" = "$gw6/64" ] && [ "$(cat "/proc/sys/net/ipv6/conf/$BR/accept_ra")" = 0 ] ||
+        { echo "the bridge is not the gateway of subnet6 as setup makes it"; return 1; }
+    before=$(nft list table ip6 lightbox)
+    alt_lb setup >/dev/null 2>&1 && [ "$(nft list table ip6 lightbox)" = "$before" ] &&
+        [ "$(ip -o -6 addr show dev "$BR" scope global | awk '{ print $4 }')" = "$gw6/64" ] ||
+        { echo "a second setup changed what the first made"; return 1; }
+    LIGHTBOX_CONFIG="$ALT_CONF" box n6nat --net nat --ipv6 && LIGHTBOX_CONFIG="$ALT_CONF" box n6out --ipv6 &&
+        LIGHTBOX_CONFIG="$ALT_CONF" box n6four || return 1
+    for n in n6nat n6out n6four; do with_alt_start "$n" >/dev/null || return 1; done
+    for n in n6nat n6out; do
+        six=$(alt_lb inspect "$n" | sed -n 's/^ip6: //p')
+        said=$(sh_in "$n" "$KIT ip -o -6 addr show dev eth0 scope global; $KIT ip -6 route show default" 2>&1)
+        printf '%s, %s: %s\n' "$n" "$six" "$(printf '%s\n' "$said" | paste -sd'|' -)"
+        printf '%s\n' "$said" | grep -q "inet6 $six/64 " && printf '%s\n' "$said" | grep -q "^default via $gw6 dev eth0" ||
+            { echo "$n has not its IPv6 address and route"; return 1; }
+    done
+    said=$(sh_in n6four 'cat /proc/net/if_inet6' 2>&1)
+    [ -z "$said" ] || { echo "the box without --ipv6 has IPv6: $said"; return 1; }
+    answered n6nat "$OUTSIDE6" && answered n6nat "$gw6" ||
+        { echo "the box of --net nat and --ipv6 does not reach the stand-in and the host over IPv6"; return 1; }
+    answered n6out "$OUTSIDE6" || { echo "the box of --net outside and --ipv6 does not reach the stand-in"; return 1; }
+    # the host; a unique local address, 6to4 and NAT64, each beyond the host
+    for a in "$gw6" fd99::1 2002:c000:201::1 64:ff9b::c000:201; do
+        rejected n6out "$a" || { echo "$a was not refused at once"; return 1; }
+    done
+    six=$(alt_lb inspect n6out | sed -n 's/^ip6: //p')
+    nft list set ip6 lightbox outside | grep -qw "$six" || { echo "the set outside of ip6 lightbox has not $six"; return 1; }
+    alt_lb stop n6out >/dev/null && nothing_left n6out || return 1
+    ! nft list set ip6 lightbox outside | grep -qw "$six" || { echo "the set outside of ip6 lightbox keeps $six"; return 1; }
+    alt_lb stop n6nat >/dev/null && alt_lb stop n6four >/dev/null || return 1
+    alt_conf nft6off 'firewall_backend = nftables' || return 1
+    alt_lb setup >"$OUT/nft6off.setup" 2>&1 || { cat "$OUT/nft6off.setup"; return 1; }
+    ! nft list table ip6 lightbox >/dev/null 2>&1 || { echo "setup with ipv6 = false left the table ip6 lightbox"; return 1; }
+    [ "$(cat "/proc/sys/net/ipv6/conf/$BR/disable_ipv6")" = 1 ] && [ -z "$(ip -o -6 addr show dev "$BR")" ] ||
+        { echo "the bridge has IPv6 with ipv6 = false: $(ip -o -6 addr show dev "$BR")"; return 1; }
+    said=$(with_alt_start n6nat 2>&1) && { echo "a box of --ipv6 started with ipv6 = false"; return 1; }
+    printf '%s\n' "$said" | head -n 1
+    case $said in *"'n6nat' has --ipv6, and IPv6 cannot be given it here: lightbox.conf has ipv6 = false"*) ;;
+        *) printf '%s\n' "$said"; return 1 ;; esac
+}
+
+# A box that sends another one it has no link to what it sends through the
+# gateway, as one of --privileged can with a route of its own: the host
+# routes it back into the bridge, and the bridge drops it in its output,
+# as from an address of a box's that is not the gateway's (ROADMAP N.3);
+# its forward chain sees only what one port switches to another. Counted by
+# chains of the suite's own after lightbox's: the host forwards it, and the
+# bridge sends none of it on.
+t_nft_routed_back() {
+    nft_setup nftback || return $?
+    local a b forwarded sent
+    PLAIN=1 box rbpriv --net nat --privileged && box rbother --net nat || return 1
+    with_alt_start rbpriv >/dev/null && with_alt_start rbother >/dev/null || return 1
+    a=$(addr_of rbpriv) b=$(addr_of rbother)
+    printf '%s\n' 'table inet lbt-count {' '  chain f {' '    type filter hook forward priority 100; policy accept;' \
+        "    ip saddr $a ip daddr $b counter" '  }' '}' 'table bridge lbt-count {' '  chain o {' \
+        '    type filter hook output priority 100; policy accept;' "    ip saddr $a ip daddr $b counter" '  }' '}' |
+        nft -f - || return 1
+    sh_in rbpriv "$KIT ip route add $b/32 via $GW dev eth0 && $KIT ping -c 2 -W 1 $b" 2>&1 | tail -n 2
+    forwarded=$(nft list chain inet lbt-count f | sed -n 's/.* packets \([0-9]*\) .*/\1/p')
+    sent=$(nft list chain bridge lbt-count o | sed -n 's/.* packets \([0-9]*\) .*/\1/p')
+    nft delete table inet lbt-count; nft delete table bridge lbt-count
+    echo "from $a to $b: forwarded by the host ${forwarded:-?}, sent on by the bridge ${sent:-?}"
+    [ "${forwarded:-0}" -gt 0 ] || { echo "the host did not route it back: nothing to see"; return 1; }
+    [ "$sent" = 0 ]
+}
+
 # Can this host have lightbox's tables: nft, and nf_tables with the bridge
 # family and its meta match, in this network namespace?
 nft_ok() {
@@ -5473,10 +5597,13 @@ teardown() {
     [ -s "$T/firewall" ] && iptables-restore < "$T/firewall"
     # what a case of firewall_backend = nftables made, and the forwarding
     # setup turned on, which a case may have turned off
-    for p in "ip lightbox" "bridge lightbox" "ip lbt-mine"; do
+    for p in "ip lightbox" "ip6 lightbox" "bridge lightbox" "ip lbt-mine" "inet lbt-count" "bridge lbt-count"; do
         nft list table $p >/dev/null 2>&1 && nft delete table $p
     done
     echo 1 > /proc/sys/net/ipv4/ip_forward
+    # and what a case of --ipv6 turned on, as setup with ipv6 = false leaves it
+    echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
+    echo 1 > "/proc/sys/net/ipv6/conf/$BR/disable_ipv6"
     nsenter -t "$(cat "$T/outside")" -n ip route del "$SUBNET"
     [ -w "$BRNF" ] && echo 1 > "$BRNF"
     find "$C" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
@@ -5750,6 +5877,8 @@ if [ "$MODE" = inside ]; then
     check 'nftables: linked containers reach each other without br_netfilter, a third neither' t_nft_links_without_brnf
     check 'nftables: a container of --net outside reaches the outside and its name server, and nothing else' t_nft_net_outside
     check 'nftables: a container of --net proxy reaches its proxy and nothing else' t_nft_net_proxy
+    check 'nftables: a box of --ipv6 has IPv6 under the rules of its --net, and others none' t_nft_ipv6
+    check 'nftables: what the host routes back into the bridge from a box'"'"'s address is dropped' t_nft_routed_back
     check 'nftables: a start puts in its links with one process'          t_nft_one_process
     check 'nftables: rm of a dead container takes its links out of the set' t_nft_rm_leaves_nothing
     check 'nftables: setup does not turn forwarding on, as Docker does not' t_nft_forwarding

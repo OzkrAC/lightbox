@@ -58,7 +58,7 @@ jobs:
           echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
             sudo tee /etc/apt/apt.conf.d/80-lightbox-ci > /dev/null
           sudo apt-get update
-          sudo apt-get install -y ninja-build uidmap libarchive-tools skopeo ${{ matrix.packages }}
+          sudo apt-get install -y ninja-build uidmap libarchive-tools skopeo nftables ${{ matrix.packages }}
       # Ubuntu's AppArmor keeps unprivileged processes from using user
       # namespaces. The seccomp suite makes one to watch the filter refuse
       # the next; with the restriction on, it skips that case.
@@ -72,6 +72,16 @@ jobs:
           for f in /etc/subuid /etc/subgid; do
               grep -q "^$(id -un):" "$f" 2>/dev/null || echo "$(id -un):100000:65536" | sudo tee -a "$f" >/dev/null
           done
+      # The unit suite loads the table ip6 lightbox in a network namespace of
+      # a user namespace, where the kernel loads no module. Root loads what
+      # such a table needs here, in a network namespace of its own that goes
+      # with it. Without them the case skips.
+      - name: Load the modules of an nftables table with NAT and rejects
+        run: |
+          printf '%s\n' 'table ip6 lbtry {' \
+            '  chain p { type nat hook postrouting priority srcnat; masquerade; }' \
+            '  chain f { type filter hook forward priority filter; ct state established accept; meta l4proto tcp reject with tcp reset; reject with icmpv6 type admin-prohibited; }' \
+            '}' | sudo unshare --net nft -f - || echo "not loaded: the unit suite skips the case of the table ip6 lightbox"
       - name: Build
         run: make CC=${{ matrix.cc }}
       - name: Check

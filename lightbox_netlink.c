@@ -367,6 +367,38 @@ int rtnl_addr_add(rtnl *nl, int index, uint32_t addr, int prefix) {
     return rtnl_talk(nl, &r, NULL, NULL);
 }
 
+/* An address of the kernel's IFA_F_NODAD: in use at once, with no
+ * duplicate address detection, which lightbox's addresses need none of. */
+#define LB_IFA_F_NODAD 0x02
+
+/* ip addr add <addr>/<prefix> dev <index> nodad, of IPv6. One that is there
+ * already is LC_ERR_EXIST. */
+int rtnl_addr6_add(rtnl *nl, int index, const uint8_t addr[16], int prefix) {
+    struct rtnl_req r;
+    lc_ifaddrmsg ifa = {
+        .family = LC_AF_INET6, .prefix_length = (uint8_t)prefix, .flags = LB_IFA_F_NODAD,
+        .scope = RT_SCOPE_UNIVERSE, .index = (uint32_t)index,
+    };
+    req_begin(&r, RTM_NEWADDR, CREATE_NEW, &ifa, sizeof(ifa));
+    req_attr(&r, IFA_LOCAL, addr, 16);
+    req_attr(&r, IFA_ADDRESS, addr, 16);
+    req_u32(&r, IFA_FLAGS, LB_IFA_F_NODAD);
+    return rtnl_talk(nl, &r, NULL, NULL);
+}
+
+/* ip -6 route add default via <gateway> dev <index> */
+int rtnl_default_route6_add(rtnl *nl, const uint8_t gateway[16], int index) {
+    struct rtnl_req r;
+    lc_rtmsg rt = {
+        .family = LC_AF_INET6, .table = RT_TABLE_MAIN, .protocol = RTPROT_BOOT,
+        .scope = RT_SCOPE_UNIVERSE, .type = RTN_UNICAST,
+    };
+    req_begin(&r, RTM_NEWROUTE, CREATE_NEW, &rt, sizeof(rt));
+    req_attr(&r, RTA_GATEWAY, gateway, 16);
+    req_u32(&r, RTA_OIF, (uint32_t)index);
+    return rtnl_talk(nl, &r, NULL, NULL);
+}
+
 /* ip route add default via <gateway> dev <index> */
 int rtnl_default_route_add(rtnl *nl, uint32_t gateway, int index) {
     struct rtnl_req r;
@@ -411,11 +443,12 @@ int rtnl_default_route_index(rtnl *nl) {
 
 /*
  * What init does in the container's network namespace, where the start put
- * eth0: bring it up, give it its address and route through the bridge. No
+ * eth0: bring it up, give it its address and route through the bridge, and
+ * with addr6 its IPv6 address, a /64, and the route through gateway6. No
  * process enters the namespace from the host for it. 0, or -1 once what
  * failed has been said.
  */
-int container_interface_up(uint32_t addr, int prefix, uint32_t gateway) {
+int container_interface_up(uint32_t addr, int prefix, uint32_t gateway, const uint8_t *addr6, const uint8_t *gateway6) {
     rtnl nl;
     const char *step = "cannot open a netlink socket for ";
     int rc = rtnl_open(&nl);
@@ -431,6 +464,10 @@ int container_interface_up(uint32_t addr, int prefix, uint32_t gateway) {
             step = "cannot give its address to ";
         } else if ((rc = rtnl_default_route_add(&nl, gateway, index)) < 0) {
             step = "cannot add the default route through ";
+        } else if (addr6 && (rc = rtnl_addr6_add(&nl, index, addr6, SUBNET6_PREFIX)) < 0) {
+            step = "cannot give its IPv6 address to ";
+        } else if (addr6 && (rc = rtnl_default_route6_add(&nl, gateway6, index)) < 0) {
+            step = "cannot add the IPv6 default route through ";
         }
         rtnl_close(&nl);
     }
