@@ -540,7 +540,8 @@ t_pids_must_be_a_count() {
 }
 t_cpu_must_be_cpus() {
     option_refused --cpu 1024 && option_refused --cpu 0 && option_refused --cpu 0.001 &&
-    option_refused --cpu .5 && option_refused --cpu 1. && option_refused --cpu 1e3 && option_refused --cpu abc
+    option_refused --cpu .5 && option_refused --cpu 1. && option_refused --cpu 1e3 && option_refused --cpu abc &&
+    option_refused --cpu 02 && option_refused --cpu 00.5
 }
 t_mem_must_be_a_size() {
     option_refused --mem not-a-size && option_refused --mem 0 && option_refused --mem 0100M &&
@@ -1223,6 +1224,7 @@ t_default_settings_are_checked() {
     for setting in 'default_mem = 0100M:--pids 5 --cpu 1 --oom-score 0' \
                    'default_pids = 123456789:--mem 32M --cpu 1 --oom-score 0' \
                    'default_cpu = 1024:--mem 32M --pids 5 --oom-score 0' \
+                   'default_cpu = 02:--mem 32M --pids 5 --oom-score 0' \
                    'default_oom = 12abc:--mem 32M --pids 5 --cpu 1'; do
         printf '%s\n' "${setting%%:*}" >> "$CONF"
         key=${setting%% *}

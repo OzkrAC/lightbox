@@ -144,10 +144,11 @@ bool pids_limit_ok(const char *text) {
 /*
  * CPUs, whole or with one or two decimals: "2", "0.5", "1.25". The quota is
  * what cpu.max takes beside CPU_PERIOD_US; the smallest one the kernel
- * accepts is a hundredth of that period, which is 0.01.
+ * accepts is a hundredth of that period, which is 0.01. No zero in front of
+ * a digit, "02", as no number lightbox reads has one (ROADMAP L.2).
  */
 bool parse_cpu_limit(const char *text, int *quota_us) {
-    if (text[0] < '0' || text[0] > '9')
+    if (text[0] < '0' || text[0] > '9' || (text[0] == '0' && text[1] >= '0' && text[1] <= '9'))
         return false;
 
     int whole = 0, hundredths = 0;
@@ -857,6 +858,17 @@ static bool ttl_of_before(const char *value, int64_t *ms) {
     return zeros > 0 && parse_duration_ms(value + zeros, ms);
 }
 
+/* A cpu= that lightbox 0.11 and before wrote: --cpu took zeros in front, as
+ * in 02, as it was typed. What is left without them, as a box made then is
+ * still read; or NULL. A new --cpu takes none. */
+static const char *cpu_of_before(const char *value) {
+    size_t zeros = 0;
+    int quota;
+    while (value[zeros] == '0' && value[zeros + 1] >= '0' && value[zeros + 1] <= '9')
+        zeros++;
+    return zeros > 0 && parse_cpu_limit(value + zeros, &quota) ? value + zeros : NULL;
+}
+
 /* One line that is not empty. NULL, or what is wrong with it. */
 static const char *config_line(container_config *config, char *line, unsigned *seen, bool first) {
     bool strict = config->version != 0;
@@ -941,7 +953,8 @@ static const char *config_line(container_config *config, char *line, unsigned *s
             return NULL;
         case KEY_CPU: {
             int quota;
-            if (!parse_cpu_limit(value, &quota) || !str_copy(config->cpu, value, sizeof(config->cpu)))
+            const char *before = parse_cpu_limit(value, &quota) ? value : cpu_of_before(value);
+            if (!before || !str_copy(config->cpu, before, sizeof(config->cpu)))
                 return "cpu is not a number of CPUs from 0.01 to " STRINGIFY(CPU_LIMIT_MAX);
             return NULL;
         }

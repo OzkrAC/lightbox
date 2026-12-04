@@ -4084,11 +4084,17 @@ t_box_pinned() {
     case $said in *' locked off '*) echo "the port is not locked"; return 1 ;; esac
     said=$(bridge fdb show dev "$port" | grep -v ' self \|permanent' | tr -s ' ')
     echo "its entries: $said"
-    # one, the box's, in whatever order this bridge tool says its flags
-    [ "$(printf '%s\n' "$said" | grep -c .)" = 1 ] || { echo "the port has entries other than the box's"; return 1; }
-    for want in "$mac " ' sticky ' ' static ' " master $BR "; do
-        case " $said " in *"$want"*) ;; *) echo "the port's entry is not '$want'"; return 1 ;; esac
-    done
+    # the box's alone, in whatever order this bridge tool says its flags: one
+    # without a VLAN, and where the kernel has VLANs on a bridge one for each
+    # of the port's too, as it adds an entry given with none for each
+    [ "$(printf '%s\n' "$said" | grep -vc ' vlan ')" = 1 ] || { echo "the port has not one entry without a VLAN"; return 1; }
+    while IFS= read -r entry; do
+        for want in "$mac " ' sticky ' ' static ' " master $BR "; do
+            case " $entry " in *"$want"*) ;; *) echo "the port's entry is not '$want': $entry"; return 1 ;; esac
+        done
+    done <<ENTRIES
+$said
+ENTRIES
     said=$(ip neigh show dev "$BR" | grep "^$a ")
     echo "the host: $said"
     printf '%s\n' "$said" | grep -q "^$a lladdr $mac PERMANENT" || { echo "the host's neighbour of $a is not permanent"; return 1; }

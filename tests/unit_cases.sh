@@ -590,7 +590,12 @@ t_rtnl_pins_a_box() {
         if echo "$port" | grep -q " locked "; then
             echo "$port" | grep -q " locked on " || { echo "the port is not locked"; bad=1; }
         fi
-        [ "$(bridge fdb show dev vb-x | grep -v " self \|permanent" | tr -s " " | sed "s/ $//")" = "02:6c:0a:09:00:02 sticky master lbt0 static" ] ||
+        # one entry without a VLAN, and where the kernel has VLANs on a bridge
+        # one for each VLAN of the port too, as it adds one given with none
+        # for each: all of the box MAC address, static and sticky
+        entries=$(bridge fdb show dev vb-x | grep -v " self \|permanent" | tr -s " " | sed "s/ $//")
+        [ "$(printf "%s\n" "$entries" | sed "s/ vlan [0-9]*//" | sort -u)" = "02:6c:0a:09:00:02 sticky master lbt0 static" ] &&
+            [ "$(printf "%s\n" "$entries" | grep -vc " vlan ")" = 1 ] ||
             { echo "the port has not the box MAC address as its entry, static and sticky"; bad=1; }
         want_host="10.9.0.2 lladdr 02:6c:0a:09:00:02 PERMANENT |fd3a:91c2:7e05::2 lladdr 02:6c:0a:09:00:02 PERMANENT "
         want_box="10.9.0.1 lladdr 02:6c:0a:09:00:01 PERMANENT |10.9.0.3 lladdr 02:6c:0a:09:00:03 PERMANENT |10.9.0.9 lladdr 02:6c:0a:09:00:09 PERMANENT |fd3a:91c2:7e05::1 lladdr 02:6c:0a:09:00:01 PERMANENT |fd3a:91c2:7e05::3 lladdr 02:6c:0a:09:00:03 PERMANENT |fd3a:91c2:7e05::9 lladdr 02:6c:0a:09:00:09 PERMANENT "
@@ -3170,8 +3175,8 @@ privileged=1'; do
     expect cpu 1.5 'quota 150000'
     expect cpu 0.01 'quota 1000'
     expect cpu 512 'quota 51200000'
-    expect cpu 02 'quota 200000'
-    for text in '' 0 0.0 0.00 0.001 0.125 .5 1. 1.x -1 +1 512.01 513 1024 1e3 abc '1 ' 1,5; do
+    # no zero in front of a digit, as no number lightbox reads has one
+    for text in '' 0 0.0 0.00 0.001 0.125 .5 1. 1.x -1 +1 512.01 513 1024 1e3 abc '1 ' 1,5 02 00.5 007; do
         expect cpu "$text" refused
     done
     expect oom 0 'score 0'
@@ -3620,6 +3625,13 @@ pids max
 cpu 2
 oom_score 0
 '*) ;; *) return 1 ;; esac
+    # a cpu= that 0.11 kept as --cpu was typed, with zeros in front, is read
+    # without them
+    for pair in 02=2 002=2 00.5=0.5 010.25=10.25; do
+        printf 'version=1\nmem=1G\npids=max\ncpu=%s\noom_score=0\n' "${pair%%=*}" > "$D/web/.conf"
+        got=$(config nodefaults)
+        printf '%s\n' "$got" | grep -qx "cpu ${pair#*=}" || { echo "cpu=${pair%%=*}: $got"; return 1; }
+    done
     # each limit by itself: the file lacks it, and its default is the one named
     for missing in mem pids cpu oom_score; do
         printf 'version=1\nmem=1G\npids=max\ncpu=2\noom_score=0\n' | grep -v "^$missing=" > "$D/web/.conf"
@@ -3656,6 +3668,7 @@ config_strict() {
     refuses 'line 2: mem is not *'                      version=1 mem=0100M
     refuses 'line 2: pids is not *'                     version=1 pids=123456789
     refuses 'line 2: cpu is not *'                      version=1 cpu=1024
+    refuses 'line 2: cpu is not *'                      version=1 cpu=00
     refuses 'line 2: oom_score is not *'                version=1 oom_score=12abc
     refuses 'line 2: swap is not *'                     version=1 swap=lots
     refuses 'line 2: swap is not *'                     version=1 swap=064M
