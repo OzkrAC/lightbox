@@ -77,6 +77,22 @@
  *                                             restarts in a row: "wait <ms> after <restarts>",
  *                                             "none" or "given up"; "refused" for a policy that
  *                                             is none
+ *   unit logrelay <log> <half> <hook> <record> stop|kill-monitor
+ *                                             init_spawn_monitored with init's own life, in a
+ *                                             PID namespace, and a relay to the log, rotated at
+ *                                             half bytes: the log when start would have asked
+ *                                             for it after the hook, whether the log is held,
+ *                                             and then a stop, or the monitor killed and the
+ *                                             log taken over by init; then the stop, and what
+ *                                             the monitor said in the record (ROADMAP M.3)
+ *   unit logsize <text>                       parse_log_size: the bytes, or "refused"
+ *   unit logwrite <file> <half> <piece>...    a log_writer of the file, rotated at half bytes
+ *                                             (0: never), stamped 2026-12-04T22:00:00.123Z,
+ *                                             given each piece, \n in it a newline; a piece
+ *                                             "say:<text>" is log_say's
+ *   unit since   <text> <now ms>              log_since_parse: the stamp, or "refused"
+ *   unit logread <since|-> 0|1 <piece size>   the standard input through a log_filter, in
+ *                                             pieces of that size, with --timestamps or not
  *   unit number  <text> <min> <max>           lc_parse_int64, as lightbox reads a number:
  *                                             the number, or "refused"
  *   unit limit   mem|pids|cpu|oom <text>      the check that an option, a setting and a .conf
@@ -464,6 +480,7 @@ static void put_config(const container_config *config) {
     char restart[RESTART_TEXT_MAX];
     restart_policy_text(restart, config->restart, config->restart_tries);
     put_line("restart ", restart);
+    put_line("log_size ", config->log_size[0] ? config->log_size : "-");
     put_line("id ", config->id[0] ? config->id : "-");
     put_line("profile ", config->profile == PROFILE_AGENT ? "agent" : "-");
     put_line("workdir ", config->workdir[0] ? config->workdir : "-");
@@ -492,7 +509,7 @@ static void put_config(const container_config *config) {
  * allowed to be and whatever is in it. */
 static void set_unchecked(container_config *config, const char *assignment) {
     static const char *const fields[] = { "mem=", "pids=", "cpu=", "io=", "link=", "src=", "dst=", "swap=", "ttl=", "id=", "profile=", "workdir=",
-                                          "restart=" };
+                                          "restart=", "log_size=" };
     size_t which = 0, len = 0;
     for (; which < sizeof(fields) / sizeof(fields[0]); which++) {
         len = lc_string_length(fields[which]);
@@ -536,6 +553,7 @@ static void set_unchecked(container_config *config, const char *assignment) {
                      fits = parse_restart_policy(value, &config->restart, &config->restart_tries);
                  }
                  break;
+        case 13: fits = str_copy(config->log_size, value, sizeof(config->log_size)); break;
         default: break;
     }
     if (!fits)
@@ -838,6 +856,26 @@ static void unit_close(int32_t *fd) {
     *fd = -1;
 }
 
+/* What the log says now, without its stamps: console.log.1, then the log */
+static void put_log(const char *log) {
+    char older[MAX_PATH];
+    struct log_filter f;
+    log_filter_start(&f, NULL, false);
+    if (LC_FORMAT(older, sizeof(older), log, ".1").error)
+        return;
+    const char *paths[2] = { older, log };
+    for (int i = 0; i < 2; i++) {
+        lc_sysret fd = lc_kernel_open_file(paths[i], O_RDONLY | O_CLOEXEC, 0);
+        static char in[4096], out[4096 + LOG_STAMP_LEN];
+        for (lc_sysret n; fd >= 0 && (n = lc_kernel_read_retry((int32_t)fd, in, sizeof(in))) > 0; )
+            (void)lc_kernel_write_all(STDOUT, out, log_filter_feed(&f, in, (size_t)n, out));
+        if (fd >= 0)
+            lc_kernel_close_file((int32_t)fd);
+    }
+    char rest[LOG_STAMP_LEN];
+    (void)lc_kernel_write_all(STDOUT, rest, log_filter_end(&f, rest));
+}
+
 static void put_pid(int pid) {
     char buf[16];
     fmt_int(buf, pid);
@@ -863,6 +901,7 @@ static void unit_init(const char *how, bool confined, int seconds, const char *s
         .starter_signals = signal_fd,
         .null_fd = null_fd,
         .log_fd = log_fd,
+        .relay_fd = -1,
         .exit_fd = exit_fd,
         .name = "unit",
         .root = "/",
@@ -1579,6 +1618,137 @@ int main(int argc, char **argv, char **envp) {
             put(got == -2 ? "given up\n" : "none\n");
         return 0;
     }
+    if (argc == 7 && streq(argv[1], "logrelay")) {
+        const char *log = argv[2], *record = argv[5];
+        bool kill_monitor = streq(argv[6], "kill-monitor");
+        lc_result half = lc_parse_int64(argv[3], lc_string_length(argv[3]), 0, INT64_MAX);
+        if (half.error || (!kill_monitor && !streq(argv[6], "stop")))
+            die("unit: logrelay <log> <half> <hook> <record> stop|kill-monitor");
+        int32_t signal_fd = hold_signals();
+        int32_t null_fd = -1, log_fd = -1;
+        lc_sysret relay_fd = -1;
+        if (signal_fd < 0 || !open_container_streams(log, &null_fd, &log_fd) ||
+            (relay_fd = lc_kernel_open_file(log, O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0)) < 0)
+            die2("unit: cannot open ", log);
+        struct init_link link = INIT_LINK_NONE;
+        struct child_args ca = {
+            .starter_signals = signal_fd, .null_fd = null_fd, .log_fd = log_fd, .relay_fd = (int32_t)relay_fd,
+            .log_path = log, .log_half = (uint64_t)half.value, .exit_fd = -1, .name = record, .root = "/",
+            .hook = argv[4], .stop_grace = 2, .privileged = 1,
+        };
+        const char *failed = init_spawn_monitored(&link, &ca, CLONE_NEWPID, unit_init_child, unit_monitor_ended, NULL);
+        close_container_streams(&null_fd, &log_fd);
+        lc_kernel_close_file((int32_t)relay_fd);
+        if (failed)
+            die2("unit: ", failed);
+        struct start_report report = { 0, 0 };
+        int stop_signal = 0;
+        if (!init_go(&link) || await_report(link.report_rd, signal_fd, 5, &report, &stop_signal) != AWAIT_REPORT ||
+            report.what != START_READY || !init_go(&link) ||
+            await_report(link.report_rd, signal_fd, 10, &report, &stop_signal) != AWAIT_REPORT ||
+            report.what != START_HOOK_DONE) {
+            init_abandon(&link);
+            die("unit: init did not run its hook");
+        }
+        put_number("hook", report.status);
+        init_log_written(&link);
+        put("the log when start would have asked for it:\n");
+        put_log(log);
+        put(log_wait_written(log, 200) ? "the log is not held while init runs\n" : "the log is held while init runs\n");
+        int32_t pid = link.pid;
+        lc_sysret pidfd = lc_kernel_pidfd_open(pid, 0);
+        char path[64], status[512];
+        int monitor = 0;
+        if (proc_pid_path(path, sizeof(path), pid, "/status") && read_file(path, status, sizeof(status)) > 0) {
+            int64_t at = lc_string_find_substring(status, lc_string_length(status), "PPid:\t", 6);
+            for (int64_t i = at + 6; at >= 0 && status[i] >= '0' && status[i] <= '9'; i++)
+                monitor = monitor * 10 + (status[i] - '0');
+        }
+        link.pid = -1;
+        init_link_close(&link);         /* start is done with init */
+        if (kill_monitor) {
+            (void)lc_kernel_send_signal(monitor, SIGKILL);
+            lc_time_sleep_milliseconds(1500);
+            put("the log a while after the monitor was killed:\n");
+            put_log(log);
+        }
+        put(pidfd >= 0 && ask_init_to_stop((int32_t)pidfd, 2) && readable_within((int32_t)pidfd, 2000 + STOP_MARGIN_MS)
+            ? "init ended\n" : "init did not end\n");
+        put(log_wait_written(log, 5000) ? "the log is written\n" : "the log is still held\n");
+        /* the record is made, and then written */
+        static char text[256];
+        bool said = false;
+        for (int i = 0; !kill_monitor && i < 50 && !(said = read_file(record, text, sizeof(text)) > 0); i++)
+            lc_time_sleep_milliseconds(100);
+        put(kill_monitor ? "" : said ? text : "the monitor said nothing\n");
+        put("the log at the end:\n");
+        put_log(log);
+        return 0;
+    }
+    if (argc == 3 && streq(argv[1], "logsize")) {
+        uint64_t bytes;
+        if (parse_log_size(argv[2], &bytes))
+            (void)LC_PRINT_LINE(STDOUT, bytes);
+        else
+            put("refused\n");
+        return 0;
+    }
+    if (argc >= 4 && streq(argv[1], "logwrite")) {
+        lc_result half = lc_parse_int64(argv[3], lc_string_length(argv[3]), 0, INT64_MAX);
+        lc_sysret fd = lc_kernel_open_file(argv[2], O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (half.error || fd < 0)
+            die("unit: logwrite <file> <half> <piece>...");
+        struct log_writer w;
+        log_writer_open(&w, (int32_t)fd, argv[2], (uint64_t)half.value);
+        w.stamp = "2026-12-04T22:00:00.123Z";
+        for (int i = 4; i < argc; i++) {
+            static char piece[8192];
+            size_t n = 0;
+            for (const char *c = argv[i]; *c && n < sizeof(piece); c++) {
+                if (c[0] == '\\' && c[1] == 'n') {
+                    piece[n++] = '\n';
+                    c++;
+                } else {
+                    piece[n++] = *c;
+                }
+            }
+            if (n > 4 && lc_bytes_compare(piece, "say:", 4) == 0) {
+                piece[n] = '\0';
+                log_say(&w, piece + 4);
+            } else {
+                log_write_stamped(&w, piece, n);
+            }
+        }
+        lc_kernel_close_file((int32_t)fd);
+        return 0;
+    }
+    if (argc == 4 && streq(argv[1], "since")) {
+        lc_result now = lc_parse_int64(argv[3], lc_string_length(argv[3]), 0, INT64_MAX);
+        char since[UTC_TEXT_LEN + 1];
+        if (!now.error && log_since_parse(argv[2], now.value, since))
+            put_line("", since);
+        else
+            put("refused\n");
+        return 0;
+    }
+    if (argc == 5 && streq(argv[1], "logread")) {
+        struct log_filter f;
+        log_filter_start(&f, streq(argv[2], "-") ? NULL : argv[2], streq(argv[3], "1"));
+        int size = number_arg(argv[4]);
+        if (size < 1 || size > 4096)
+            die("unit: logread <since|-> 0|1 <piece size>");
+        static char in[4096], out[4096 + LOG_STAMP_LEN];
+        for (;;) {
+            lc_sysret n = lc_kernel_read_all(STDIN, in, (size_t)size);
+            if (n <= 0)
+                break;
+            size_t m = log_filter_feed(&f, in, (size_t)n, out);
+            (void)lc_kernel_write_all(STDOUT, out, m);
+        }
+        size_t m = log_filter_end(&f, out);
+        (void)lc_kernel_write_all(STDOUT, out, m);
+        return 0;
+    }
     if (argc == 3 && streq(argv[1], "seconds")) {
         int seconds = -1;
         bool ok = parse_seconds(argv[2], &seconds);
@@ -1914,7 +2084,7 @@ int main(int argc, char **argv, char **envp) {
         if (!parse_duration_ms(argv[3], &config.ttl_ms))
             return 2;
         struct init_link link = INIT_LINK_NONE;
-        struct child_args ca = { .null_fd = -1, .log_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2],
+        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2],
                                  .config = &config, .stop_grace = 0 };
         int64_t began = lc_time_boottime_ms();
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, NULL);
@@ -1922,12 +2092,14 @@ int main(int argc, char **argv, char **envp) {
             die2("unit: ", failed);
         link.pid = -1;
         init_link_close(&link);
-        for (int i = 0; i < 200 && !lc_file_exists(argv[2]).value; i++) {
+        /* the record is made, and then written */
+        static char text[256];
+        bool said = false;
+        for (int i = 0; i < 200 && !(said = read_file(argv[2], text, sizeof(text)) > 0); i++) {
             lc_timespec tenth = { .seconds = 0, .nanoseconds = 100000000 };
             lc_kernel_sleep(&tenth);
         }
-        static char text[256];
-        put(read_file(argv[2], text, sizeof(text)) > 0 ? text : "the monitor said nothing\n");
+        put(said ? text : "the monitor said nothing\n");
         char ms[24];
         fmt_int(ms, (int)(lc_time_boottime_ms() - began));
         put_line("after ms ", ms);
@@ -1950,7 +2122,7 @@ int main(int argc, char **argv, char **envp) {
     if (argc == 4 && streq(argv[1], "monitor-cgroup")) {
         /* a cgroup the monitor cannot go into: start is told, and no init is cloned */
         struct init_link link = INIT_LINK_NONE;
-        struct child_args ca = { .null_fd = -1, .log_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
+        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, argv[3]);
         put_line("said ", failed ? failed : "nothing: init was cloned");
         lc_wait_status status;
@@ -1966,7 +2138,7 @@ int main(int argc, char **argv, char **envp) {
     if (argc == 3 && streq(argv[1], "monitor")) {
         /* init_spawn_monitored with a child that waits to be killed */
         struct init_link link = INIT_LINK_NONE;
-        struct child_args ca = { .null_fd = -1, .log_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
+        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, NULL);
         if (failed)
             die2("unit: ", failed);
@@ -1991,12 +2163,14 @@ int main(int argc, char **argv, char **envp) {
         int32_t pid = link.pid;
         link.pid = -1;
         init_link_close(&link);
-        for (int i = 0; i < 50 && !lc_file_exists(argv[2]).value; i++) {
+        /* the record is made, and then written */
+        static char text[256];
+        bool said = false;
+        for (int i = 0; i < 50 && !(said = read_file(argv[2], text, sizeof(text)) > 0); i++) {
             lc_timespec tenth = { .seconds = 0, .nanoseconds = 100000000 };
             lc_kernel_sleep(&tenth);
         }
-        static char text[256];
-        put(read_file(argv[2], text, sizeof(text)) > 0 ? text : "the monitor said nothing\n");
+        put(said ? text : "the monitor said nothing\n");
         put(proc_pid_path(path, sizeof(path), pid, "/stat") && lc_file_exists(path).value ? "still there\n" : "reaped\n");
         return 0;
     }

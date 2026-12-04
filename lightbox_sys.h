@@ -5,7 +5,7 @@
  * lightbox's system layer: the headers of lightc's that name what lightbox
  * asks of the kernel, and the little that lightc does not have.
  *
- * lightc wraps every system call lightbox makes but two, and names every
+ * lightc wraps every system call lightbox makes but three, and names every
  * constant and structure of the kernel's that it uses (ROADMAP L.1): by the
  * kernel's own name where the kernel's headers for programs have one, such
  * as O_PATH, MOUNT_ATTR_IDMAP, NLMSG_ERROR or SIOCGIFFLAGS; an errno as
@@ -39,11 +39,14 @@
 
 /* ─── Syscall numbers ───────────────────────────────────────────────────── */
 
-/* faccessat(2), which lightc does not wrap: it wraps faccessat2 alone */
+/* faccessat(2), which lightc does not wrap: it wraps faccessat2 alone;
+ * ftruncate(2), which it neither wraps nor makes */
 #if defined(__x86_64__)
 #define LB_SYS_faccessat  269
+#define LB_SYS_ftruncate  77
 #elif defined(__aarch64__)
 #define LB_SYS_faccessat  48
+#define LB_SYS_ftruncate  46
 #else
 #error "lightbox supports x86_64 and aarch64 only"
 #endif
@@ -67,6 +70,15 @@ static inline lc_sysret lb_sys_faccessat(int32_t dirfd, const char *path, int32_
 static inline _Noreturn void lb_sys_exit_thread(int32_t code) {
     for (;;)
         (void)lc_syscall1(SYS_exit, code);
+}
+
+/* ftruncate(2): a box's
+ * monitor empties its console.log in place once it has copied it to
+ * console.log.1 (ROADMAP M.3), so that every descriptor of the log, init's
+ * among them, stays one of the file the log goes on in. 0, or a negative
+ * errno, as lightc's own wrappers return. */
+static inline lc_sysret lb_sys_ftruncate(int32_t fd, int64_t length) {
+    return lc_syscall2(LB_SYS_ftruncate, fd, length);
 }
 
 #endif /* LIGHTBOX_SYS_CHECK */

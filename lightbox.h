@@ -111,6 +111,7 @@ typedef struct {
     char agent_ttl[DURATION_TEXT_MAX];
     bool agent_ttl_ok;
     int  start_timeout;     /* seconds start waits for the init hook; 0: not at all */
+    char log_size[MEM_TEXT_MAX];    /* how much of its log a box keeps, as written (ROADMAP M.3) */
     int  stop_timeout;      /* seconds a container gets to end when it is asked to */
     char dns[64];           /* name servers for new containers, as written; empty: the host's */
     /* The firewall, as Docker's daemon.json has these: */
@@ -218,6 +219,7 @@ typedef struct {
     int64_t ttl_ms;             /* its lifetime from each start, or 0 */
     int  restart;               /* RESTART_NO, RESTART_ON_FAILURE or RESTART_ALWAYS */
     int  restart_tries;         /* RESTART_ON_FAILURE: at most this many restarts in a row */
+    char log_size[MEM_TEXT_MAX];    /* --log-size as given; empty: lightbox.conf's (ROADMAP M.3) */
     bool userns;                /* uid and gid 0 are uid_start and gid_start on the host */
     uint32_t uid_start;
     uint32_t gid_start;
@@ -1424,6 +1426,87 @@ size_t json_quote(char *out, const char *s, size_t len);
 /* "YYYY-MM-DDTHH:MM:SS.mmmZ" */
 #define UTC_TEXT_LEN 24
 void format_utc(char out[UTC_TEXT_LEN + 1], int64_t seconds, int64_t nanoseconds);
+
+/* ─── A box's log (ROADMAP M.3, lightbox_log.c) ─────────────────────────── */
+
+/* The stamp before each line: its time and a space. */
+#define LOG_STAMP_LEN       (UTC_TEXT_LEN + 1)
+/* What a box keeps of its log unless lightbox.conf or --log-size says
+ * otherwise: console.log and console.log.1 together. */
+#define LOG_SIZE_DEFAULT    "16M"
+/* The least a cap may be: half of it holds a buffer of the writer's whole. */
+#define LOG_SIZE_MIN        (1u << 20)
+#define LOG_SIZE_MIN_TEXT   "1M"
+/* What the writer passes to the file at once, at most. */
+#define LOG_BUFFER          16384
+/* The pipe a box writes its output into: how much it holds before a writer
+ * waits for the monitor. */
+#define LOG_PIPE_SIZE       (1 << 20)
+
+/* <number>[K|M|G|T] of LOG_SIZE_MIN or more, or max, which is UINT64_MAX. */
+[[nodiscard]] bool parse_log_size(const char *text, uint64_t *bytes);
+
+/*
+ * The one writer of a box's console.log: it stamps each line with the time
+ * it began to arrive, and keeps the file under half of the cap by copying it
+ * to console.log.1 and emptying it, in place, so that a descriptor of the
+ * file stays one of the file the log is in. half is 0 for no cap.
+ */
+struct log_writer {
+    int32_t fd;                     /* console.log, read-write and appending */
+    uint64_t size;                  /* what is in it */
+    uint64_t half;                  /* the most it holds; 0: no cap */
+    bool at_line_start;             /* the next byte begins a line */
+    const char *path;               /* console.log's, for console.log.1 beside it; NULL: no rotation */
+    const char *stamp;              /* the stamp to use, for the unit cases; NULL: the clock's */
+    bool said_rotation_failed;
+};
+
+void log_writer_open(struct log_writer *w, int32_t fd, const char *path, uint64_t half);
+/* Bytes a box wrote, stamped and passed to the file. */
+void log_write_stamped(struct log_writer *w, const char *data, size_t len);
+/* A line lightbox says itself, "lightbox: " and the text, stamped as the box's are. */
+void log_say(struct log_writer *w, const char *text);
+/* Read what is in a descriptor now and write it: a megabyte at most, and
+ * then LOG_RELAY_MORE where there is more; LOG_RELAY_WAIT where there is no
+ * more now, and LOG_RELAY_END at its end. The descriptor does not wait
+ * (O_NONBLOCK). */
+enum log_relay_result { LOG_RELAY_WAIT, LOG_RELAY_MORE, LOG_RELAY_END };
+enum log_relay_result log_relay(struct log_writer *w, int32_t fd);
+
+/* How long a command waits for a monitor to have written all that a box
+ * that ended wrote: stop, and logs of a box that does not run. */
+#define LOG_WRITTEN_WAIT_MS 2000
+
+/* Wait, at most ms, until the monitor has written what the box wrote: it
+ * holds console.log locked until the box's last writer is gone. True when it
+ * has, or when no monitor writes the file. */
+bool log_wait_written(const char *path, int64_t ms);
+
+/* "YYYY-MM-DDTHH:MM:SS.mmmZ " at the start of a line: the writer's stamp. */
+[[nodiscard]] bool log_has_stamp(const char *line, size_t len);
+/* --since: a time in RFC 3339, in UTC, such as 2026-12-04T22:00:00Z or with a
+ * fraction, a date alone, or a duration back from now_ms (the realtime
+ * clock, in ms), such as 10m: the stamp the lines shown begin at. */
+[[nodiscard]] bool log_since_parse(const char *text, int64_t now_ms, char since[UTC_TEXT_LEN + 1]);
+
+/* What logs shows of a log, read in pieces: the lines from since on (empty:
+ * all), with or without their stamps. A line without a stamp, as a log of
+ * 0.11 or an init that writes it alone has, is as old as the line before. */
+struct log_filter {
+    const char *since;
+    bool timestamps;
+    bool at_line_start;
+    bool show;                      /* the line read now */
+    char head[LOG_STAMP_LEN];       /* the start of the line, until it is known whether it is a stamp */
+    size_t head_len;
+    char last[UTC_TEXT_LEN + 1];    /* the stamp of the last line that had one */
+};
+void log_filter_start(struct log_filter *f, const char *since, bool timestamps);
+/* out holds len + LOG_STAMP_LEN bytes; what to print, its length. */
+size_t log_filter_feed(struct log_filter *f, const char *in, size_t len, char *out);
+/* what is left at the end of the log, a line cut short in its head; out holds LOG_STAMP_LEN */
+size_t log_filter_end(struct log_filter *f, char *out);
 
 /* What the line of an exec's start records: what was asked of the box */
 struct audit_start {

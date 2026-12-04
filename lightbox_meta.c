@@ -117,42 +117,177 @@ static void print_kv_int(const char *key, int val) {
 }
 
 
+/* What logs reads at once */
+#define LOG_READ 16384
+
+/* Through the filter to the standard output, which nobody may read any more */
+static void log_show(struct log_filter *f, const char *buf, size_t len) {
+    static char out[LOG_READ + LOG_STAMP_LEN];
+    size_t n = log_filter_feed(f, buf, len, out);
+    if (n && lc_kernel_write_all(STDOUT, out, n) < 0)
+        lc_kernel_exit(failure_status);
+}
+
+/* A file from offset to its end, shown: where it ended. */
+static uint64_t log_show_from(int32_t fd, uint64_t offset, struct log_filter *f) {
+    if (lc_kernel_seek_position(fd, (int64_t)offset, SEEK_SET) < 0)
+        return offset;
+    for (;;) {
+        static char buf[LOG_READ];
+        lc_sysret n = lc_kernel_read_retry(fd, buf, sizeof(buf));
+        if (n < 0)
+            die("Error: reading the log failed");
+        if (n == 0)
+            return offset;
+        log_show(f, buf, (size_t)n);
+        offset += (uint64_t)n;
+    }
+}
+
+/* console.log.1's inode, 0 where there is none: of what is at its path,
+ * which is read only where it is a file */
+static uint64_t log_older_inode(const char *older) {
+    lc_file_info info;
+    return lc_file_stat_at(AT_FDCWD, older, AT_SYMLINK_NOFOLLOW, &info).error ? 0 : info.inode;
+}
+
+/* console.log.1 from offset on, shown, if it is there: its inode, or 0. */
+static uint64_t log_show_older(const char *older, uint64_t offset, struct log_filter *f) {
+    lc_sysret fd = lc_kernel_open_file(older, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0)
+        return log_older_inode(older);
+    /* the inode of what is read, which a rotation since has replaced */
+    lc_file_info info;
+    uint64_t inode = lc_file_stat_fd((int32_t)fd, &info).error ? 0 : info.inode;
+    (void)log_show_from((int32_t)fd, offset, f);
+    lc_kernel_close_file((int32_t)fd);
+    return inode;
+}
+
 /*
- * logs <name> [-f] [--audit]: what the container's init, its hook and its
- * services wrote to stdout and stderr, from every start since the container
- * was made. With --audit, the lines of the audit log about the box of that
- * name (ROADMAP 8.9): what exec and run asked of it, kept after it is
+ * A box's log (ROADMAP M.3): console.log.1, the older half, and then
+ * console.log, which its monitor writes, stamped; with -f for as long as the
+ * box runs. Its monitor copies console.log to console.log.1 and empties it at
+ * half of the box's log_size: the log read so far is console.log.1 then, from
+ * where it was read on, and console.log begins again. A box that does not
+ * run is read once its monitor has written all it wrote.
+ */
+static void show_container_log(const char *name, bool follow, const char *since, bool timestamps) {
+    char path[MAX_PATH], older[MAX_PATH];
+    container_log_path(path, name);
+    if (LC_FORMAT(older, sizeof(older), path, ".1").error)
+        die("Error: the path of the container's log is too long");
+    struct log_filter filter;
+    log_filter_start(&filter, since, timestamps);
+
+    bool running = is_running(name);
+    if (!running)
+        (void)log_wait_written(path, LOG_WRITTEN_WAIT_MS);
+    /* console.log before console.log.1: a rotation in between leaves out
+     * older lines, and shows none twice */
+    lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0 && fd != -LC_ERR_NOENT) {
+        char digits[16];
+        fmt_int(digits, (int)-fd);
+        print_str(STDERR, "Error: cannot read the log of container '");
+        print_str(STDERR, name);
+        print_str(STDERR, "' (errno ");
+        print_str(STDERR, digits);
+        print_str(STDERR, ")\n");
+        lc_kernel_exit(failure_status);
+    }
+    uint64_t inode = log_show_older(older, 0, &filter), offset = 0;
+    for (;;) {
+        /* a box that was never started has no log, which is an empty one */
+        if (fd == -LC_ERR_NOENT)
+            fd = lc_kernel_open_file(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+        bool got = false;
+        if (fd >= 0) {
+            uint64_t was = offset;
+            offset = log_show_from((int32_t)fd, offset, &filter);
+            got = offset != was;
+            lc_file_info info;
+            bool emptied = !lc_file_stat_fd((int32_t)fd, &info).error && info.size < offset;
+            uint64_t now = log_older_inode(older);
+            if (!emptied && now && now != inode) {
+                /* console.log.1 is new: console.log is being emptied, at once */
+                lc_time_sleep_milliseconds(20);
+                emptied = true;
+            }
+            if (emptied) {
+                inode = log_show_older(older, offset, &filter);
+                offset = 0;
+                continue;
+            }
+        }
+        if (!follow || !running)
+            break;
+        if (!got)
+            lc_time_sleep_milliseconds(100);
+        /* ended: once more, when its monitor has written what it wrote last */
+        running = is_running(name);
+        if (!running)
+            (void)log_wait_written(path, LOG_WRITTEN_WAIT_MS);
+    }
+    if (fd >= 0)
+        lc_kernel_close_file((int32_t)fd);
+    char rest[LOG_STAMP_LEN];
+    size_t n = log_filter_end(&filter, rest);
+    if (n && lc_kernel_write_all(STDOUT, rest, n) < 0)
+        lc_kernel_exit(failure_status);
+}
+
+/*
+ * logs <name> [-f] [--since <time>] [--timestamps] [--audit]: what the
+ * container's init, its hook and its services wrote to stdout and stderr,
+ * from every start since the container was made, as much of it as its
+ * log_size keeps. With --audit, the lines of the audit log about the box of
+ * that name (ROADMAP 8.9): what exec and run asked of it, kept after it is
  * removed. With -f it goes on for as long as the container runs.
  */
 void cmd_logs(int argc, char **argv) {
-    const char *name = NULL;
-    bool follow = false, audit = false;
+    const char *name = NULL, *since_text = NULL;
+    bool follow = false, audit = false, timestamps = false;
     for (int i = 0; i < argc; i++) {
         if (streq(argv[i], "-f") || streq(argv[i], "--follow"))
             follow = true;
         else if (streq(argv[i], "--audit"))
             audit = true;
-        else if (argv[i][0] == '-' && argv[i][1])
+        else if (streq(argv[i], "--timestamps"))
+            timestamps = true;
+        else if (streq(argv[i], "--since")) {
+            if (i + 1 >= argc)
+                die("Error: --since takes a time, such as 2026-12-04T22:00:00Z, or a duration, such as 10m");
+            since_text = argv[++i];
+        } else if (argv[i][0] == '-' && argv[i][1])
             die2("Error: unknown option: ", argv[i]);
         else if (!name)
             name = argv[i];
         else
             die2("Error: unexpected argument: ", argv[i]);
     }
-    if (!name) die("Usage: lightbox logs <name> [-f] [--audit]");
+    if (!name) die("Usage: lightbox logs <name> [-f] [--since <time>] [--timestamps] [--audit]");
     validate_name(name);
+    if (audit && (since_text || timestamps))
+        die("Error: --since and --timestamps are for a container's log; the audit log has a time on each line");
+    char since[UTC_TEXT_LEN + 1] = "";
+    if (since_text && !log_since_parse(since_text, lc_time_now_ns(LC_CLOCK_REALTIME) / 1000000, since))
+        die2("Error: --since takes a time in UTC, such as 2026-12-04T22:00:00Z or 2026-12-04, or a duration back "
+             "from now, such as 10m: ", since_text);
+
+    if (!audit) {
+        char dir[MAX_PATH];
+        container_dir_path(dir, name);
+        if (!lc_file_exists(dir).value) die2("Error: container does not exist: ", name);
+        show_container_log(name, follow, since, timestamps);
+        return;
+    }
 
     char path[MAX_PATH];
     struct audit_filter filter;
-    if (audit) {
-        /* a box that was removed has its lines there still */
-        audit_log_path(path);
-        audit_filter_start(&filter, name);
-    } else {
-        container_dir_path(path, name);
-        if (!lc_file_exists(path).value) die2("Error: container does not exist: ", name);
-        container_log_path(path, name);
-    }
+    /* a box that was removed has its lines there still */
+    audit_log_path(path);
+    audit_filter_start(&filter, name);
 
     lc_sysret fd = -LC_ERR_NOENT;
     for (;;) {
@@ -165,16 +300,15 @@ void cmd_logs(int argc, char **argv) {
         if (fd < 0 && fd != -LC_ERR_NOENT) {
             char digits[16];
             fmt_int(digits, (int)-fd);
-            print_str(STDERR, audit ? "Error: cannot read the audit log " : "Error: cannot read the log of container '");
-            print_str(STDERR, audit ? path : name);
-            print_str(STDERR, audit ? " (errno " : "' (errno ");
+            print_str(STDERR, "Error: cannot read the audit log ");
+            print_str(STDERR, path);
+            print_str(STDERR, " (errno ");
             print_str(STDERR, digits);
             print_str(STDERR, ")\n");
             lc_kernel_exit(failure_status);
         }
 
-        /* a container that was never started has no log, which is an empty
-         * one, and a host where no exec ran no audit log */
+        /* a host where no exec ran has no audit log */
         bool got_some = false;
         while (fd >= 0) {
             char buf[4096];
@@ -184,13 +318,8 @@ void cmd_logs(int argc, char **argv) {
                 die("Error: reading the log failed");
             if (n == 0)
                 break;
-            const char *out = buf;
-            size_t len = (size_t)n;
-            if (audit) {
-                len = audit_filter(&filter, buf, len, kept);
-                out = kept;
-            }
-            if (lc_kernel_write_all(STDOUT, out, len) < 0)
+            size_t len = audit_filter(&filter, buf, (size_t)n, kept);
+            if (lc_kernel_write_all(STDOUT, kept, len) < 0)
                 lc_kernel_exit(failure_status);          /* nobody reads this any more */
             got_some = true;
         }
@@ -468,6 +597,8 @@ void cmd_inspect(int argc, char **argv) {
         char restart[RESTART_TEXT_MAX];
         restart_policy_text(restart, config.restart, config.restart_tries);
         report_text(&r, "restart", restart);
+        /* its own, or lightbox.conf's, which it has where it has none */
+        report_text(&r, "log_size", config.log_size[0] ? config.log_size : cfg_global.log_size[0] ? cfg_global.log_size : NULL);
         report_text(&r, "id", config.id[0] ? config.id : NULL);
         report_text(&r, "profile", config.profile == PROFILE_AGENT ? "agent" : NULL);
         report_text(&r, "workdir", config.workdir[0] ? config.workdir : NULL);

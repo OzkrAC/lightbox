@@ -819,7 +819,7 @@ enum {
     KEY_UID_START = 1 << 7, KEY_IO = 1 << 8, KEY_SWAP = 1 << 9, KEY_BASE = 1 << 10,
     KEY_GID_START = 1 << 11, KEY_SECCOMP = 1 << 12, KEY_NET = 1 << 13, KEY_DNS = 1 << 14,
     KEY_TTL = 1 << 15, KEY_ID = 1 << 16, KEY_PROFILE = 1 << 17, KEY_WORKDIR = 1 << 18, KEY_GPU = 1 << 19,
-    KEY_RESTART = 1 << 20,
+    KEY_RESTART = 1 << 20, KEY_LOG_SIZE = 1 << 21,
 };
 
 static unsigned key_bit(const char *key) {
@@ -830,7 +830,7 @@ static unsigned key_bit(const char *key) {
         { "gid_start", KEY_GID_START }, { "seccomp", KEY_SECCOMP }, { "net", KEY_NET },
         { "dns", KEY_DNS }, { "ttl", KEY_TTL }, { "id", KEY_ID },
         { "profile", KEY_PROFILE }, { "workdir", KEY_WORKDIR }, { "gpu", KEY_GPU },
-        { "restart", KEY_RESTART },
+        { "restart", KEY_RESTART }, { "log_size", KEY_LOG_SIZE },
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         if (streq(key, keys[i].name))
@@ -979,6 +979,11 @@ static const char *config_line(container_config *config, char *line, unsigned *s
         case KEY_RESTART:
             return parse_restart_policy(value, &config->restart, &config->restart_tries)
                    ? NULL : "restart is not no, always, on-failure or on-failure:<n> of 1 to " STRINGIFY(RESTART_TRIES_MAX);
+        case KEY_LOG_SIZE: {
+            uint64_t bytes;
+            return parse_log_size(value, &bytes) && str_copy(config->log_size, value, sizeof(config->log_size))
+                   ? NULL : "log_size is not a size of " LOG_SIZE_MIN_TEXT " or more, such as 16M, or max";
+        }
         case KEY_ID:
             return box_id_ok(value) && str_copy(config->id, value, sizeof(config->id))
                    ? NULL : "id is not " STRINGIFY(BOX_ID_LEN) " lowercase hex digits";
@@ -1098,7 +1103,7 @@ static bool same_config(const container_config *a, const container_config *b) {
         a->uid_start != b->uid_start || a->gid_start != b->gid_start ||
         a->seccomp_allow != b->seccomp_allow || a->net != b->net || a->proxy_port != b->proxy_port ||
         a->ndns != b->ndns || !streq(a->ttl, b->ttl) || a->ttl_ms != b->ttl_ms || !streq(a->id, b->id) ||
-        a->restart != b->restart || a->restart_tries != b->restart_tries ||
+        a->restart != b->restart || a->restart_tries != b->restart_tries || !streq(a->log_size, b->log_size) ||
         a->profile != b->profile || !streq(a->workdir, b->workdir) || a->gpu != b->gpu ||
         a->nvols != b->nvols || a->ndevs != b->ndevs || a->nports != b->nports || a->nlinks != b->nlinks)
         return false;
@@ -1181,6 +1186,9 @@ const char *container_config_save(const char *name, const container_config *conf
         restart_policy_text(policy, config->restart, config->restart_tries);
         put_line(&out, "restart", policy);
     }
+    /* without the line, lightbox.conf's log_size */
+    if (config->log_size[0])
+        put_line(&out, "log_size", config->log_size);
     if (config->id[0])
         put_line(&out, "id", config->id);
     if (config->profile == PROFILE_AGENT)

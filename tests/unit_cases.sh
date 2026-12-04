@@ -2695,6 +2695,7 @@ swap 1G
 base -
 ttl -
 restart no
+log_size -
 id -
 profile -
 workdir -
@@ -2839,6 +2840,28 @@ config_restart_key() {
     case $got in "refused: $D/web/.conf: line 7: "*) ;; *) return 1 ;; esac
 }
 t_config_restart_key() { in_config_dir config_restart_key; }
+
+# log_size= (ROADMAP M.3) is a size of 1M or more, or max, once at most;
+# without it, lightbox.conf's.
+config_log_size_key() {
+    head='version=1\nmem=64M\npids=32\ncpu=1\noom_score=0\n'
+    # shellcheck disable=SC2059     # the head is a format of its own
+    conf() { printf "$head$1" > "$D/web/.conf"; got=$(config); printf '%s\n' "$got"; }
+    conf ''
+    printf '%s\n' "$got" | grep -qx 'log_size -' || return 1
+    for size in 1M 1024K 16M 16m 2G max; do
+        conf "log_size=$size\\n"
+        printf '%s\n' "$got" | grep -qx "log_size $size" || { echo "log_size=$size"; return 1; }
+    done
+    for wrong in '' 0 1023K 512 16X -1M ' 16M' MAX; do
+        conf "log_size=$wrong\\n"
+        [ "$got" = "refused: $D/web/.conf: line 6: log_size is not a size of 1M or more, such as 16M, or max" ] ||
+            { echo "log_size=$wrong"; return 1; }
+    done
+    conf 'log_size=4M\nlog_size=8M\n'
+    case $got in "refused: $D/web/.conf: line 7: "*) ;; *) return 1 ;; esac
+}
+t_config_log_size_key() { in_config_dir config_log_size_key; }
 
 # The wait before a box is started again (ROADMAP M.2): 1 s, doubled with
 # each restart in a row, 60 s at most; a run of 60 s or more begins the row
@@ -2997,6 +3020,7 @@ swap -
 base -
 ttl -
 restart no
+log_size -
 id -
 profile -
 workdir -
@@ -3134,6 +3158,7 @@ swap -
 base -
 ttl -
 restart no
+log_size -
 id -
 profile -
 workdir -
@@ -3171,7 +3196,7 @@ vol=/srv/data:/data
 link=db' ] || { echo "the file is not what was put in"; bad=1; }
     [ "$(stat -c %a "$D/web/.conf")" = 600 ] || { echo "the file's mode is $(stat -c %a "$D/web/.conf")"; bad=1; }
     got=$(config | tr '\n' ' ')
-    case $got in 'version 1 mem 1G pids max cpu 0.25 oom_score 500 '*'seccomp deny net nat dns - io 8:0 wbps=1024 swap 64M base - ttl - restart no id - profile - workdir - userns - vol /srv/data -> /data rw link db ') ;;
+    case $got in 'version 1 mem 1G pids max cpu 0.25 oom_score 500 '*'seccomp deny net nat dns - io 8:0 wbps=1024 swap 64M base - ttl - restart no log_size - id - profile - workdir - userns - vol /srv/data -> /data rw link db ') ;;
         *) echo "read back: $got"; bad=1 ;; esac
     # --ttl as it was given, read back as the same duration
     got=$(written mem=1G pids=max cpu=1 ttl=1.5h)
@@ -3179,6 +3204,12 @@ link=db' ] || { echo "the file is not what was put in"; bad=1; }
         { echo "a ttl: $got"; cat "$D/web/.conf"; bad=1; }
     got=$(written mem=1G pids=max cpu=1 'ttl=1.5h ')
     case $got in 'refused: '*) ;; *) echo "written with a ttl that is not one: $got"; bad=1 ;; esac
+    # --log-size as it was given; one that is not a size of 1M or more is not written
+    got=$(written mem=1G pids=max cpu=1 log_size=4M)
+    [ "$got" = written ] && grep -qx 'log_size=4M' "$D/web/.conf" && config | grep -qx 'log_size 4M' ||
+        { echo "a log_size: $got"; cat "$D/web/.conf"; bad=1; }
+    got=$(written mem=1G pids=max cpu=1 log_size=1K)
+    case $got in 'refused: '*) ;; *) echo "written with a log_size under 1M: $got"; bad=1 ;; esac
     # the id create drew, read back as written; one that is not an id is not written
     got=$(written mem=1G pids=max cpu=1 id=0123456789abcdef)
     [ "$got" = written ] && grep -qx 'id=0123456789abcdef' "$D/web/.conf" && config | grep -qx 'id 0123456789abcdef' ||
@@ -3589,6 +3620,7 @@ check 'seccomp= is allow or deny, and the deny-list without it' t_config_seccomp
 check 'net= is nat, outside or none, nat without it, and dns= up to three addresses' t_config_net_keys
 check 'ttl= is a duration from 1 ms to 365 days, once at most, and none without it' t_config_ttl_key
 check 'restart= is no, always or on-failure[:<n>], once at most, and no without it' t_config_restart_key
+check 'log_size= is a size of 1M or more or max, once at most, and lightbox.conf'"'"'s without it' t_config_log_size_key
 check 'the wait before a restart doubles from 1 s to 60 s, and on-failure gives up after its tries' t_restart_backoff
 check 'id= is 16 lowercase hex digits, once at most, and none without it' t_config_id_key
 check 'profile= is agent and workdir= an absolute path, each once at most, and none without them' t_config_profile_keys
@@ -5279,5 +5311,210 @@ t_monitor_ttl() {
     [ "$(printf '%s\n' "$said" | head -n 1)" = 'status 137 expired fds 0 1 2' ] && [ "${ms:-0}" -ge 3900 ] && [ "$ms" -lt 6000 ]
 }
 check 'the monitor ends a child past its --ttl, its grace and a margin, and says it expired' t_monitor_ttl
+
+# ─── A box's log (ROADMAP M.3) ──────────────────────────────────────────────
+
+# A log's size is a size of 1M or more, as a limit is written, or max.
+t_log_size() {
+    local pair got
+    for pair in 1M=1048576 1024K=1048576 16M=16777216 16m=16777216 1G=1073741824 \
+                max=18446744073709551615 1023K=refused 0=refused 512=refused 16X=refused \
+                MAX=refused -1M=refused =refused; do
+        got=$("$UNIT" logsize "${pair%%=*}")
+        [ "$got" = "${pair#*=}" ] || { echo "logsize ${pair%%=*}: $got"; return 1; }
+    done
+}
+check 'a log'"'"'s size is 1M or more, as a limit is written, or max' t_log_size
+
+# The writer stamps each line with the time it began to arrive, a line that
+# comes in pieces once; lightbox's own lines begin a line of their own; and
+# what a start before left in the middle of a line is ended first.
+t_log_stamps() {
+    local d st want
+    d=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    st='2026-12-04T22:00:00.123Z'
+    "$UNIT" logwrite "$d/l" 0 'one\ntw' 'o\n' 'thr' 'ee' 'say:said' '\n\nfour' 'say:after' 'cut'
+    want="$st one
+$st two
+$st three
+$st lightbox: said
+$st 
+$st 
+$st four
+$st lightbox: after
+$st cut"
+    [ "$(cat "$d/l")" = "$want" ] || { cat "$d/l"; rm -rf -- "$d"; return 1; }
+    "$UNIT" logwrite "$d/l" 0 'next\n'
+    [ "$(tail -n 2 "$d/l")" = "$st cut
+$st next" ] || { tail -n 2 "$d/l"; rm -rf -- "$d"; return 1; }
+    rm -rf -- "$d"
+}
+check 'the log'"'"'s writer stamps each line once, however it comes, and lightbox'"'"'s lines begin their own' t_log_stamps
+
+# At half its cap the log is copied to .1, in the place of the one before,
+# and emptied in place: both are under half, and nothing is lost but what
+# .1 had. A log over half at the start is all of .1. Where .1 cannot be
+# made the log is emptied all the same, and says so.
+t_log_rotation() {
+    local d st
+    d=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    st='2026-12-04T22:00:00.123Z'
+    # each line is 36 bytes: two fit under 100
+    "$UNIT" logwrite "$d/l" 100 'aaaaaaaaaa\n' 'bbbbbbbbbb\n' 'cccccccccc\n' 'dddddddddd\n' 'eeeeeeeeee\n'
+    [ "$(cat "$d/l.1")" = "$st cccccccccc
+$st dddddddddd" ] && [ "$(cat "$d/l")" = "$st eeeeeeeeee" ] ||
+        { head -n 9 "$d/l.1" "$d/l"; rm -rf -- "$d"; return 1; }
+    [ ! -e "$d/l.1.new" ] && [ "$(stat -c %a "$d/l.1")" = 600 ] || { ls -l "$d"; rm -rf -- "$d"; return 1; }
+    head -c 300 /dev/zero | tr '\0' x > "$d/big"
+    "$UNIT" logwrite "$d/big" 100 'after\n'
+    [ "$(wc -c < "$d/big.1")" = 301 ] && [ "$(cat "$d/big")" = "$st after" ] ||
+        { wc -c "$d/big.1" "$d/big"; rm -rf -- "$d"; return 1; }
+    mkdir "$d/x.1"; : > "$d/x.1/in"
+    "$UNIT" logwrite "$d/x" 100 'aaaaaaaaaa\n' 'bbbbbbbbbb\n' 'cccccccccc\n'
+    [ "$(cat "$d/x")" = "$st lightbox: the log's older lines could not be kept as console.log.1, and are gone
+$st cccccccccc" ] && [ -e "$d/x.1/in" ] && [ ! -e "$d/x.1.new" ] || { cat "$d/x"; ls -l "$d"; rm -rf -- "$d"; return 1; }
+    rm -rf -- "$d"
+}
+check 'the log is copied to .1 and emptied in place at half its cap, and emptied where .1 cannot be made' t_log_rotation
+
+# --since takes a time in UTC, to the second or with a fraction, a date, or a
+# duration back from now; a date that is not, and a time without its Z, are
+# refused.
+t_log_since() {
+    local pair got
+    # 1764885600000 ms is 2025-12-04T22:00:00Z
+    for pair in 10m=2025-12-04T21:50:00.000Z 1h=2025-12-04T21:00:00.000Z 1.5s=2025-12-04T21:59:58.500Z \
+                2026-12-04=2026-12-04T00:00:00.000Z 2026-12-04T22:00:00Z=2026-12-04T22:00:00.000Z \
+                2026-12-04T22:00:00.5Z=2026-12-04T22:00:00.500Z 2026-12-04T22:00:00.123456789Z=2026-12-04T22:00:00.123Z \
+                2024-02-29=2024-02-29T00:00:00.000Z 2026-02-29=refused 2026-02-30=refused 2026-13-01=refused \
+                2026-12-04T22:00:00=refused 2026-12-04T24:00:00Z=refused 2026-12-04T22:00Z=refused \
+                2026-12-04T22:00:00.Z=refused 2026-12-04T22:00:00+01:00=refused 1969-12-31=refused \
+                yesterday=refused 0=refused; do
+        got=$("$UNIT" since "${pair%%=*}" 1764885600000)
+        [ "$got" = "${pair#*=}" ] || { echo "since ${pair%%=*}: $got"; return 1; }
+    done
+}
+check '--since takes a time in UTC, a date, or a duration back from now, and refuses the rest' t_log_since
+
+# logs takes the stamps away unless asked, however the log is read in
+# pieces; --since shows the lines from that time on, a line without a stamp
+# being as old as the one before it, and older than any where none was
+# before it, as in a log of 0.11.
+t_log_filter() {
+    local log size got
+    log='an unstamped line, of 0.11
+2026-12-04T21:00:00.000Z early
+2026-12-04T22:00:00.000Z on time
+a line of init'"'"'s own
+2026-12-04T22:00:00.001Z late
+2026-12-04T22:00:01.000Z cut'
+    for size in 1 3 24 25 26 4096; do
+        got=$(printf '%s' "$log" | "$UNIT" logread - 0 "$size")
+        [ "$got" = 'an unstamped line, of 0.11
+early
+on time
+a line of init'"'"'s own
+late
+cut' ] || { echo "pieces of $size:"; printf '%s
+' "$got"; return 1; }
+        got=$(printf '%s' "$log" | "$UNIT" logread - 1 "$size")
+        [ "$got" = "$log" ] || { echo "--timestamps, pieces of $size:"; printf '%s
+' "$got"; return 1; }
+        got=$(printf '%s' "$log" | "$UNIT" logread 2026-12-04T22:00:00.000Z 0 "$size")
+        [ "$got" = 'on time
+a line of init'"'"'s own
+late
+cut' ] || { echo "--since, pieces of $size:"; printf '%s
+' "$got"; return 1; }
+    done
+    got=$(printf '%s' "$log" | "$UNIT" logread 2026-12-04T22:00:00.001Z 1 7)
+    [ "$got" = '2026-12-04T22:00:00.001Z late
+2026-12-04T22:00:01.000Z cut' ] || { printf '%s
+' "$got"; return 1; }
+    got=$(printf 'no stamp
+none at all
+' | "$UNIT" logread 2026-12-04T22:00:00.000Z 0 5)
+    [ -z "$got" ] || { printf '%s
+' "$got"; return 1; }
+    got=$(printf '2026-12-04T22:00:00.000Z
+
+short
+' | "$UNIT" logread - 0 2)
+    [ "$got" = '2026-12-04T22:00:00.000Z
+
+short' ] || { printf '%s
+' "$got"; return 1; }
+}
+check 'logs takes the stamps away, in any pieces, and --since shows the lines from its time on' t_log_filter
+
+# The monitor writes the log of init and its hook from a pipe (ROADMAP M.3),
+# init in a PID namespace of a user namespace of its own: what the hook said
+# is there when start would ask for it, the log is held while init runs and
+# let go once all is written, both files stay under half of the cap with each
+# line stamped, and the monitor keeps the log alone of it all.
+relay_stop() {
+    local said
+    cat > "$D/hook" <<'HOOK'
+#!/bin/sh
+echo printed by the hook
+echo complained by the hook >&2
+(i=0; while [ $i -lt 300 ]; do echo "a line of the service, number $i, which fills the log to its cap"; i=$((i + 1)); done
+ echo "the service's last line") &
+HOOK
+    chmod +x "$D/hook"
+    : > "$D/log"
+    said=$(timeout -k 2 30 unshare -r "$UNIT" logrelay "$D/log" 4096 "$D/hook" "$D/record" stop 2>&1)
+    printf '%s\n' "$said" | grep -v '^a line of the service'
+    printf '%s\n' "$said" | sed -n '1,4p' | grep -qx 'hook 0' &&
+        [ "$(printf '%s\n' "$said" | sed -n '/^the log when start/,/^the log is/p' | sed -n '2,3p')" = 'printed by the hook
+complained by the hook' ] || { echo "the hook's lines are not in the log when start asks"; return 1; }
+    printf '%s\n' "$said" | grep -qx 'the log is held while init runs' && printf '%s\n' "$said" | grep -qx 'init ended' &&
+        printf '%s\n' "$said" | grep -qx 'the log is written' || return 1
+    printf '%s\n' "$said" | grep -Eqx 'status 0 fds 0 1 2 [0-9]+' || { echo "the monitor holds more than the log"; return 1; }
+    [ "$(printf '%s\n' "$said" | tail -n 1)" = "the service's last line" ] || { echo "not the last line"; return 1; }
+    [ "$(wc -c < "$D/log")" -le 4096 ] && [ "$(wc -c < "$D/log.1")" -le 4096 ] || { wc -c "$D/log" "$D/log.1"; return 1; }
+    ! grep -vqE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z ' "$D/log" "$D/log.1" ||
+        { echo "a line without its stamp"; return 1; }
+    [ "$(stat -c %a "$D/log.1")" = 600 ] || { echo "console.log.1 has mode $(stat -c %a "$D/log.1")"; return 1; }
+}
+t_relay() {
+    unshare -r --pid --fork true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    ( relay_stop )
+    rc=$?
+    rm -rf -- "$D"
+    return $rc
+}
+check 'the monitor writes the log from a pipe, stamped and capped, and holds it until all is written' t_relay
+
+# With its monitor killed, init writes the log (ROADMAP M.3): it says so, on a
+# line of its own, and what its service writes after is there; it still
+# ends when it is asked to, and the log is not held.
+relay_killed() {
+    local said after
+    cat > "$D/hook" <<'HOOK'
+#!/bin/sh
+echo printed by the hook
+(i=0; while :; do echo "tick $i"; i=$((i + 1)); sleep 0.2; done) &
+HOOK
+    chmod +x "$D/hook"
+    : > "$D/log"
+    said=$(timeout -k 2 30 unshare -r "$UNIT" logrelay "$D/log" 4096 "$D/hook" "$D/record" kill-monitor 2>&1)
+    printf '%s\n' "$said"
+    printf '%s\n' "$said" | grep -qx "lightbox: the container's monitor is gone; init writes its log from here on, without its cap" ||
+        { echo "init does not say that it took the log over"; return 1; }
+    after=$(printf '%s\n' "$said" | sed -n '/^the log at the end/,$p' | sed -n '/monitor is gone/,$p' | grep -c '^tick [0-9]*$')
+    [ "$after" -ge 3 ] || { echo "$after lines of the service after init took the log over"; return 1; }
+    printf '%s\n' "$said" | grep -qx 'init ended' && printf '%s\n' "$said" | grep -qx 'the log is written'
+}
+t_relay_without_its_monitor() {
+    unshare -r --pid --fork true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    ( relay_killed )
+    rc=$?
+    rm -rf -- "$D"
+    return $rc
+}
+check 'with its monitor killed, init writes the log, says so, and still ends when asked' t_relay_without_its_monitor
 
 summary unit

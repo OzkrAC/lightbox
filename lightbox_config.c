@@ -44,6 +44,7 @@ void cfg_global_init(void) {
         { cfg_global.agent_pids,    sizeof(cfg_global.agent_pids),   "512" },
         { cfg_global.agent_cpu,     sizeof(cfg_global.agent_cpu),    "2" },
         { cfg_global.agent_ttl,     sizeof(cfg_global.agent_ttl),    "8h" },
+        { cfg_global.log_size,      sizeof(cfg_global.log_size),     LOG_SIZE_DEFAULT },
     };
     for (size_t i = 0; i < sizeof(built_in) / sizeof(built_in[0]); i++)
         str_copy_or_die(built_in[i].setting, built_in[i].value, built_in[i].max, "a built-in setting");
@@ -188,6 +189,10 @@ static bool cfg_set(const char *key, const char *val, bool derived[3]) {
         cfg_global.default_oom_ok = parse_oom_score(val, &cfg_global.default_oom);
         if (!cfg_global.default_oom_ok)
             cfg_set_default(key, val, unused, sizeof(unused), false, "a number from -1000 to 1000");
+    } else if (streq(key, "log_size")) {
+        uint64_t bytes;
+        cfg_set_default(key, val, cfg_global.log_size, sizeof(cfg_global.log_size),
+                        parse_log_size(val, &bytes), "a size of " LOG_SIZE_MIN_TEXT " or more, such as 16M, or max");
     } else if (streq(key, "start_timeout")) {
         cfg_set_seconds(key, val, &cfg_global.start_timeout);
     } else if (streq(key, "stop_timeout")) {

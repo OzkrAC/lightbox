@@ -296,6 +296,11 @@ unmonitor() { # name
     kill -TERM "$m" && wait_until 5 gone "$m" || { echo "the monitor $m of $1 did not end"; return 1; }
 }
 
+# What a monitor has open, sorted, with each pipe as "pipe": the read end of
+# the box's output and the end of the pipe that tells init it is gone (M.3).
+monitor_fds() { for f in /proc/"$1"/fd/*; do readlink "$f"; done | sed 's/^pipe:\[[0-9]*\]$/pipe/' | sort | paste -sd'|'; }
+monitor_holds() { [ "$(monitor_fds "$1")" = "$(printf '%s\n' "${@:2}" | sort | paste -sd'|')" ]; }   # pid, what...
+
 sh_in()     { lb exec "$1" /bin/sh -c "$2" </dev/null; }   # name script
 script_in() { lb exec "$1" /bin/sh; }                      # name, the script on standard input
 hook()      { cat > "$C/$1/rootfs/init.sh"; }              # name, the init hook on standard input
@@ -1470,7 +1475,8 @@ t_start_after_init_died() {
 
 # A container's monitor clears away what its container leaves, with no
 # command run (ROADMAP M.1). Init is its child, and it holds nothing of the
-# command's but the container's log and /dev/null. Init killed: within a
+# command's but the container's log and /dev/null, with the two pipes of the
+# relay (M.3). Init killed: within a
 # second its records, interface, cgroup and rules are gone, the state is
 # failed and the log says what ended it, and the monitor has ended. Stopped
 # from inside: exited. At the end of its --ttl: expired. A stop after any of
@@ -1482,10 +1488,8 @@ t_monitor_clears_away() {
     pid=$(pid_of mon1)
     mon=$(monitor_of mon1)
     [ "$(cat "/proc/$mon/comm")" = lightbox-mon ] || { echo "the parent of init is $(cat "/proc/$mon/comm")"; return 1; }
-    fds=$(for f in /proc/"$mon"/fd/*; do readlink "$f"; done | sort | paste -sd'|')
-    echo "the monitor's descriptors: $fds"
-    [ "$fds" = "$(printf '%s\n' "$C/mon1/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' | sort | paste -sd'|')" ] ||
-        { echo "the monitor holds more"; return 1; }
+    wait_until 2 monitor_holds "$mon" "$C/mon1/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' pipe pipe ||
+        { echo "the monitor's descriptors: $(monitor_fds "$mon")"; echo "the monitor holds more"; return 1; }
     began=$(date +%s%N)
     kill -KILL "$pid"
     wait_until 3 quietly_cleared mon1 failed || { nothing_left mon1; echo "state: $(state_of mon1)"; return 1; }
@@ -1577,16 +1581,14 @@ again()      { [ "$(state_of "$1")" = running ] && [ "$(pid_of "$1")" != "$2" ];
 # is stopped as failed, the monitor that waited ends, nothing starts it
 # after, and it is no longer started at boot.
 t_restart_always() {
-    local pid mon new fds said
+    local pid mon new said
     up ra --restart always || return 1
     [ -e "$C/ra/.boot" ] || { echo "a box of always that runs is not marked to start at boot"; return 1; }
     pid=$(pid_of ra)
     mon=$(monitor_of ra)
-    fds=$(for f in /proc/"$mon"/fd/*; do readlink "$f"; done | sort | paste -sd'|')
-    echo "the monitor's descriptors: $fds"
-    [ "$fds" = "$(printf '%s\n' "$C/ra/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' \
-                  '/memfd:lightbox (deleted)' | sort | paste -sd'|')" ] ||
-        { echo "the monitor holds more, or not the sealed copy"; return 1; }
+    wait_until 2 monitor_holds "$mon" "$C/ra/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' \
+        '/memfd:lightbox (deleted)' pipe pipe ||
+        { echo "the monitor's descriptors: $(monitor_fds "$mon")"; echo "the monitor holds more, or not the sealed copy"; return 1; }
     kill -KILL "$pid"
     wait_until 10 again ra "$pid" || { echo "state: $(state_of ra)"; tail -n 5 "$C/ra/console.log"; return 1; }
     settled ra || return 1
@@ -1657,8 +1659,8 @@ exit 1
 EOF
     lb start rg -t 1 >"$OUT/rg.start" 2>&1 </dev/null || { cat "$OUT/rg.start"; return 1; }
     wait_until 40 gave_up || { tail -n 8 "$C/rg/console.log"; echo "state: $(state_of rg)"; return 1; }
-    grep '^lightbox: ' "$C/rg/console.log"
-    [ "$(grep -c '^lightbox: .* again in ' "$C/rg/console.log")" = 2 ] || { echo "not two restarts"; return 1; }
+    lb logs rg | grep '^lightbox: '
+    [ "$(lb logs rg | grep -c '^lightbox: .* again in ')" = 2 ] || { echo "not two restarts"; return 1; }
     grep -q 'its monitor starts it again in 1 s, restart 1 in a row of its --restart on-failure:2' "$C/rg/console.log" &&
         grep -q 'the start did not start the container; its monitor tries again in 2 s, restart 2 in a row' "$C/rg/console.log" ||
         { echo "the log does not say each step"; return 1; }
@@ -3063,6 +3065,12 @@ EOF
     [ "$first" = "printed by the hook
 complained by the hook" ] || return 1
     [ "$(stat -c %a "$C/logged/console.log")" = 600 ] || { echo "the log has mode $(stat -c %a "$C/logged/console.log")"; return 1; }
+    # each line stamped by the monitor, in UTC (ROADMAP M.3), and shown from a time on
+    lb logs logged --timestamps | sed 's/^/  /'
+    [ "$(lb logs logged --timestamps | grep -c '^[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]\{3\}Z \(printed\|complained\) by the hook$')" = 2 ] ||
+        { echo "the lines are not stamped"; return 1; }
+    [ "$(lb logs logged --since 1m)" = "$first" ] && [ -z "$(lb logs logged --since "$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)")" ] ||
+        { echo "--since does not show the lines from its time on"; return 1; }
 
     "$LB" logs logged -f > "$OUT/logged.followed" 2>&1 </dev/null &
     follower=$!
@@ -3079,31 +3087,140 @@ printed by the service" ] || { echo "logs -f showed:"; cat "$OUT/logged.followed
     [ "$(lb logs logged | grep -c 'printed by the hook')" = 2 ]
 }
 
+# A service that writes 1 GB leaves at most the box's log_size on disk
+# (ROADMAP M.3): console.log and console.log.1 together, each under half of
+# it, looked at while it writes and after; logs shows the newest lines, and
+# the file of the monitor's that console.log.1 is made from is gone.
+t_log_is_capped() {
+    local most=0 now i
+    box capped --log-size 1M || return 1
+    hook capped <<'EOF'
+(yes 'a line of a service that writes and writes' | head -c 1000000000
+ echo; echo the last line) &
+EOF
+    start capped || return 1
+    sizes() { cat "$C/capped/console.log" "$C/capped/console.log.1" 2>/dev/null | wc -c; }
+    for i in $(seq 1 600); do
+        now=$(sizes)
+        [ "$now" -le "$most" ] || most=$now
+        lb logs capped 2>/dev/null | tail -n 1 | grep -qx 'the last line' && break
+        sleep 0.2
+    done
+    lb logs capped | tail -n 1 | grep -qx 'the last line' || { echo "the service did not write all of it within 120 s"; return 1; }
+    now=$(sizes)
+    [ "$now" -le "$most" ] || most=$now
+    ls -l "$C/capped"
+    echo "at most $most bytes on disk while it wrote 1 GB; $now at the end"
+    [ "$most" -le 1048576 ] && [ "$(wc -c < "$C/capped/console.log")" -le 524288 ] &&
+        [ "$(wc -c < "$C/capped/console.log.1")" -le 524288 ] || { echo "more than its log_size of 1M"; return 1; }
+    [ ! -e "$C/capped/console.log.1.new" ] || { echo "the copy of the rotation is left"; return 1; }
+    [ "$(stat -c %a "$C/capped/console.log.1")" = 600 ] || { echo "console.log.1 has mode $(stat -c %a "$C/capped/console.log.1")"; return 1; }
+    # head -c cuts the line before the last in two
+    [ "$(lb logs capped | tail -n 3 | head -n 1)" = 'a line of a service that writes and writes' ] ||
+        { lb logs capped | tail -n 3; return 1; }
+    lb stop capped >/dev/null
+}
+
+# No process of a box has its log open but init, which writes it only where
+# its monitor is gone (ROADMAP M.3): the hook's services write into a pipe.
+t_box_holds_no_log() {
+    local pid p fd bad=0 seen=0
+    box nolog || return 1
+    hook nolog <<'EOF'
+sleep 1201 &
+(while :; do echo a service writes; sleep 1; done) &
+EOF
+    start nolog || return 1
+    pid=$(pid_of nolog)
+    sleep 1
+    for p in $(find "$CG/nolog" -name cgroup.procs -exec cat {} +); do
+        seen=$((seen + 1))
+        [ "$p" = "$pid" ] && continue
+        for fd in /proc/"$p"/fd/*; do
+            [ "$fd" -ef "$C/nolog/console.log" ] && { echo "process $p ($(cat "/proc/$p/comm")) has the log open as ${fd##*/}"; bad=1; }
+        done
+    done
+    echo "$seen processes in the box"
+    [ "$seen" -ge 3 ] || { echo "the box's services are not there"; bad=1; }
+    lb logs nolog | grep -q '^a service writes$' || { echo "what the service wrote is not in the log"; bad=1; }
+    lb stop nolog >/dev/null
+    return $bad
+}
+
+# With its monitor killed, the box goes on and writes its log as before
+# (ROADMAP M.3): init takes the pipe over, says so in the log, and what the
+# service writes after it is there; nothing waits, and stop stops it.
+t_log_goes_on_without_the_monitor() {
+    local mon said
+    box orphanlog || return 1
+    hook orphanlog <<'EOF'
+(i=0; while :; do echo "tick $i"; i=$((i + 1)); sleep 0.2; done) &
+EOF
+    start orphanlog || return 1
+    mon=$(monitor_of orphanlog)
+    [ "$(cat "/proc/$mon/comm")" = lightbox-mon ] || { echo "no monitor"; return 1; }
+    kill -KILL "$mon"
+    wait_until 5 gone "$mon" || { echo "the monitor did not end"; return 1; }
+    taken() { grep -q "lightbox: the container's monitor is gone; init writes its log from here on, without its cap" "$C/orphanlog/console.log"; }
+    wait_until 5 taken || { tail -n 5 "$C/orphanlog/console.log"; echo "init did not take the log over"; return 1; }
+    sleep 2
+    said=$(sed -n '/monitor is gone/,$p' "$C/orphanlog/console.log")
+    printf '%s\n' "$said" | head -n 4
+    [ "$(printf '%s\n' "$said" | grep -c ' tick [0-9]*$')" -ge 5 ] || { echo "the service's lines after it are not in the log"; return 1; }
+    [ "$(state_of orphanlog)" = running ] || { echo "state: $(state_of orphanlog)"; return 1; }
+    timeout 30 "$LB" stop orphanlog >"$OUT/orphanlog.stop" 2>&1 || { cat "$OUT/orphanlog.stop"; return 1; }
+    nothing_left orphanlog
+}
+
+# What the restart's start says goes into the box's log, stamped by the
+# monitor that runs it (ROADMAP M.3), and not to a file it holds open.
+t_restart_says_it_in_the_log() {
+    local pid
+    up rlog --restart always || return 1
+    pid=$(pid_of rlog)
+    kill -KILL "$pid"
+    wait_until 10 again rlog "$pid" || { echo "state: $(state_of rlog)"; return 1; }
+    settled rlog || return 1
+    lb logs rlog --timestamps | sed 's/^/  /'
+    lb logs rlog --timestamps | grep -q "^[0-9-]*T[0-9:.]*Z Container 'rlog' started (pid=" ||
+        { echo "the restart's start is not in the log, stamped"; return 1; }
+    lb stop rlog >/dev/null
+}
+
 # Nothing that was open in the command stays open in the container: init has
-# /dev/null, the log twice, its signalfd, and the record of how it ends, once.
-# The command here has a file on descriptor 9, and no standard streams of its
-# own the second time.
+# /dev/null, the pipe of the box's output twice, its signalfd, and once each
+# the record of how it ends, the log, the read end of that pipe and the pipe
+# that says the monitor is gone, which it writes the log with only then
+# (ROADMAP M.3). The command here has a file on descriptor 9, and no standard
+# streams of its own the second time.
 t_init_keeps_nothing_of_the_command() {
     box clean || return 1
     look() { # name
-        local pid fd n to log record records=0 bad=0
+        local pid fd n to log record out records=0 logs=0 outs=0 others=0 bad=0
         pid=$(pid_of "$1") || return 1
         log=$C/$1/console.log
         record=$RUN/$1/exit
+        out=$(readlink "/proc/$pid/fd/1")
+        case $out in 'pipe:['*) ;; *) echo "  init's output is $out, not a pipe"; bad=1 ;; esac
         for fd in "/proc/$pid/fd"/*; do
             n=${fd##*/}
             to=$(readlink "$fd")
             echo "  init $pid, descriptor $n: $to"
             # the same file, however its path is spelled
             if [ "$n" = 0 ] && [ "$fd" -ef /dev/null ]; then continue; fi
-            if { [ "$n" = 1 ] || [ "$n" = 2 ]; } && [ "$fd" -ef "$log" ]; then continue; fi
+            if { [ "$n" = 1 ] || [ "$n" = 2 ]; } && [ "$to" = "$out" ]; then continue; fi
             if [ "$n" -gt 2 ] && [ "$to" = 'anon_inode:[signalfd]' ]; then continue; fi
             if [ "$n" -gt 2 ] && [ "$fd" -ef "$record" ]; then records=$((records + 1)); continue; fi
+            if [ "$n" -gt 2 ] && [ "$fd" -ef "$log" ]; then logs=$((logs + 1)); continue; fi
+            if [ "$n" -gt 2 ] && [ "$to" = "$out" ]; then outs=$((outs + 1)); continue; fi
+            case $to in 'pipe:['*) others=$((others + 1)); continue ;; esac
             echo "  init should not have that"
             bad=1
         done
         [ -e "/proc/$pid/fd/0" ] && [ -e "/proc/$pid/fd/1" ] && [ -e "/proc/$pid/fd/2" ] || { echo "  init lacks a standard stream"; bad=1; }
         [ "$records" = 1 ] || { echo "  init has the record of how it ends open $records times, not once"; bad=1; }
+        [ "$logs" = 1 ] && [ "$outs" = 1 ] && [ "$others" = 1 ] ||
+            { echo "  init has the log $logs times, its output's read end $outs, another pipe $others: not once each"; bad=1; }
         return $bad
     }
     : > "$T/open-in-the-command"
@@ -5466,6 +5583,10 @@ if [ "$MODE" = inside ]; then
     check 'SIGINT to the starter'"'"'s process group spares the container'    t_sigint_spares_the_container
     check 'the container'"'"'s output is in its log, which logs shows and follows' t_logs
     check 'init keeps nothing that was open in the command'               t_init_keeps_nothing_of_the_command
+    check 'a service that writes 1 GB leaves at most its log_size on disk, and logs shows its last lines' t_log_is_capped
+    check 'no process of a box has its log open but init'                 t_box_holds_no_log
+    check 'with its monitor killed, a box goes on writing its log, and init says so in it' t_log_goes_on_without_the_monitor
+    check 'what the start of a restart says is in the box'"'"'s log, stamped' t_restart_says_it_in_the_log
     check 'stop lets a service handle SIGTERM, and waits for it'          t_stop_is_graceful
     check 'stop -t kills a service that will not end, when the time is over' t_stop_kills_after_the_limit
     check 'stop of an idle container does not wait a fixed time'          t_stop_of_an_idle_container_is_quick

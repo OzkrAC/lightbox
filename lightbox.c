@@ -1345,7 +1345,7 @@ static const char *make_resolv(container_config *cfg, char dns[MAX_DNS][16], int
 static const char *const create_value_options[] = {
     "--mem", "--swap", "--pids", "--cpu", "--io-max", "--vol", "--rootfs", "--base", "--seccomp", "--net",
     "--oom-score", "--ttl", "--link", "--dns", "--profile", "--workspace", "--device", "-p", "--publish",
-    "--restart",
+    "--restart", "--log-size",
 };
 static const char *const create_flag_options[] = { "--userns", "--read-only", "--copy", "--privileged", "--gpu" };
 
@@ -1673,6 +1673,11 @@ static void cmd_create(int argc, char **argv) {
             const char *value = option_value(argc, argv, &i);
             if (!parse_duration_ms(value, &cfg.ttl_ms) || !str_copy(cfg.ttl, value, sizeof(cfg.ttl)))
                 die2("Error: --ttl takes a duration above 0 and up to 365d, such as 30m or 8h: ", value);
+        } else if (streq(opt, "--log-size")) {
+            const char *value = option_value(argc, argv, &i);
+            uint64_t bytes;
+            if (!parse_log_size(value, &bytes) || !str_copy(cfg.log_size, value, sizeof(cfg.log_size)))
+                die2("Error: --log-size takes a size of " LOG_SIZE_MIN_TEXT " or more, such as 16M, or max: ", value);
         } else if (streq(opt, "--restart")) {
             const char *value = option_value(argc, argv, &i);
             if (!parse_restart_policy(value, &cfg.restart, &cfg.restart_tries))
@@ -2153,6 +2158,16 @@ struct child_args {
     int32_t      report_rd, report_wr;      /* init writes the second */
     int32_t      starter_signals;           /* the command's signalfd, or -1 */
     int32_t      null_fd, log_fd;           /* init's standard streams once it is built; -1: the command's */
+    /* With a monitor, the box's output is a pipe that the monitor writes the
+     * log from (ROADMAP M.3), and log_fd is init's to write the log with only
+     * where the monitor is gone. relay_fd is the monitor's own descriptor of
+     * the log, read-write, at log_path; -1: no relay, and init's streams are
+     * log_fd. The pipes' ends are filled in by init_spawn_monitored. */
+    int32_t      relay_fd;
+    const char  *log_path;
+    uint64_t     log_half;                  /* the most console.log holds, half the box's log_size; 0: no cap */
+    int32_t      out_rd, out_wr;            /* the pipe the box writes into; -1: none */
+    int32_t      life_rd, life_wr;          /* the monitor holds the second: the first hangs up when it is gone */
     int32_t      exit_fd;                   /* where init says how it ended; -1: nowhere */
     const char  *name;
     const container_config *config;         /* read by the command, before the clone */
@@ -2272,8 +2287,11 @@ static void init_begin(const struct child_args *ca) {
     if (ca->starter_signals >= 0)
         lc_kernel_close_file(ca->starter_signals);
     /* and the volumes the command took, which build_container attaches */
-    int32_t keep[5 + MAX_VOLS + MAX_DEVICES + NVIDIA_FILES_MAX] = { ca->go_rd, ca->report_wr, ca->null_fd, ca->log_fd, ca->exit_fd };
-    size_t nkeep = 5;
+    /* with a monitor, the pipe the box writes into, which it reads where the
+     * monitor is gone, and the pipe that says so (ROADMAP M.3) */
+    int32_t keep[8 + MAX_VOLS + MAX_DEVICES + NVIDIA_FILES_MAX] = { ca->go_rd, ca->report_wr, ca->null_fd, ca->log_fd,
+                                                                    ca->exit_fd, ca->out_rd, ca->out_wr, ca->life_rd };
+    size_t nkeep = 8;
     for (int i = 0; ca->volumes && i < ca->nvolumes; i++)
         keep[nkeep++] = ca->volumes[i].tree;
     /* and the devices', which build_container attaches */
@@ -2406,6 +2424,78 @@ static void cleanup_old_root_or_die(void) {
 }
 
 /*
+ * Where the box's output goes when its monitor is gone (ROADMAP M.3). The
+ * monitor writes the log from the pipe that the box writes into, and holds
+ * the write end of a pipe whose read end init holds. When that pipe hangs
+ * up, the monitor was killed, as root can: init writes the log from then on,
+ * from the same pipe, stamped as the monitor wrote it but without its cap,
+ * so that the box never waits on a pipe nobody reads. Init's own lines go
+ * into the log directly from then on, unstamped, so that init never waits on
+ * a pipe that it alone reads.
+ */
+static struct {
+    int32_t life_rd;            /* -1: none, or the monitor is gone */
+    int32_t out_rd;             /* -1: none, or at its end */
+    int32_t log_fd;
+    bool taken;                 /* init writes the log */
+    struct log_writer log;
+} init_relay = { .life_rd = -1, .out_rd = -1, .log_fd = -1 };
+
+static void init_take_relay(void) {
+    lc_kernel_close_file(init_relay.life_rd);
+    init_relay.life_rd = -1;
+    init_relay.taken = true;
+    (void)lc_kernel_duplicate_fd(init_relay.log_fd, STDOUT, 0);
+    (void)lc_kernel_duplicate_fd(init_relay.log_fd, STDERR, 0);
+    /* where the monitor's last line ended is not known to init, which cannot
+     * read the log: its note begins a line of its own */
+    init_relay.log = (struct log_writer){ .fd = init_relay.log_fd, .at_line_start = false };
+    log_say(&init_relay.log, "the container's monitor is gone; init writes its log from here on, without its cap");
+}
+
+static void init_relay_step(void) {
+    if (init_relay.taken && init_relay.out_rd >= 0 && log_relay(&init_relay.log, init_relay.out_rd) == LOG_RELAY_END) {
+        lc_kernel_close_file(init_relay.out_rd);
+        init_relay.out_rd = -1;
+    }
+}
+
+/* Init's wait: true when its signalfd has something to read, false when ms
+ * have gone by first (ms < 0: no limit). The box's output is written
+ * meanwhile, where init writes it. */
+static bool init_wait(int32_t sfd, int64_t ms) {
+    int64_t until = ms >= 0 ? lc_time_monotonic_ms() + ms : 0;
+    for (;;) {
+        lc_pollfd fds[2] = { { .fd = sfd, .events = POLLIN, .revents = 0 }, { .fd = -1, .events = POLLIN, .revents = 0 } };
+        if (init_relay.life_rd >= 0)
+            fds[1].fd = init_relay.life_rd;
+        else if (init_relay.taken)
+            fds[1].fd = init_relay.out_rd;
+        lc_timespec wait = { 0, 0 };
+        if (ms >= 0) {
+            int64_t left = until - lc_time_monotonic_ms();
+            if (left > 0)
+                wait = (lc_timespec){ .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
+        }
+        lc_sysret ready = lc_kernel_ppoll(fds, 2, ms >= 0 ? &wait : NULL, NULL, 0);
+        if (ready == -LC_ERR_INTR)
+            continue;
+        if (ready < 0)
+            die("Error: failed to wait for init's signals");
+        if (fds[1].revents) {
+            if (fds[1].fd == init_relay.life_rd)
+                init_take_relay();
+            else
+                init_relay_step();
+        }
+        if (fds[0].revents)
+            return true;
+        if (ms >= 0 && lc_time_monotonic_ms() >= until)
+            return false;
+    }
+}
+
+/*
  * End everything in the container, and return when it has ended or when the
  * grace period is over.
  *
@@ -2442,7 +2532,7 @@ static void shut_down(int32_t sfd, int grace_seconds) {
                             " s of SIGTERM; killing what is left\n");
             return;
         }
-        if (readable_within(sfd, left < 100 ? left : 100)) {
+        if (init_wait(sfd, left < 100 ? left : 100)) {
             /* a child ended, or someone asks again: either way, look again */
             lc_signal_info si;
             (void)lc_kernel_read_retry(sfd, &si, sizeof(si));
@@ -2473,21 +2563,17 @@ static void shut_down(int32_t sfd, int grace_seconds) {
  */
 static int supervisor_loop(int32_t sfd, int32_t report_fd, int32_t hook_pid, int stop_grace, int64_t deadline) {
     for (;;) {
+        int64_t wait_ms = -1;
         if (deadline) {
-            int64_t left = deadline - lc_time_boottime_ms();
-            if (left <= 0) {
+            wait_ms = deadline - lc_time_boottime_ms();
+            if (wait_ms <= 0) {
                 print_str(STDERR, "lightbox: the container's --ttl is over; it stops\n");
                 shut_down(sfd, stop_grace);
                 return INIT_EXPIRED;
             }
-            lc_pollfd one = { .fd = sfd, .events = POLLIN, .revents = 0 };
-            lc_timespec wait = { .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
-            lc_sysret ready = lc_kernel_ppoll(&one, 1, &wait, NULL, 0);
-            if (ready < 0 && ready != -LC_ERR_INTR)
-                die("Error: failed to wait for init's signals");
-            if (ready <= 0)
-                continue;
         }
+        if (!init_wait(sfd, wait_ms))
+            continue;
         lc_signal_info si;
         lc_sysret n = lc_kernel_read_retry(sfd, &si, sizeof(si));
         if (n != (lc_sysret)sizeof(si))
@@ -2554,8 +2640,20 @@ static int init_main(const struct child_args *ca) {
      * stderr. From here on init, and with it the hook and every service, has
      * nothing to read and writes to the container's log: the command's
      * terminal or pipe is the command's again, and a shell that captures its
-     * output gets it when the command ends, not when the container does. */
-    if (ca->log_fd >= 0 && ca->null_fd >= 0) {
+     * output gets it when the command ends, not when the container does.
+     * With a monitor the log is written by the monitor, from a pipe, and no
+     * process of the box but init holds the file (ROADMAP M.3). */
+    if (ca->out_wr >= 0 && ca->log_fd >= 0 && ca->null_fd >= 0) {
+        if (lc_kernel_duplicate_fd(ca->null_fd, STDIN, 0) < 0 ||
+            lc_kernel_duplicate_fd(ca->out_wr, STDOUT, 0) < 0 ||
+            lc_kernel_duplicate_fd(ca->out_wr, STDERR, 0) < 0)
+            die("Error: failed to send the container's output to its log");
+        lc_kernel_close_file(ca->null_fd);
+        lc_kernel_close_file(ca->out_wr);
+        init_relay.life_rd = ca->life_rd;
+        init_relay.out_rd = ca->out_rd;
+        init_relay.log_fd = ca->log_fd;
+    } else if (ca->log_fd >= 0 && ca->null_fd >= 0) {
         if (lc_kernel_duplicate_fd(ca->null_fd, STDIN, 0) < 0 ||
             lc_kernel_duplicate_fd(ca->log_fd, STDOUT, 0) < 0 ||
             lc_kernel_duplicate_fd(ca->log_fd, STDERR, 0) < 0)
@@ -2582,7 +2680,9 @@ static int init_main(const struct child_args *ca) {
         lc_kernel_close_file(ca->report_wr);
     }
 
-    return supervisor_loop((int32_t)sfd, ca->report_wr, hook_pid, ca->stop_grace, deadline);
+    int code = supervisor_loop((int32_t)sfd, ca->report_wr, hook_pid, ca->stop_grace, deadline);
+    init_relay_step();      /* what is in the pipe when init writes the log and ends */
+    return code;
 }
 
 static int open_target_path(int target_pid, const char *suffix) {
@@ -3961,8 +4061,9 @@ struct init_link {
     void   *stack;          /* MAP_FAILED: none */
     int32_t control_wr;     /* with a monitor: held until the command is done with init; -1: none */
     int32_t pidfd;          /* with a monitor, whose child init is: init's pidfd; -1: none */
+    int32_t written_rd;     /* with a monitor that writes the log: where it says it wrote it (M.3); -1: none */
 };
-#define INIT_LINK_NONE { -1, -1, -1, MAP_FAILED, -1, -1 }
+#define INIT_LINK_NONE { -1, -1, -1, MAP_FAILED, -1, -1, -1 }
 
 /*
  * While a container is being started, SIGINT, SIGTERM and SIGHUP do not end
@@ -4047,6 +4148,9 @@ static void close_container_streams(int32_t *null_fd, int32_t *log_fd) {
     ca->go_wr = go[1];
     ca->report_rd = report[0];
     ca->report_wr = report[1];
+    /* without a monitor there is nobody to relay the box's output: init's
+     * streams are log_fd */
+    ca->out_rd = ca->out_wr = ca->life_rd = ca->life_wr = -1;
 
     const char *failed = NULL;
     link->stack = lc_kernel_map_memory(NULL, CHILD_STACK_SIZE, PROT_READ | PROT_WRITE,
@@ -4076,7 +4180,7 @@ struct monitor_end {
     const char *started;                /* and its start time */
     const lc_wait_status *status;
     bool expired;                       /* the monitor ended it, past its --ttl */
-    int32_t log_fd;
+    struct log_writer *log;             /* the box's log, which the monitor writes (M.3); its fd -1: none */
     const container_config *config;
     bool can_restart;                   /* with a sealed copy to restart from (M.2) */
     int restarts;                       /* in a row, before this start; and after, when one is due */
@@ -4101,12 +4205,68 @@ static bool restart_waiter_is(const char *name, int pid) {
 }
 
 /* "lightbox: <what> again in <n> s, restart <m> in a row of its --restart <policy>", in the box's log */
-static void say_restart(int32_t log_fd, const char *what, const struct monitor_end *end) {
-    char policy[RESTART_TEXT_MAX];
+static void say_restart(struct log_writer *log, const char *what, const struct monitor_end *end) {
+    char policy[RESTART_TEXT_MAX], line[256];
     restart_policy_text(policy, end->config->restart, end->config->restart_tries);
-    if (log_fd >= 0)
-        (void)LC_PRINT_LINE(log_fd, "lightbox: ", what, " again in ", end->wait_ms / 1000, " s, restart ",
-                            end->restarts, " in a row of its --restart ", policy);
+    if (!LC_FORMAT(line, sizeof(line), what, " again in ", end->wait_ms / 1000, " s, restart ", end->restarts,
+                   " in a row of its --restart ", policy).error)
+        log_say(log, line);
+}
+
+/*
+ * Run the start of a restart, with what it says going into the box's log
+ * (ROADMAP M.3), stamped: through a pipe that the monitor reads until the
+ * start has ended, and then empties of what is in it. What the start left
+ * running, as the relay of the box's ports, has nothing of the pipe's, or
+ * gets an end that nobody reads no longer than that. True when it started
+ * the box.
+ */
+static bool monitor_run_start(const struct child_args *ca, struct log_writer *log, char **argv, char **env) {
+    int32_t out[2] = { -1, -1 };
+    if (log->fd >= 0 && lc_kernel_create_pipe(out, O_CLOEXEC) < 0)
+        out[0] = out[1] = -1;
+    lc_sysret child = lc_kernel_fork();
+    if (child == 0) {
+        if (out[1] >= 0) {
+            (void)lc_kernel_duplicate_fd(out[1], STDOUT, 0);
+            (void)lc_kernel_duplicate_fd(out[1], STDERR, 0);
+        }
+        (void)lc_kernel_execveat(ca->restart_fd, "", argv, env, AT_EMPTY_PATH);
+        lc_kernel_exit(failure_status);
+    }
+    if (out[1] >= 0)
+        lc_kernel_close_file(out[1]);
+    if (child < 0) {
+        if (out[0] >= 0)
+            lc_kernel_close_file(out[0]);
+        return false;
+    }
+    lc_sysret pidfd = lc_kernel_pidfd_open((int32_t)child, 0);
+    if (out[0] >= 0) {
+        lc_sysret flags = lc_kernel_fcntl(out[0], F_GETFL, 0);
+        if (flags >= 0)
+            (void)lc_kernel_fcntl(out[0], F_SETFL, (uint64_t)flags | O_NONBLOCK);
+        for (;;) {
+            lc_pollfd fds[2] = { { .fd = out[0], .events = POLLIN, .revents = 0 },
+                                 { .fd = (int32_t)pidfd, .events = POLLIN, .revents = 0 } };
+            lc_sysret ready = lc_kernel_ppoll(fds, 2, NULL, NULL, 0);
+            if (ready == -LC_ERR_INTR)
+                continue;
+            if (ready < 0)
+                break;
+            if (fds[0].revents && log_relay(log, out[0]) == LOG_RELAY_END)
+                break;
+            if (fds[1].revents) {
+                (void)log_relay(log, out[0]);
+                break;
+            }
+        }
+        lc_kernel_close_file(out[0]);
+    }
+    if (pidfd >= 0)
+        lc_kernel_close_file((int32_t)pidfd);
+    lc_wait_status status;
+    return wait_child((int32_t)child, &status) == 0 && lc_wait_status_exit_code(&status) == 0;
 }
 
 /*
@@ -4147,17 +4307,7 @@ static void say_restart(int32_t log_fd, const char *what, const struct monitor_e
 
     for (;;) {
         lc_time_sleep_milliseconds(end->wait_ms);
-        lc_sysret child = lc_kernel_fork();
-        if (child == 0) {
-            if (end->log_fd >= 0) {
-                (void)lc_kernel_duplicate_fd(end->log_fd, STDOUT, 0);
-                (void)lc_kernel_duplicate_fd(end->log_fd, STDERR, 0);
-            }
-            (void)lc_kernel_execveat(ca->restart_fd, "", argv, env, AT_EMPTY_PATH);
-            lc_kernel_exit(failure_status);
-        }
-        lc_wait_status status;
-        if (child > 0 && wait_child((int32_t)child, &status) == 0 && lc_wait_status_exit_code(&status) == 0)
+        if (monitor_run_start(ca, end->log, argv, env))
             lc_kernel_exit(0);      /* started, with a monitor of its own; or taken over by a command */
 
         /* a start that did not start the box: once more, while the policy
@@ -4183,17 +4333,16 @@ static void say_restart(int32_t log_fd, const char *what, const struct monitor_e
             if (got == 0 && container_record_restart(end->name, self, "failed", end->restarts + 1) == 0 &&
                 record_container_state(end->name, "restarting\n") == 0) {
                 end->restarts++;
-                say_restart(end->log_fd, "the start did not start the container; its monitor tries", end);
+                say_restart(end->log, "the start did not start the container; its monitor tries", end);
                 lc_kernel_close_file(lock);
                 break;
             }
             container_forget_restart(end->name);
             (void)record_container_state(end->name, "failed\n");
-            if (end->log_fd >= 0)
-                print_str(end->log_fd, got == -2 ? "lightbox: the start did not start the container, and its "
-                                                   "--restart has no tries left; it stays stopped\n"
-                                                 : "lightbox: the start did not start the container, and its "
-                                                   "monitor cannot record another restart; it stays stopped\n");
+            log_say(end->log, got == -2 ? "the start did not start the container, and its "
+                                          "--restart has no tries left; it stays stopped"
+                                        : "the start did not start the container, and its "
+                                          "monitor cannot record another restart; it stays stopped");
             lc_kernel_close_file(lock);
             lc_kernel_exit(0);
         }
@@ -4212,6 +4361,14 @@ static void say_restart(int32_t log_fd, const char *what, const struct monitor_e
  * session of its own, not dumpable, and holds no signal back, so that a
  * SIGTERM ends it; the container then goes on, and the next command clears
  * away what it leaves, as before the monitor.
+ *
+ * It writes the box's log (ROADMAP M.3): what the box writes into its pipe,
+ * stamped, and rotated at half of its log_size. Until start is done, a byte
+ * LOG_FLUSH on the control pipe asks it to write what is in the pipe now,
+ * and it answers with a byte on the pipe it said init's pid on. It holds the
+ * log locked from before init is cloned until it has written all the box
+ * wrote, once init has ended: a command that reads the log, or stop, waits
+ * for that (log_wait_written). Killed, it leaves the log to init.
  */
 
 /* How long past its --ttl and its grace the monitor lets init go on before
@@ -4222,6 +4379,67 @@ static void say_restart(int32_t log_fd, const char *what, const struct monitor_e
  * into its cgroup, followed by the errno. */
 #define MONITOR_NO_CGROUP 0
 
+/* start's byte on the control pipe: write what the box has written. */
+#define LOG_FLUSH 'F'
+/* How long start waits for the monitor to have written it. */
+#define LOG_FLUSH_WAIT_MS   2000
+/* How long the monitor reads the box's pipe once init has ended: what is
+ * left of the box is ending with it. */
+#define MONITOR_DRAIN_MS    2000
+
+/* The pipe the box writes into, as the monitor reads it */
+struct monitor_relay {
+    struct log_writer log;
+    int32_t out_rd;             /* -1: none, or at its end */
+};
+
+static enum log_relay_result monitor_relay_step(struct monitor_relay *relay) {
+    if (relay->out_rd < 0)
+        return LOG_RELAY_END;
+    enum log_relay_result got = log_relay(&relay->log, relay->out_rd);
+    if (got == LOG_RELAY_END) {
+        lc_kernel_close_file(relay->out_rd);
+        relay->out_rd = -1;
+    }
+    return got;
+}
+
+/* What is in the pipe now; a box that writes without end gets a few
+ * megabytes of it written. */
+static void monitor_relay_flush(struct monitor_relay *relay) {
+    for (int i = 0; i < 4 && monitor_relay_step(relay) == LOG_RELAY_MORE; i++)
+        ;
+}
+
+/* Until start is done with init, which it says by closing the control pipe:
+ * what the box writes is written, and start's LOG_FLUSH answered. */
+static void monitor_until_start_done(struct monitor_relay *relay, int32_t control_rd, int32_t written_wr) {
+    for (;;) {
+        lc_pollfd fds[2] = { { .fd = control_rd, .events = POLLIN, .revents = 0 },
+                             { .fd = relay->out_rd, .events = POLLIN, .revents = 0 } };
+        lc_sysret ready = lc_kernel_ppoll(fds, 2, NULL, NULL, 0);
+        if (ready == -LC_ERR_INTR)
+            continue;
+        if (ready < 0)
+            break;
+        if (fds[1].revents)
+            (void)monitor_relay_step(relay);
+        if (!fds[0].revents)
+            continue;
+        char byte;
+        if (lc_kernel_read_retry(control_rd, &byte, 1) <= 0)
+            return;
+        if (byte == LOG_FLUSH && written_wr >= 0) {
+            monitor_relay_flush(relay);
+            (void)lc_kernel_write_bytes(written_wr, "W", 1);
+        }
+    }
+    /* the wait cannot be polled: start is waited for alone */
+    char byte;
+    while (lc_kernel_read_retry(control_rd, &byte, 1) > 0)
+        ;
+}
+
 [[noreturn]] static void monitor_main(struct child_args *ca, int flags, int (*fn)(void *), init_ended_fn ended,
                                       const char *cgroup, int32_t pid_wr, int32_t control_rd, const int32_t ends[4]) {
     (void)lc_kernel_create_session();
@@ -4231,6 +4449,12 @@ static void say_restart(int32_t log_fd, const char *what, const struct monitor_e
         const int32_t said[2] = { MONITOR_NO_CGROUP, (int32_t)-entered };
         (void)lc_kernel_write_all(pid_wr, said, sizeof(said));
         lc_kernel_exit(failure_status);
+    }
+    /* the log is held until all the box wrote is in it: from before there
+     * is a box */
+    if (ca->relay_fd >= 0) {
+        while (lc_kernel_flock(ca->relay_fd, LOCK_EX) == -LC_ERR_INTR)
+            ;
     }
     void *stack = lc_kernel_map_memory(NULL, CHILD_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     lc_sysret pid = stack == MAP_FAILED ? -LC_ERR_NOMEM
@@ -4246,31 +4470,44 @@ static void say_restart(int32_t log_fd, const char *what, const struct monitor_e
     lc_sysret pidfd = lc_kernel_pidfd_open((int32_t)pid, 0);
 
     /* its standard streams nobody's, and of start's descriptors the control
-     * pipe and the container's log alone */
+     * pipe and the container's log alone: its own of the log, with the read
+     * end of the box's pipe and the pipe whose end init holds; init's
+     * descriptor of the log is init's */
     lc_sysret null = lc_kernel_open_file("/dev/null", O_RDWR, 0);
     for (int32_t i = 0; null >= 0 && i < 3; i++)
         (void)lc_kernel_duplicate_fd((int32_t)null, i, 0);
     for (int i = 0; i < 4; i++)
         lc_kernel_close_file(ends[i]);
-    int32_t keep[7] = { 0, 1, 2, control_rd };
+    int32_t keep[10] = { 0, 1, 2, control_rd };
     size_t nkeep = 4;
     if (pidfd >= 0)
         keep[nkeep++] = (int32_t)pidfd;
-    if (ca->log_fd >= 0)
-        keep[nkeep++] = ca->log_fd;
+    if (ca->relay_fd >= 0) {
+        keep[nkeep++] = ca->relay_fd;
+        keep[nkeep++] = ca->out_rd;
+        keep[nkeep++] = ca->life_wr;
+        keep[nkeep++] = pid_wr;
+    }
     if (ca->can_restart)
         keep[nkeep++] = ca->restart_fd;
     close_all_but(keep, nkeep);
+    static struct monitor_relay relay = { .out_rd = -1 };
+    if (ca->relay_fd >= 0) {
+        log_writer_open(&relay.log, ca->relay_fd, ca->log_path, ca->log_half);
+        relay.out_rd = ca->out_rd;
+    } else {
+        relay.log = (struct log_writer){ .fd = -1, .at_line_start = true };
+    }
     uint64_t no_signals = 0;
     lc_kernel_set_signal_mask(LC_SIG_SETMASK, &no_signals, NULL);
     (void)lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     (void)lc_kernel_prctl(PR_SET_NAME, (uint64_t)(uintptr_t)"lightbox-mon", 0, 0, 0);
 
     /* until start is done with init */
-    char byte;
-    while (lc_kernel_read_retry(control_rd, &byte, 1) > 0)
-        ;
+    monitor_until_start_done(&relay, control_rd, ca->relay_fd >= 0 ? pid_wr : -1);
     lc_kernel_close_file(control_rd);
+    if (ca->relay_fd >= 0)
+        lc_kernel_close_file(pid_wr);
     int64_t start_done = lc_time_monotonic_ms();
 
     /* --ttl, kept from the host as well: init ends the container at its
@@ -4281,18 +4518,28 @@ static void say_restart(int32_t log_fd, const char *what, const struct monitor_e
     bool expired = false;
     int64_t deadline = ca->config && ca->config->ttl_ms && pidfd >= 0
                        ? lc_time_boottime_ms() + ca->config->ttl_ms + (int64_t)ca->stop_grace * 1000 + MONITOR_TTL_MARGIN_MS : 0;
-    while (deadline) {
-        int64_t left = deadline - lc_time_boottime_ms();
-        if (left <= 0) {
-            (void)lc_kernel_pidfd_send_signal((int32_t)pidfd, SIGKILL, NULL, 0);
-            expired = true;
-            break;
+    while (pidfd >= 0 && (deadline || relay.out_rd >= 0)) {
+        lc_timespec wait = { 0, 0 };
+        if (deadline) {
+            int64_t left = deadline - lc_time_boottime_ms();
+            if (left <= 0) {
+                (void)lc_kernel_pidfd_send_signal((int32_t)pidfd, SIGKILL, NULL, 0);
+                expired = true;
+                break;
+            }
+            wait = (lc_timespec){ .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
         }
-        lc_pollfd one = { .fd = (int32_t)pidfd, .events = POLLIN, .revents = 0 };
-        lc_timespec wait = { .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
-        lc_sysret ready = lc_kernel_ppoll(&one, 1, &wait, NULL, 0);
-        if (ready > 0 || (ready < 0 && ready != -LC_ERR_INTR))
-            break;                      /* init ended, or the wait cannot go on: it is waited for below */
+        lc_pollfd fds[2] = { { .fd = (int32_t)pidfd, .events = POLLIN, .revents = 0 },
+                             { .fd = relay.out_rd, .events = POLLIN, .revents = 0 } };
+        lc_sysret ready = lc_kernel_ppoll(fds, 2, deadline ? &wait : NULL, NULL, 0);
+        if (ready == -LC_ERR_INTR)
+            continue;
+        if (ready < 0)
+            break;                      /* the wait cannot go on: init is waited for below */
+        if (fds[1].revents)
+            (void)monitor_relay_step(&relay);
+        if (fds[0].revents)
+            break;                      /* init ended */
     }
 
     /* init's pidfd is held until init is reaped, with a --ttl or not: what
@@ -4303,13 +4550,42 @@ static void say_restart(int32_t log_fd, const char *what, const struct monitor_e
         lc_kernel_close_file((int32_t)pidfd);
     if (waited != 0)
         lc_kernel_exit(failure_status);
+
+    /* What the box wrote before it ended: the kernel ends the rest of the
+     * box with init, and the pipe's last writers with it. Then what init
+     * could not say itself; and the log is all written. */
+    if (relay.out_rd >= 0) {
+        int64_t until = lc_time_monotonic_ms() + MONITOR_DRAIN_MS;
+        for (int64_t left = MONITOR_DRAIN_MS; relay.out_rd >= 0 && left > 0; left = until - lc_time_monotonic_ms()) {
+            if (readable_within(relay.out_rd, left))
+                (void)monitor_relay_step(&relay);
+        }
+        if (relay.out_rd >= 0) {
+            lc_kernel_close_file(relay.out_rd);
+            relay.out_rd = -1;
+        }
+    }
+    if (ca->relay_fd >= 0)
+        lc_kernel_close_file(ca->life_wr);
+    int killed_by = status.state == LC_CHILD_KILLED ? status.signal : 0;
+    if (expired) {
+        log_say(&relay.log, "the container was still running past its --ttl and its grace; its monitor ended it");
+    } else if (killed_by) {
+        char line[96];
+        if (!LC_FORMAT(line, sizeof(line), "the container's init was killed by signal ", killed_by,
+                       "; its monitor clears away what it left").error)
+            log_say(&relay.log, line);
+    }
+    if (ca->relay_fd >= 0)
+        (void)lc_kernel_flock(ca->relay_fd, LOCK_UN);
+
     struct monitor_end end = {
         .name = ca->name,
         .pid = (int32_t)pid,
         .started = started,
         .status = &status,
         .expired = expired,
-        .log_fd = ca->log_fd,
+        .log = &relay.log,
         .config = ca->config,
         .can_restart = ca->can_restart,
         .restarts = ca->restarts,
@@ -4338,16 +4614,6 @@ static bool reconcile(const char *name);
  */
 static bool monitor_cleanup(struct monitor_end *end) {
     const char *name = end->name;
-    int signal = end->status->state == LC_CHILD_KILLED ? end->status->signal : 0;
-    if (end->expired && end->log_fd >= 0) {
-        print_str(end->log_fd, "lightbox: the container was still running past its --ttl and its grace; its monitor ended it\n");
-    } else if (signal && end->log_fd >= 0) {
-        char digits[16];
-        fmt_int(digits, signal);
-        print_str(end->log_fd, "lightbox: the container's init was killed by signal ");
-        print_str(end->log_fd, digits);
-        print_str(end->log_fd, "; its monitor clears away what it left\n");
-    }
     /* Only while the record says this init and no command has cleared it
      * away: a stop, an rm or a start after it does, under the lock, and then
      * the monitor takes none, which the next command would find taken and
@@ -4388,28 +4654,26 @@ static bool monitor_cleanup(struct monitor_end *end) {
             if (cleared && streq(before, "running") && end->config) {
                 int got = restart_backoff(end->config, streq(after, "failed"), streq(after, "expired"),
                                           end->ran_ms, &end->restarts, &end->wait_ms);
-                if (got == -2 && end->log_fd >= 0) {
-                    char policy[RESTART_TEXT_MAX];
+                if (got == -2) {
+                    char policy[RESTART_TEXT_MAX], line[160];
                     restart_policy_text(policy, end->config->restart, end->config->restart_tries);
-                    (void)LC_PRINT_LINE(end->log_fd, "lightbox: the container failed again, and its --restart ", policy,
-                                        " has no tries left; it stays stopped");
+                    if (!LC_FORMAT(line, sizeof(line), "the container failed again, and its --restart ", policy,
+                                   " has no tries left; it stays stopped").error)
+                        log_say(end->log, line);
                 } else if (got == 0 && !end->can_restart) {
-                    if (end->log_fd >= 0)
-                        print_str(end->log_fd, "lightbox: the container is not started again: its start could not "
-                                               "make the sealed copy of lightbox a restart runs from\n");
+                    log_say(end->log, "the container is not started again: its start could not "
+                                      "make the sealed copy of lightbox a restart runs from");
                 } else if (got == 0) {
                     int self = lc_kernel_get_process_id();
                     restart = container_record_restart(name, self, after, end->restarts + 1) == 0 &&
                               record_container_state(name, "restarting\n") == 0;
                     if (restart) {
                         end->restarts++;
-                        say_restart(end->log_fd, "the container ended by itself; its monitor starts it", end);
+                        say_restart(end->log, "the container ended by itself; its monitor starts it", end);
                     } else {
                         container_forget_restart(name);
                         (void)record_container_state(name, streq(after, "exited") ? "exited\n" : "failed\n");
-                        if (end->log_fd >= 0)
-                            print_str(end->log_fd, "lightbox: the container is not started again: its monitor "
-                                                   "cannot record the restart\n");
+                        log_say(end->log, "the container is not started again: its monitor cannot record the restart");
                     }
                 }
             }
@@ -4421,24 +4685,62 @@ static bool monitor_cleanup(struct monitor_end *end) {
     }
 }
 
+static void close_pair(int32_t pair[2]) {
+    for (int i = 0; i < 2; i++) {
+        if (pair[i] >= 0)
+            lc_kernel_close_file(pair[i]);
+        pair[i] = -1;
+    }
+}
+
 /* init_spawn with a monitor between the command and init: init is the
  * monitor's child, and link has its pidfd and the control pipe's end. The
  * monitor goes into cgroup first, where one is given. */
 static const char *init_spawn_monitored(struct init_link *link, struct child_args *ca, int flags, int (*fn)(void *),
                                         init_ended_fn ended, const char *cgroup) {
-    int32_t go[2], report[2], pids[2], control[2];
-    if (lc_kernel_create_pipe(go, O_CLOEXEC) < 0)
+    int32_t go[2], report[2], pids[2] = { -1, -1 }, control[2] = { -1, -1 };
+    /* With a log to relay to (ROADMAP M.3): the pipe the box writes into,
+     * whose read end does not wait, for the monitor, and init where the
+     * monitor is gone; and the pipe whose read end hangs up when it is. */
+    int32_t out[2] = { -1, -1 }, life[2] = { -1, -1 };
+    if (ca->relay_fd >= 0) {
+        if (lc_kernel_create_pipe(out, O_CLOEXEC) < 0)
+            return "failed to create the pipe of the container's output";
+        if (lc_kernel_create_pipe(life, O_CLOEXEC) < 0) {
+            lc_kernel_close_file(out[0]);
+            lc_kernel_close_file(out[1]);
+            return "failed to create the pipe of the container's output";
+        }
+        /* room for a burst; root may make it larger than pipe-max-size */
+        (void)lc_kernel_fcntl(out[1], F_SETPIPE_SZ, LOG_PIPE_SIZE);
+        lc_sysret fl = lc_kernel_fcntl(out[0], F_GETFL, 0);
+        if (fl < 0 || lc_kernel_fcntl(out[0], F_SETFL, (uint64_t)fl | O_NONBLOCK) < 0) {
+            close_pair(out);
+            close_pair(life);
+            return "failed to create the pipe of the container's output";
+        }
+    }
+    ca->out_rd = out[0];
+    ca->out_wr = out[1];
+    ca->life_rd = life[0];
+    ca->life_wr = life[1];
+    if (lc_kernel_create_pipe(go, O_CLOEXEC) < 0) {
+        close_pair(out);
+        close_pair(life);
         return "failed to create the pipe to the container's init";
+    }
     if (lc_kernel_create_pipe(report, O_CLOEXEC) < 0) {
-        lc_kernel_close_file(go[0]);
-        lc_kernel_close_file(go[1]);
+        close_pair(go);
+        close_pair(out);
+        close_pair(life);
         return "failed to create the pipe from the container's init";
     }
     if (lc_kernel_create_pipe(pids, O_CLOEXEC) < 0 || lc_kernel_create_pipe(control, O_CLOEXEC) < 0) {
-        for (int i = 0; i < 2; i++) {
-            lc_kernel_close_file(go[i]);
-            lc_kernel_close_file(report[i]);
-        }
+        close_pair(go);
+        close_pair(report);
+        close_pair(pids);
+        close_pair(out);
+        close_pair(life);
         return "failed to create the pipes of the container's monitor";
     }
     link->go_wr = go[1];
@@ -4460,6 +4762,8 @@ static const char *init_spawn_monitored(struct init_link *link, struct child_arg
     lc_kernel_close_file(report[1]);
     lc_kernel_close_file(pids[1]);
     lc_kernel_close_file(control[0]);
+    close_pair(out);
+    close_pair(life);
     link->control_wr = control[1];
     if (monitor < 0) {
         lc_kernel_close_file(pids[0]);
@@ -4481,7 +4785,12 @@ static const char *init_spawn_monitored(struct init_link *link, struct child_arg
         (void)str_append(failed, at, ")", sizeof(failed), &cut);
         return failed;
     }
-    lc_kernel_close_file(pids[0]);
+    /* where the monitor says, on start's asking, that it has written what
+     * the box wrote; without a relay it says nothing more */
+    if (ca->relay_fd >= 0)
+        link->written_rd = pids[0];
+    else
+        lc_kernel_close_file(pids[0]);
     if (got != (lc_sysret)sizeof(pid) || pid <= 0)
         return "clone failed";
     link->pid = pid;
@@ -4499,9 +4808,24 @@ static bool init_go(const struct init_link *link) {
     return lc_kernel_write_bytes(link->go_wr, "x", 1) == 1;
 }
 
+/* Have the monitor write what the box has written so far, and wait for it
+ * a little (ROADMAP M.3): what the hook said is in the log when start says
+ * how it ended. */
+static void init_log_written(const struct init_link *link) {
+    if (link->control_wr < 0 || link->written_rd < 0)
+        return;
+    char flush = LOG_FLUSH, answer;
+    if (lc_kernel_write_bytes(link->control_wr, &flush, 1) == 1 && readable_within(link->written_rd, LOG_FLUSH_WAIT_MS))
+        (void)lc_kernel_read_retry(link->written_rd, &answer, 1);
+}
+
 /* Close the command's ends of the pipes and free the stack init was cloned
  * on. Each is marked, so this can be called at any point, and again. */
 static void init_link_close(struct init_link *link) {
+    if (link->written_rd >= 0) {
+        lc_kernel_close_file(link->written_rd);
+        link->written_rd = -1;
+    }
     /* the monitor's: from here on init is its own to wait for */
     if (link->control_wr >= 0) {
         lc_kernel_close_file(link->control_wr);
@@ -5665,7 +5989,7 @@ static void start_one(const char *name, int hook_wait) {
     char err_buf[96];
     int exit_code = 1;
     bool hook_failed = false;
-    int32_t null_fd = -1, log_fd = -1, exit_fd = -1;
+    int32_t null_fd = -1, log_fd = -1, exit_fd = -1, relay_fd = -1;
     struct init_link init = INIT_LINK_NONE;
     struct start_report report = { 0, 0 };
     int stop_signal = 0;
@@ -5699,12 +6023,28 @@ static void start_one(const char *name, int hook_wait) {
         }
     }
 
-    /* what the container reads from and writes to, once it is built */
+    /* what the container reads from and writes to, once it is built: a
+     * pipe, from which its monitor writes the log, with a descriptor of its
+     * own, and holds it to the box's log_size (ROADMAP M.3) */
     char log_path[MAX_PATH];
     container_log_path(log_path, name);
+    uint64_t log_cap = 0;
+    const char *log_size = config.log_size[0] ? config.log_size : cfg_global.log_size;
+    if (!log_size[0] || !parse_log_size(log_size, &log_cap)) {
+        start_err = "log_size in lightbox.conf cannot be used, and the container has no --log-size of its own";
+        goto fail_start;
+    }
     if (!open_container_streams(log_path, &null_fd, &log_fd)) {
         start_err = "failed to open the container's log";
         goto fail_start;
+    }
+    {
+        lc_sysret fd = lc_kernel_open_file(log_path, O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (fd < 0) {
+            start_err = "failed to open the container's log";
+            goto fail_start;
+        }
+        relay_fd = (int32_t)fd;
     }
     /* and where init says how it ended, for the command that comes after */
     {
@@ -5777,6 +6117,9 @@ static void start_one(const char *name, int hook_wait) {
         .starter_signals = signal_fd,
         .null_fd = null_fd,
         .log_fd = log_fd,
+        .relay_fd = relay_fd,
+        .log_path = log_path,
+        .log_half = log_cap == UINT64_MAX ? 0 : log_cap / 2,
         .exit_fd = exit_fd,
         .name = name,
         .config = &config,
@@ -5810,6 +6153,8 @@ static void start_one(const char *name, int hook_wait) {
     if (restart_copy >= 0)
         lc_kernel_close_file((int32_t)restart_copy);     /* the monitor's alone */
     close_container_streams(&null_fd, &log_fd);     /* init has its own copies */
+    lc_kernel_close_file(relay_fd);                 /* and the monitor its own */
+    relay_fd = -1;
     close_volumes(userns_volumes, nuserns_volumes);
     lc_kernel_close_file(exit_fd);
     exit_fd = -1;
@@ -5958,7 +6303,11 @@ static void start_one(const char *name, int hook_wait) {
     }
     bool hook_still_running = false;
     if (hook_wait > 0) {
-        switch (await_report(init.report_rd, signal_fd, hook_wait, &report, &stop_signal)) {
+        enum await_result awaited = await_report(init.report_rd, signal_fd, hook_wait, &report, &stop_signal);
+        /* what the hook said is in the log by the time this says how it went */
+        if (awaited != AWAIT_SIGNAL && awaited != AWAIT_FAILED)
+            init_log_written(&init);
+        switch (awaited) {
             case AWAIT_REPORT:
                 if (report.what != START_HOOK_DONE) {
                     start_err = "the container's init sent a report that makes no sense";
@@ -6043,6 +6392,8 @@ interrupted:
 fail_start:
     init_abandon(&init);
     close_container_streams(&null_fd, &log_fd);
+    if (relay_fd >= 0)
+        lc_kernel_close_file(relay_fd);
     if (exit_fd >= 0)
         lc_kernel_close_file(exit_fd);
     if (start_err) {
@@ -6145,6 +6496,12 @@ static void stop_one(const char *name, int seconds) {
         ended = readable_within((int32_t)pidfd, CGROUP_EMPTY_MS);
     }
     lc_kernel_close_file((int32_t)pidfd);
+    /* what the box said as it ended is in its log when stop is done */
+    if (ended) {
+        char log_path[MAX_PATH];
+        container_log_path(log_path, name);
+        (void)log_wait_written(log_path, LOG_WRITTEN_WAIT_MS);
+    }
 
     bool clean = ended;
     if (!ended)
@@ -7713,6 +8070,7 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "                                no (default); on-failure[:<n>], after a failure, n times in a\n"
         "                                row (default: 5); always, after any end, and at boot unless\n"
         "                                stop stopped it. Never after its --ttl\n"
+        "         --log-size <size>      How much of its log is kept, 1M or more, or max (default: 16M)\n"
         "         --link <name>          Allow network to another container\n"
         "         --dns <address>        A name server for the container (up to 3; default: the host's)\n"
         "         -p, --publish [<address>:]<host port>:<box port>\n"
@@ -7768,8 +8126,12 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "                                and remove it; run exits as exec does. A box whose run was\n"
         "                                killed is removed by the next run\n" },
     { "logs",
-        "  logs   <name> [-f] [--audit]  Show what the container has printed; -f follows it. --audit\n"
-        "                                shows what exec and run asked of it, kept after it is removed\n" },
+        "  logs   <name> [-f] [--since <time>] [--timestamps] [--audit]\n"
+        "                                Show what the container has printed; -f follows it. --audit\n"
+        "                                shows what exec and run asked of it, kept after it is removed\n"
+        "         --since <time>         The lines from a time on: 2026-12-04T22:00:00Z, a date, or a\n"
+        "                                duration back from now, such as 10m\n"
+        "         --timestamps           Each line with the time it was printed, in UTC\n" },
     { "inspect",
         "  inspect <name> [--json]       Show a container's configuration and state; --json as JSON\n" },
     { "doctor",

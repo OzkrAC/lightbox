@@ -2342,7 +2342,11 @@ t_logs_audit() {
     out=$(HOME="$W/home" LIGHTBOX_CONFIG="$CONF" timeout 5 "$LB" logs --audit -f web | wc -l) && [ "$out" = 2 ] ||
         { echo "logs --audit -f of a stopped box did not end by itself"; return 1; }
     msg=$(lb logs --audit 2>&1) && return 1
-    [ "$msg" = 'Usage: lightbox logs <name> [-f] [--audit]' ] || { echo "without a name: $msg"; return 1; }
+    [ "$msg" = 'Usage: lightbox logs <name> [-f] [--since <time>] [--timestamps] [--audit]' ] ||
+        { echo "without a name: $msg"; return 1; }
+    msg=$(lb logs web --audit --since 1h 2>&1) && return 1
+    [ "$msg" = 'Error: --since and --timestamps are for a container'"'"'s log; the audit log has a time on each line' ] ||
+        { echo "--audit --since: $msg"; return 1; }
     msg=$(lb logs web --audit extra 2>&1) && return 1
     [ "$msg" = 'Error: unexpected argument: extra' ] || { echo "a word too many: $msg"; return 1; }
     refused lb logs --audit 'a@b' 2>/dev/null || return 1
@@ -2383,6 +2387,127 @@ t_logs_follows() {
     [ "$(cat "$W/followed")" = "first
 second
 last" ]
+}
+
+# logs (ROADMAP M.3) shows console.log.1 and then console.log, without the
+# stamps its monitor put before each line unless --timestamps is given; with
+# --since the lines from that time on, a line without a stamp being as old as
+# the line before it. A log of 0.11, which has none, is shown whole, and with
+# --since not at all. What --since is not is refused.
+t_logs_since_and_timestamps() {
+    local msg
+    lb create web 10.0.0.2 || return 1
+    printf '2020-06-01T21:00:00.000Z older\n2020-06-01T21:30:00.000Z older still\n' > "$C/web/console.log.1"
+    printf '2020-06-01T22:00:00.000Z on time\nwhat init said alone\n2020-06-01T22:00:01.500Z later\n' > "$C/web/console.log"
+    [ "$(lb logs web)" = 'older
+older still
+on time
+what init said alone
+later' ] || { lb logs web; echo "not the two files, without stamps"; return 1; }
+    [ "$(lb logs web --timestamps)" = "$(cat "$C/web/console.log.1" "$C/web/console.log")" ] ||
+        { lb logs web --timestamps; return 1; }
+    [ "$(lb logs web --since 2020-06-01T21:30:00Z)" = 'older still
+on time
+what init said alone
+later' ] || { lb logs web --since 2020-06-01T21:30:00Z; return 1; }
+    [ "$(lb logs web --since 2020-06-01T22:00:00.001Z --timestamps)" = '2020-06-01T22:00:01.500Z later' ] ||
+        { lb logs web --since 2020-06-01T22:00:00.001Z --timestamps; return 1; }
+    [ "$(lb logs --since 2020-06-01 web)" = "$(lb logs web)" ] || return 1
+    [ -z "$(lb logs web --since 1h)" ] || { echo "lines of 2020 within the last hour"; return 1; }
+    # a log of 0.11: no stamps, and no console.log.1
+    rm -f -- "$C/web/console.log.1"
+    printf 'a line of 0.11\n2026 is a year, not a stamp\n' > "$C/web/console.log"
+    [ "$(lb logs web)" = 'a line of 0.11
+2026 is a year, not a stamp' ] && [ "$(lb logs web --timestamps)" = "$(lb logs web)" ] ||
+        { lb logs web; echo "a log of 0.11 is not shown whole"; return 1; }
+    [ -z "$(lb logs web --since 2026-12-04)" ] || { echo "a log of 0.11 has lines since a time"; return 1; }
+    for value in '' yesterday 2026-12-04T22:00:00 2026-12-04T22:00:00+01:00 2026-02-30 12:00; do
+        msg=$(lb logs web --since "$value" 2>&1) && { echo "--since '$value' was taken"; return 1; }
+        [ "$msg" = "Error: --since takes a time in UTC, such as 2026-12-04T22:00:00Z or 2026-12-04, or a duration back from now, such as 10m: $value" ] ||
+            { echo "--since '$value': $msg"; return 1; }
+    done
+    msg=$(lb logs web --since 2>&1) && return 1
+    case $msg in 'Error: --since takes a time'*) ;; *) echo "--since alone: $msg"; return 1 ;; esac
+}
+
+# logs -f follows the log across its rotation (ROADMAP M.3): its monitor
+# copies console.log to console.log.1 and empties console.log, and what was
+# not read of it yet is read from console.log.1; each line is shown once.
+# An ordinary user's own process stands in for init, as above, and the
+# rotation is done by hand, as the monitor does it.
+t_logs_follows_a_rotation() {
+    [ "$(id -u)" -ne 0 ] || return 77
+    lb create web 10.0.0.2 || return 1
+    sleep 30 &
+    holder=$!
+    record web "$holder" "$(awk '{ printf "%s", $22 }' "/proc/$holder/stat")" running
+    lb inspect web | grep -qx 'running: yes' || { echo "the stand-in does not read as running"; kill "$holder"; return 77; }
+    printf '2026-12-04T22:00:00.000Z first\n' > "$C/web/console.log"
+    lb logs web -f > "$W/followed" 2>&1 &
+    follower=$!
+    sleep 0.5
+    printf '2026-12-04T22:00:01.000Z second\n' >> "$C/web/console.log"
+    cp "$C/web/console.log" "$C/web/console.log.1.new" && mv "$C/web/console.log.1.new" "$C/web/console.log.1"
+    : > "$C/web/console.log"
+    sleep 0.5
+    printf '2026-12-04T22:00:02.000Z third\n' >> "$C/web/console.log"
+    sleep 0.5
+    cp "$C/web/console.log" "$C/web/console.log.1.new" && mv "$C/web/console.log.1.new" "$C/web/console.log.1"
+    : > "$C/web/console.log"
+    printf '2026-12-04T22:00:03.000Z last\n' >> "$C/web/console.log"
+    sleep 0.5
+    kill "$holder"
+    wait "$holder" 2>/dev/null
+    i=0
+    while kill -0 "$follower" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    if kill -0 "$follower" 2>/dev/null; then
+        echo "logs -f did not end with the container"
+        kill "$follower"
+        return 1
+    fi
+    cat "$W/followed"
+    [ "$(cat "$W/followed")" = "first
+second
+third
+last" ]
+}
+
+# --log-size (ROADMAP M.3): a size of 1M or more, or max, stored as log_size=
+# where it is given; inspect shows the box's own, or lightbox.conf's, 16M
+# unless log_size says otherwise. What is not one is refused, and leaves no
+# container; a log_size in lightbox.conf that is not one is said, and no box
+# without its own may start.
+t_log_size_option() {
+    local msg value
+    lb create a --log-size 4M && lb create b && lb create c --log-size max || return 1
+    conf_has a 'log_size=4M' && conf_has c 'log_size=max' || { echo "the size is not stored"; return 1; }
+    ! grep -q '^log_size=' "$C/b/.conf" || { echo "a size that was not given is stored"; return 1; }
+    lb inspect a | grep -qx 'log_size: 4M' && lb inspect b | grep -qx 'log_size: 16M' &&
+        lb inspect c | grep -qx 'log_size: max' || { echo "inspect does not show it"; return 1; }
+    command -v python3 >/dev/null 2>&1 && {
+        lb inspect a --json | python3 -I -c 'import json, sys; assert json.load(sys.stdin)[0]["log_size"] == "4M"' ||
+            { echo "inspect --json does not say it"; return 1; }
+    }
+    printf 'log_size = 64M\n' >> "$CONF"
+    lb inspect b | grep -qx 'log_size: 64M' && lb inspect a | grep -qx 'log_size: 4M' ||
+        { echo "inspect does not show lightbox.conf's"; return 1; }
+    printf 'log_size = 512K\n' >> "$CONF"
+    msg=$(lb inspect b 2>&1)
+    printf '%s\n' "$msg"
+    case $msg in *'Warning: log_size in lightbox.conf is not a size of 1M or more, such as 16M, or max: 512K; a container that needs it will be refused'*) ;;
+        *) return 1 ;; esac
+    printf '%s\n' "$msg" | grep -qx 'log_size: -' || { echo "an unusable log_size is shown"; return 1; }
+    sed -i '$d' "$CONF"
+    for value in '' 0 512K 1023K 16X -1M MAX ' 16M'; do
+        msg=$(lb create e --log-size "$value" 2>&1) && { echo "--log-size '$value' was taken"; return 1; }
+        [ "$msg" = "Error: --log-size takes a size of 1M or more, such as 16M, or max: $value" ] ||
+            { echo "--log-size '$value': $msg"; return 1; }
+        [ ! -e "$C/e" ] || { echo "--log-size '$value' left a container"; return 1; }
+    done
+    echo 'log_size=1K' >> "$C/b/.conf"
+    msg=$(lb inspect b 2>&1) && { echo "a .conf of log_size=1K was used"; return 1; }
+    printf '%s\n' "$msg"
+    case $msg in *'log_size is not a size of 1M or more, such as 16M, or max'*) ;; *) return 1 ;; esac
 }
 
 # A command that is run with its standard streams closed must not take a file
@@ -2518,7 +2643,9 @@ check 'a timeout setting that cannot be read is a warning'  t_start_timeout_sett
 check 'stop checks its options before it does anything'     t_stop_options_are_checked
 check 'logs prints the log, and nothing where there is none' t_logs_prints_the_log
 check 'logs --audit prints the lines of one box, of one that is gone too, and never through a link' t_logs_audit
+check 'logs shows console.log.1 then console.log, without stamps unless asked, and --since from a time on' t_logs_since_and_timestamps
 check 'logs -f follows a running container and ends with it' t_logs_follows
+check 'logs -f follows the log across its rotation, and shows each line once' t_logs_follows_a_rotation
 check 'a command with its standard streams closed is harmless' t_closed_streams_are_harmless
 check 'create writes name servers, hostname and hosts'      t_create_writes_names
 check 'what create writes stays in the new root filesystem' t_create_writes_stay_in_the_rootfs
@@ -2562,6 +2689,7 @@ check '--seccomp takes allow or deny, allow is the default, and it is stored and
 check '--net takes nat, outside, none or proxy:<port>, outside is the default, and it is stored and shown' t_net_option
 check '--ttl takes a duration, which is stored as given and shown'  t_ttl_option
 check '--restart takes no, always or on-failure[:<n>], stored and shown' t_restart_option
+check '--log-size takes a size of 1M or more or max, stored and shown, and lightbox.conf'"'"'s without it' t_log_size_option
 check 'create draws an id for each box, which is stored and shown'  t_box_id
 check '--profile agent refuses what would undo it by its name, and its agent_* settings are checked' t_profile_option
 check '--workspace is a volume at /workspace and the workdir, and what is not a directory is refused' t_workspace_option

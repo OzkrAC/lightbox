@@ -105,6 +105,12 @@
 # agent_cpu = 2
 # agent_ttl = 8h
 
+# How much of what a container prints is kept on disk: console.log and
+# console.log.1 together, which `lightbox logs` reads. At half of it the log
+# becomes console.log.1, in the place of the one before. At least 1M; max
+# keeps all of it. `create --log-size` gives one container its own.
+# log_size = 16M
+
 # Seconds that `lightbox start` waits for a container's /init.sh to end.
 # When they have passed it says so and returns; the container stays up.
 # 0 does not wait at all. `start -t <seconds>` overrides this for one start.
