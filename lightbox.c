@@ -645,19 +645,28 @@ static void remove_exec_cgroup_left(const char *path, const char *entry) {
     (void)lc_kernel_unlinkat(AT_FDCWD, path, AT_REMOVEDIR);     /* EBUSY while something is in it */
 }
 
-/* Make this process's exec cgroup below the container's: its path in cg. */
-static void exec_cgroup_make(const char *name, char cg[MAX_PATH]) {
-    char container_cg[MAX_PATH], self[16], started[32], entry[64];
+/* This process's exec, as its cgroup and the audit log name it:
+ * EXEC_CGROUP_PREFIX<pid>-<start time>. */
+static void exec_entry_name(char entry[64]) {
+    char self[16], started[32];
     int pid = lc_kernel_get_process_id();
     fmt_int(self, pid);
     if (proc_starttime(pid, started, sizeof(started)) < 0)
         die("Error: cannot read the start time of this process for the cgroup of the exec");
     bool cut = false;
-    size_t at = str_append(entry, 0, EXEC_CGROUP_PREFIX, sizeof(entry), &cut);
-    at = str_append(entry, at, self, sizeof(entry), &cut);
-    at = str_append(entry, at, "-", sizeof(entry), &cut);
-    (void)str_append(entry, at, started, sizeof(entry), &cut);
-    if (cut || !cgroup_path(container_cg, name) || lc_path_join(cg, MAX_PATH, container_cg, entry).error)
+    size_t at = str_append(entry, 0, EXEC_CGROUP_PREFIX, 64, &cut);
+    at = str_append(entry, at, self, 64, &cut);
+    at = str_append(entry, at, "-", 64, &cut);
+    (void)str_append(entry, at, started, 64, &cut);
+    if (cut)
+        die("Error: the path of the exec's cgroup is too long");
+}
+
+/* Make this process's exec cgroup below the container's: its path in cg. */
+static void exec_cgroup_make(const char *name, char cg[MAX_PATH]) {
+    char container_cg[MAX_PATH], entry[64];
+    exec_entry_name(entry);
+    if (!cgroup_path(container_cg, name) || lc_path_join(cg, MAX_PATH, container_cg, entry).error)
         die("Error: the path of the exec's cgroup is too long");
     lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, cg, 0755);
     if (rc < 0) {
@@ -4305,10 +4314,11 @@ static void monitor_settings_from_root(void) {
     if (n <= 0 || cwd[0] != '/')
         return;
     cwd[n] = '\0';
+    /* joined as written, .. too, which the kernel then resolves from cwd */
     char path[MAX_PATH];
-    if (given && given[0] != '/' && !lc_path_join(path, sizeof(path), cwd, given).error)
+    if (given && given[0] != '/' && !LC_FORMAT(path, sizeof(path), cwd, "/", given).error)
         (void)str_copy(restart_config, path, sizeof(restart_config));
-    if (from_env && from_env[0] && from_env[0] != '/' && !lc_path_join(path, sizeof(path), cwd, from_env).error &&
+    if (from_env && from_env[0] && from_env[0] != '/' && !LC_FORMAT(path, sizeof(path), cwd, "/", from_env).error &&
         LC_FORMAT(restart_config_env, sizeof(restart_config_env), "LIGHTBOX_CONFIG=", path).error)
         restart_config_env[0] = '\0';
 }
@@ -7332,15 +7342,18 @@ static void cmd_exec(int argc, char **argv) {
 /* ─── cmd_cp (ROADMAP C.1) ──────────────────────────────────────────────── */
 
 /*
- * lightbox cp: a file, a link or a tree between the host and a running box,
- * as a tar archive that I.2's writer writes and I.3's reader unpacks, in a
+ * lightbox cp: a file, a link or a tree between the host and a box, as a
+ * tar archive that I.2's writer writes and I.3's reader unpacks, in a
  * process of its own whose root is the directory it unpacks into. Nothing of
  * the box's is resolved on the host: the box's side of a copy is a process
- * that joins the box as exec does, its cgroup, user and mount namespaces and
- * its root, and finds names there, where a link of the box's leads nowhere
- * but into the box. Into a box what is copied is its root's, with -a its
- * owners'; out of one it is the owner's of the directory it goes into; no
- * setuid or setgid bit goes either way, and no device is made.
+ * that joins a running box as exec does, its cgroup, user and mount
+ * namespaces and its root (C.1), or mounts the root of one that does not
+ * run as start mounts it, in a mount namespace of its own, under the box's
+ * lock, and takes its ids (C.2); it finds names there, where a link of the
+ * box's leads nowhere but into the box. Into a box what is copied is its
+ * root's, with -a its owners'; out of one it is the owner's of the directory
+ * it goes into; no setuid or setgid bit goes either way, and no device is
+ * made.
  */
 struct cp_end {
     bool in_box;
@@ -7488,6 +7501,197 @@ static void cp_join(const char *cg, int target_pid, bool userns) {
         lc_kernel_close_file(userfd);
 }
 
+/*
+ * This process into a box that does not run (ROADMAP C.2), with its root as
+ * start mounts it, in a mount namespace of its own: its snapshot with its
+ * own files over it, or its copy, and for --userns idmapped to its range;
+ * then, for --userns, the root of a user namespace of that range, and the
+ * box's root as its own. Ends the process when it cannot. The mounts go
+ * with the namespace, when the copy has ended.
+ */
+static void cp_enter_stopped(const char *name, const container_config *config) {
+    if (lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+        die("Error: failed to close the copy to other processes");
+    char root[MAX_PATH], at[MAX_PATH];
+    container_root(root, name);
+    str_copy_or_die(at, root, sizeof(at), "the container's root");
+    if (lc_kernel_unshare(CLONE_NEWNS) < 0 || lc_kernel_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0)
+        die("Error: failed to give the copy a mount namespace of its own");
+    if (config->base[0]) {
+        static char overlay[3 * MAX_PATH + 48];
+        char lower[MAX_PATH], work[MAX_PATH];
+        if (!base_rootfs_path(lower, config->base) || !overlay_dirs(name, work, at) ||
+            !overlay_options(overlay, sizeof(overlay), config->base, root, work))
+            die2("Error: the paths of the container's overlay cannot go into its options: ", name);
+        if (config->userns && idmap_in_place(lower, config->uid_start, config->gid_start, false) != 0)
+            lc_kernel_exit(failure_status);
+        if (do_mount("overlay", at, "overlay", MS_NODEV | MS_NOSUID, overlay) != 0)
+            die("Error: failed to mount the container's overlay for the copy");
+    } else if (config->userns && idmap_in_place(root, config->uid_start, config->gid_start, false) != 0) {
+        lc_kernel_exit(failure_status);
+    }
+    lc_sysret rootfd = lc_kernel_open_file(at, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (rootfd < 0)
+        die("Error: failed to open the container's root");
+    if (config->userns) {
+        int ns = userns_fd_with(config->uid_start, config->gid_start);
+        if (ns < 0 || lc_kernel_setns(ns, CLONE_NEWUSER) < 0 || lc_kernel_setgroups(0, NULL) < 0 ||
+            lc_kernel_setgid(0) < 0 || lc_kernel_setuid(0) < 0)
+            die("Error: failed to become the root of the box's user namespace");
+        lc_kernel_close_file(ns);
+    }
+    if (lc_kernel_fchdir((int32_t)rootfd) < 0 || lc_kernel_chroot(".") < 0 || lc_kernel_chdir("/") < 0)
+        die("Error: failed to take the box's root as the copy's");
+    lc_kernel_close_file((int32_t)rootfd);
+}
+
+static bool cp_same_file(const lc_file_info *a, const lc_file_info *b) {
+    return a->inode == b->inode && a->dev_major == b->dev_major && a->dev_minor == b->dev_minor;
+}
+
+/* What start mounts over a box's root, under which a copy of a box that
+ * does not run would reach the box's own files, hidden once it runs: its
+ * volumes, and the filesystems init mounts of its own. */
+struct cp_covered {
+    const char *at;             /* the mount point, in the box */
+    const char *volume;         /* the host's directory of a volume; NULL: init's own */
+};
+#define CP_COVERED_MAX (MAX_VOLS + 6)
+
+static int cp_covered_list(const container_config *config, struct cp_covered out[CP_COVERED_MAX]) {
+    static const char *const init_own[] = { "/dev", "/proc", "/sys", "/tmp", "/run" };
+    int n = 0;
+    for (size_t i = 0; i < sizeof(init_own) / sizeof(init_own[0]); i++)
+        out[n++] = (struct cp_covered){ init_own[i], NULL };
+    if (config->read_only)
+        out[n++] = (struct cp_covered){ "/var/tmp", NULL };
+    for (int i = 0; i < config->nvols && n < CP_COVERED_MAX; i++)
+        out[n++] = (struct cp_covered){ config->vols[i].dst, config->vols[i].src };
+    return n;
+}
+
+/*
+ * Which of them a copy reaches, in the box's root as this process has it:
+ * the entry name in dirfd, where it is a mount point, or dirfd or a
+ * directory above it; links followed where the copy follows them, as init
+ * follows them to a mount point. Its index, or -1.
+ */
+static int cp_covered_reached(const struct cp_covered *list, int n, int32_t dirfd, const char *name, bool follow) {
+    static lc_file_info points[CP_COVERED_MAX];
+    bool there[CP_COVERED_MAX];
+    for (int i = 0; i < n; i++)
+        there[i] = !lc_file_stat_at(AT_FDCWD, list[i].at, 0, &points[i]).error;
+    lc_file_info top, entry;
+    if (lc_file_stat_at(AT_FDCWD, "/", 0, &top).error)
+        return 0;                       /* cannot be told: as if it were */
+    lc_sysret cur = -1;
+    if (name && name[0] && !lc_file_stat_at(dirfd, name, follow ? 0 : AT_SYMLINK_NOFOLLOW, &entry).error) {
+        for (int i = 0; i < n; i++)
+            if (there[i] && cp_same_file(&entry, &points[i]))
+                return i;
+        if (entry.type == LC_DT_DIR)
+            cur = lc_kernel_open_file_at(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW), 0);
+    }
+    if (cur < 0)
+        cur = lc_kernel_open_file_at(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    int found = -1;
+    for (int depth = 0; cur >= 0 && found < 0 && depth < 4096; depth++) {
+        lc_file_info dir;
+        if (lc_file_stat_fd((int32_t)cur, &dir).error)
+            break;
+        for (int i = 0; i < n && found < 0; i++)
+            if (there[i] && cp_same_file(&dir, &points[i]))
+                found = i;
+        if (found >= 0 || cp_same_file(&dir, &top))
+            break;
+        lc_sysret up = lc_kernel_open_file_at((int32_t)cur, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        lc_kernel_close_file((int32_t)cur);
+        cur = up;
+    }
+    if (cur >= 0)
+        lc_kernel_close_file((int32_t)cur);
+    return found;
+}
+
+/* Which of them a path of the box's is at or under, by its words, where
+ * they can be folded: its index, or -1. */
+static int cp_covered_named(const struct cp_covered *list, int n, const char *path) {
+    char normal[MAX_PATH], point[MAX_PATH];
+    if (lc_path_normalize(normal, sizeof(normal), path).error)
+        return -1;                      /* a .., which the box's root resolves: looked at there */
+    size_t len = lc_string_length(normal);
+    for (int i = 0; i < n; i++) {
+        if (lc_path_normalize(point, sizeof(point), list[i].at).error)
+            continue;
+        size_t plen = lc_string_length(point);
+        if (lc_string_starts_with(normal, len, point, plen) && (normal[plen] == '\0' || normal[plen] == '/'))
+            return i;
+    }
+    return -1;
+}
+
+static void cp_say_covered(const struct cp_covered *c) {
+    print_str(STDERR, "Error: the box does not run, and cp would reach ");
+    print_str(STDERR, c->at);
+    if (c->volume) {
+        print_str(STDERR, ", where its volume ");
+        print_str(STDERR, c->volume);
+        print_str(STDERR, " is mounted while it runs:\n"
+                          "copy into or out of that directory on the host, or start the box\n");
+    } else {
+        print_str(STDERR, ", where lightbox mounts a filesystem of the box's own while it\n"
+                          "runs: start the box to copy there\n");
+    }
+}
+
+/* In the box's root, before anything is made or read: where a copy reaches
+ * one of them, it is said, and the process ends. */
+static void cp_refuse_covered(const container_config *config, int32_t dirfd, const char *name, bool follow) {
+    static struct cp_covered list[CP_COVERED_MAX];
+    int n = cp_covered_list(config, list);
+    int at = cp_covered_reached(list, n, dirfd, name, follow);
+    if (at >= 0) {
+        cp_say_covered(&list[at]);
+        lc_kernel_exit(failure_status);
+    }
+}
+
+/*
+ * What a copy of a box that does not run needs before it begins: the box's
+ * lock, for all of the copy, so that no start mounts its root meanwhile; a
+ * box that is whole, and that still does not run; a root that is not
+ * read-only for a copy into it; a path in nothing start mounts over the
+ * root; and a snapshot that is there and an upper layer start would take.
+ * Ends the process otherwise.
+ */
+static void cp_settle_stopped(const char *name, const container_config *config, const char *path, bool into) {
+    container_lock(name);
+    if (is_running(name))
+        die2("Error: the box was started while cp waited for it; run cp again to copy as it runs: ", name);
+    char creating[MAX_PATH], root[MAX_PATH], lower[MAX_PATH];
+    container_creating_path(creating, name);
+    if (lc_file_exists(creating).value)
+        die2("Error: the container was not created completely; remove it and create it again: ", name);
+    if (into && config->read_only)
+        die2("Error: the box's root is read-only (--read-only), as start mounts it: cp copies out of it, "
+             "and not into it: ", name);
+    static struct cp_covered list[CP_COVERED_MAX];
+    int n = cp_covered_list(config, list);
+    int at = cp_covered_named(list, n, path);
+    if (at >= 0) {
+        cp_say_covered(&list[at]);
+        lc_kernel_exit(failure_status);
+    }
+    container_root(root, name);
+    if (!lc_file_is_directory(root).value)
+        die2("Error: container does not exist: ", name);
+    if (config->base[0]) {
+        if (!base_rootfs_path(lower, config->base) || !lc_file_is_directory(lower).value)
+            die2("Error: the base snapshot that the container overlays is not there: ", config->base);
+        require_upper_whole(name, root);
+    }
+}
+
 /* When one side of a copy fails the other does too, the writer at a pipe
  * with no reader and the reader at an archive cut short: the side that
  * failed first says why, and the other says nothing. */
@@ -7581,11 +7785,13 @@ static void cmd_cp(int argc, char **argv) {
         die2("Error: a path in a box is absolute: ", box_end->path);
     const char *name = box_end->box;
     require_root("cp");
-    if (!is_running(name))
-        die2("Error: cp copies into and out of a running box, and this one is not running: ", name);
     static container_config config;
     container_config_load_or_die(name, &config);
-    int pid = get_container_pid(name);
+    /* one that does not run is mounted for the copy, under its lock (C.2) */
+    bool running = is_running(name);
+    if (!running)
+        cp_settle_stopped(name, &config, box_end->path, !src.in_box);
+    int pid = running ? get_container_pid(name) : -1;
 
     /* out of the box: where it goes is the host's, and settled first */
     const char *top = src.name;
@@ -7608,20 +7814,27 @@ static void cmd_cp(int argc, char **argv) {
     uint64_t pipe_signal = sigmask_from_signal(LC_SIGPIPE);
     lc_kernel_set_signal_mask(LC_SIG_BLOCK, &pipe_signal, NULL);
 
+    /* a running box's copy is in a cgroup of an exec's below the box's; one
+     * that does not run has none, and the copy is the command's */
     static char cg[MAX_PATH];
-    exec_cgroup_make(name, cg);
+    if (running)
+        exec_cgroup_make(name, cg);
+    else
+        exec_entry_name(cg);
     exec_via = "cp";
     const char *words[] = { "cp", args[0], args[1], NULL };
     struct exec_request req = { .argv = words };
     if (!exec_audit_start(name, &config, cg, &req, lc_time_monotonic_ms())) {
-        exec_cgroup_end(name, cg, true);
+        if (running)
+            exec_cgroup_end(name, cg, true);
         lc_kernel_exit(failure_status);
     }
 
     lc_sysret helper = lc_kernel_fork();
     if (helper < 0) {
         print_str(STDERR, "Error: cp cannot fork the process that goes into the box\n");
-        exec_cgroup_end(name, cg, true);
+        if (running)
+            exec_cgroup_end(name, cg, true);
         exec_audit_end(failure_status, false);
         lc_kernel_exit(failure_status);
     }
@@ -7629,20 +7842,43 @@ static void cmd_cp(int argc, char **argv) {
         on_failure(NULL);
         lc_kernel_close_file(answer[0]);
         lc_kernel_close_file(verdict[1]);
-        /* nothing of the host's goes into the box but the pipes */
+        /* nothing of the host's goes into the box but the pipes: not the
+         * host's side of the copy, nor the box's lock */
         if (source >= 0)
             lc_kernel_close_file(source);
         if (target >= 0)
             lc_kernel_close_file(target);
-        cp_join(cg, pid, config.userns);
+        const int32_t keep[] = { data[0], data[1], answer[1], verdict[0] };
+        close_all_but(keep, sizeof(keep) / sizeof(keep[0]));
+        if (running)
+            cp_join(cg, pid, config.userns);
+        else
+            cp_enter_stopped(name, &config);
         if (src.in_box) {
-            /* out: the box's side writes */
+            /* out: the box's side writes; where the box does not run, of
+             * nothing start mounts over its root, there or not */
             lc_kernel_close_file(data[0]);
+            if (!running) {
+                lc_sysret above = lc_kernel_open_file(src.dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                if (above >= 0) {
+                    cp_refuse_covered(&config, (int32_t)above, src.contents ? NULL : src.name, false);
+                    lc_kernel_close_file((int32_t)above);
+                }
+            }
             int32_t from = cp_source_dir(&src);
             lc_kernel_exit(from < 0 ? failure_status : cp_write(data[1], from, &src, top, false));
         }
-        /* in: the box's side settles where it goes, says it, and unpacks */
+        /* in: the box's side settles where it goes, says it, and unpacks;
+         * where the box does not run, nowhere start mounts over its root,
+         * before anything is made */
         lc_kernel_close_file(data[1]);
+        if (!running) {
+            lc_sysret above = lc_kernel_open_file(dst.dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+            if (above >= 0) {
+                cp_refuse_covered(&config, (int32_t)above, dst.contents ? NULL : dst.name, true);
+                lc_kernel_close_file((int32_t)above);
+            }
+        }
         lc_file_info at;
         int32_t into = cp_target(&dst, &src, &top, &at);
         char said = into < 0 ? 'E' : top == src.name ? 'S' : 'D';
@@ -7691,7 +7927,8 @@ static void cmd_cp(int argc, char **argv) {
         cp_say_read();
     int code = rc != 0 || helper_code != 0 ? failure_status : 0;
     /* nothing of a copy outlives it */
-    exec_cgroup_end(name, cg, true);
+    if (running)
+        exec_cgroup_end(name, cg, true);
     exec_audit_end(code, false);
     if (code == 0) {
         print_str(STDOUT, "Copied ");
@@ -8182,12 +8419,14 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "         exec exits with the command's status, or 128 plus the signal that ended it; with\n"
         "         125 when lightbox failed, 126 when the command could not be run, 127 when not found\n" },
     { "cp",
-        "  cp     [-a] <host path> <box>:<path>  Copy a file, a link or a directory into a running box,\n"
-        "  cp     [-a] <box>:<path> <host path>  or out of one: into <path> where it is a directory, and\n"
-        "                                else as <path>; <dir>/. copies what is in <dir>. What goes in\n"
-        "                                is the box's root's, with -a its owners'; what comes out is\n"
-        "                                the owner's of the directory it goes into. No setuid or setgid\n"
-        "                                bit and no device either way\n" },
+        "  cp     [-a] <host path> <box>:<path>  Copy a file, a link or a directory into a box, or out\n"
+        "  cp     [-a] <box>:<path> <host path>  of one: into <path> where it is a directory, and else\n"
+        "                                as <path>; <dir>/. copies what is in <dir>. What goes in is\n"
+        "                                the box's root's, with -a its owners'; what comes out is the\n"
+        "                                owner's of the directory it goes into. No setuid or setgid bit\n"
+        "                                and no device either way. A box that does not run has its\n"
+        "                                root mounted for the copy, without its volumes, /tmp, /run,\n"
+        "                                /dev, /proc or /sys\n" },
     { "run",
         "  run    [create options] [exec options] [--] [cmd [args...]]\n"
         "                                Create a box, start it, run a command in it as exec runs it,\n"

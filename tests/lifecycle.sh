@@ -2747,8 +2747,7 @@ t_gpu_none() {
 # is in a directory, with <dir>/., into a directory that is made. Out of it,
 # into a directory of the host's: the directory's owner's, its link a link.
 # A link in the box that names a host path leads nowhere out of the box: a
-# copy onto it replaces it in the box, and one of it is a link. A box that
-# does not run is refused.
+# copy onto it replaces it in the box, and one of it is a link.
 t_cp() {
     local d=$T/cpsrc o=$T/cpout said
     mkdir -p "$d/tree/sub" "$o" && echo one > "$d/file" && chmod 640 "$d/file" && chown 1000:1000 "$d/file" &&
@@ -2786,11 +2785,70 @@ t_cp() {
         { echo "the copies are not in the box, in the place of its links"; return 1; }
     lb cp cpbox:/tmp/shadow "$o" >/dev/null || return 1
     [ -L "$o/shadow" ] && [ "$(readlink "$o/shadow")" = /etc ] || { echo "a link of the box's came out as what it names"; return 1; }
-    # a box that does not run
-    lb stop cpbox >/dev/null || return 1
-    said=$(lb cp "$d/file" cpbox:/tmp 2>&1) && { echo "a copy into a stopped box succeeded"; return 1; }
+}
+
+# lightbox cp (ROADMAP C.2) of a box that does not run, whose root is
+# mounted for the copy as start mounts it, in every mode of the suite. Into a
+# box that never ran: there when it starts, the box root's, and with -a its
+# owner's. Out of a stopped box: what it has, a link as a link. A link of the
+# box's that names a host path leads nowhere out of the box. A path in its
+# volume, or where init mounts a filesystem of its own, is refused, by its
+# name and through a link, with nothing made, in and out; a box of
+# --read-only takes no copy in, and gives one out. The copy holds the box's
+# lock, as start does, and the audit log has it.
+t_cp_stopped() {
+    local d=$T/cpstop o=$T/cpstopout v=$T/vol/cpstop said pw p
+    mkdir -p "$d" "$o" "$v" && echo one > "$d/file" && chmod 640 "$d/file" && chown 1000:1000 "$d/file" &&
+        echo host > "$T/victim2" || return 1
+    box cps --vol "$v:/data" && volume_for cps "$v" || return 1
+    lb cp "$d/file" cps:/ >/dev/null && lb cp -a "$d/file" cps:/named >/dev/null || return 1
+    lb logs --audit cps | python3 -I -c '
+import json, sys
+a, b = [json.loads(l) for l in sys.stdin][:2]
+assert a["event"] == "start" and a["via"] == "cp" and a["argv"] == ["cp", sys.argv[1], "cps:/"], a
+assert b["event"] == "end" and b["status"] == 0 and b["exec_id"] == a["exec_id"], b
+' "$d/file" || { echo "the audit log does not have the copy"; return 1; }
+    start cps || return 1
+    said=$(sh_in cps 'cat /file; stat -c "%a %u:%g" /file /named' | paste -sd' ')
+    echo "copied in while it had not run: $said"
+    [ "$said" = 'one 640 0:0 640 1000:1000' ] || { echo "not what was copied, or not its owners"; return 1; }
+    pw=$(sh_in cps 'cat /etc/passwd') &&
+        sh_in cps "ln -s '$T/victim2' /escape && ln -s '$T' /hostdir && ln -s /data /datalink && echo made > /made" ||
+        return 1
+    lb stop cps >/dev/null || return 1
+    lb cp cps:/made "$o" >/dev/null && lb cp cps:/etc/passwd "$o" >/dev/null && lb cp cps:/escape "$o" >/dev/null ||
+        return 1
+    [ "$(cat "$o/made")" = made ] && [ "$(cat "$o/passwd")" = "$pw" ] && [ -L "$o/escape" ] &&
+        [ "$(readlink "$o/escape")" = "$T/victim2" ] || { echo "what came out is not what the box has"; return 1; }
+    lb cp "$d/file" cps:/escape >/dev/null && lb cp "$d/file" cps:/hostdir >/dev/null || return 1
+    [ "$(cat "$T/victim2")" = host ] && [ ! -e "$T/file" ] || { echo "a copy into a stopped box wrote on the host"; return 1; }
+    for p in /data /data/new /datalink /tmp /run/x /proc; do
+        said=$(lb cp "$d/file" "cps:$p" 2>&1) && { echo "a copy to $p succeeded"; return 1; }
+        case $said in *"the box does not run, and cp would reach"*) ;; *) printf '%s\n' "$said"; return 1 ;; esac
+    done
+    for p in /data /datalink/x; do
+        said=$(lb cp "cps:$p" "$o/fromvol" 2>&1) && { echo "a copy out of $p succeeded"; return 1; }
+        printf '%s\n' "$said"
+        case $said in *"where its volume $v is mounted while it runs"*) ;; *) return 1 ;; esac
+    done
+    [ ! -e "$C/cps/rootfs/data/file" ] && [ ! -e "$C/cps/rootfs/data/new" ] && [ ! -e "$o/fromvol" ] ||
+        { echo "a refused copy made something"; return 1; }
+    # the box's lock: a copy waits for it, as a start does
+    flock -x "$C/cps" sleep 2 &
+    sleep 0.5
+    said=$(lb cp "$d/file" cps:/locked 2>&1) || { printf '%s\n' "$said"; return 1; }
+    wait
+    case $said in *"Waiting for another lightbox command to finish with container 'cps'"*) ;;
+        *) printf '%s\n' "$said"; echo "the copy did not wait for the box's lock"; return 1 ;; esac
+    start cps || return 1
+    [ "$(sh_in cps 'cat /locked /escape /hostdir' | paste -sd' ')" = 'one one one' ] ||
+        { echo "the copies are not in the box, in the place of its links"; return 1; }
+    lb stop cps >/dev/null || return 1
+    box cpro --read-only || return 1
+    said=$(lb cp "$d/file" cpro:/ 2>&1) && { echo "a copy into a box of --read-only succeeded"; return 1; }
     printf '%s\n' "$said"
-    case $said in *"this one is not running: cpbox"*) ;; *) return 1 ;; esac
+    case $said in *"the box's root is read-only (--read-only)"*) ;; *) return 1 ;; esac
+    lb cp cpro:/etc/passwd "$o/ro-passwd" >/dev/null && [ -s "$o/ro-passwd" ] || { echo "nothing came out of it"; return 1; }
 }
 
 # -p of a box (ROADMAP N.1): a port of the host's reaches the box's port
@@ -3105,14 +3163,28 @@ printed by the service" ] || { echo "logs -f showed:"; cat "$OUT/logged.followed
 # it, looked at while it writes and after; logs shows the newest lines, and
 # the file of the monitor's that console.log.1 is made from is gone.
 t_log_is_capped() {
-    local most=0 shown=0 now i
+    local most=0 shown=0 now i began
     box capped --log-size 1M || return 1
     hook capped <<'EOF'
 (yes 'a line of a service that writes and writes' | head -c 1000000000
  echo; echo the last line) &
 EOF
     start capped || return 1
+    began=$(date +%s.%N)
     sizes() { cat "$C/capped/console.log" "$C/capped/console.log.1" 2>/dev/null | wc -c; }
+    # how far it got, and what held it back, where it did not finish
+    capped_state() {
+        local mon p
+        echo "after $(awk -v a="$began" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }') s: the first and the last line logs shows:"
+        lb logs --timestamps capped | sed -n '1p;$p' | cut -c1-80
+        echo "the box's cpu.stat: $(paste -sd' ' "$CG/capped/cpu.stat" 2>/dev/null)"
+        echo "the box's memory.current $(cat "$CG/capped/memory.current" 2>/dev/null), memory.events: $(paste -sd' ' "$CG/capped/memory.events" 2>/dev/null)"
+        mon=$(monitor_of capped)
+        echo "the monitor $mon: $(awk '{ print "state", $3, "utime", $14, "stime", $15 }' "/proc/$mon/stat"), wchan $(cat "/proc/$mon/wchan"), $(grep -E '^(rchar|wchar|syscr|syscw)' "/proc/$mon/io" | paste -sd' ')"
+        for p in $(cat "$CG/capped/cgroup.procs" 2>/dev/null); do
+            echo "  $p $(cat "/proc/$p/comm" 2>/dev/null): $(awk '{ print "state", $3, "utime", $14, "stime", $15 }' "/proc/$p/stat" 2>/dev/null), wchan $(cat "/proc/$p/wchan" 2>/dev/null)"
+        done
+    }
     # logs, while the box writes and its log rotates many times a second,
     # shows the log as it was asked for, and ends: never more than the cap
     for i in $(seq 1 300); do
@@ -3125,7 +3197,8 @@ EOF
         sleep 0.2
     done
     lb logs capped | tail -n 1 | grep -qx 'the last line' ||
-        { echo "the service did not write all of it within 60 s; logs showed at most $shown bytes"; return 1; }
+        { capped_state; echo "the service did not write all of it within 60 s; logs showed at most $shown bytes"; return 1; }
+    echo "1 GB written in $(awk -v a="$began" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }') s, as seen by logs"
     now=$(sizes)
     [ "$now" -le "$most" ] || most=$now
     ls -l "$C/capped"
@@ -5582,6 +5655,7 @@ if [ "$MODE" = inside ]; then
     check "a device that only its group may open: its group is in a box's gid map, held by root and by another user" t_device_group
     check '--gpu on a host without a GPU: the start says so, and leaves nothing' t_gpu_none
     check 'cp copies into a running box and out of it, through the box'"'"'s own root' t_cp
+    check 'cp copies into a box that does not run and out of it, through its root mounted as start mounts it' t_cp_stopped
     check 'a port the box publishes reaches its loopback through a relay of nobody'"'"'s, where it was told to' t_publish
 
     check 'the init hook runs with /tmp and /run mounted'                 t_hook_runs
