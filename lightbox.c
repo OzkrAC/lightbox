@@ -2213,6 +2213,11 @@ struct child_args {
     bool         has6;                      /* --ipv6: eth0 has address6/64 too, and the route through gateway6 */
     uint8_t      address6[16];
     uint8_t      gateway6[16];
+    /* the boxes of its links that have an address, as permanent neighbours,
+     * of IPv6 too with has6 (ROADMAP N.4) */
+    uint32_t     peers[MAX_LINKS];
+    uint8_t      peers6[MAX_LINKS][16];
+    int          npeers;
     int          stop_grace;                /* seconds the container gets to end, unless a stop says otherwise */
     /* The mount namespace start was run in, where start made the root of a
      * --userns box in one of its own: the monitor goes back to it once init
@@ -2753,6 +2758,11 @@ static int open_target_path(int target_pid, const char *suffix) {
  * no duplicate detection, which lightbox's addresses need none of and which
  * would hold an address back for a second.
  *
+ * And of IPv4, for every box: no redirect taken, as of IPv6, so that a box
+ * that it is linked to cannot send its packets another way in the gateway's
+ * name (ROADMAP N.4). The kernel takes a redirect where either the setting of
+ * all or that of the interface is on: both off, eth0's by default's.
+ *
  * The settings are read and written through /proc/sys of whoever asks, so a
  * child joins the namespace and writes them there. 0, or -1.
  */
@@ -2764,6 +2774,9 @@ static int netns_ipv6(int target_pid, bool on) {
     if (child == 0) {
         int fd = open_target_path(target_pid, "/ns/net");
         if (fd < 0 || lc_kernel_setns(fd, CLONE_NEWNET) < 0)
+            lc_kernel_exit(failure_status);
+        if (write_text("/proc/sys/net/ipv4/conf/all/accept_redirects", "0", 0, LC_FILE_WRITE_EXISTING).error ||
+            write_text("/proc/sys/net/ipv4/conf/default/accept_redirects", "0", 0, LC_FILE_WRITE_EXISTING).error)
             lc_kernel_exit(failure_status);
         if (!lc_file_exists("/proc/sys/net/ipv6/conf").value)
             lc_kernel_exit(on ? failure_status : 0);   /* without IPv6 there is nothing to switch off */
@@ -5055,6 +5068,74 @@ static enum await_result await_report(int32_t report_fd, int32_t signal_fd, int 
     }
 }
 
+/*
+ * The host's permanent neighbours of a box that is gone, which its start
+ * pinned on the bridge (ROADMAP N.4): every entry there at its MAC address,
+ * of IPv4 and IPv6, whatever its addresses were then. Left, an entry would
+ * send what the host has for the address to a MAC address that no port has,
+ * which the bridge sends out by every port that floods. 0; or -1, said.
+ */
+static int forget_host_neighbours(const char *name) {
+    char ip[IPV4_TEXT_MAX];
+    uint32_t addr = 0;
+    if (read_container_ip(name, ip, sizeof(ip)) != 0 || !parse_ipv4(ip, &addr))
+        return 0;                   /* of --net none, or never given one */
+    rtnl nl;
+    int rc = rtnl_open(&nl);
+    if (rc == 0) {
+        int bridge = rtnl_link_get(&nl, cfg_global.bridge, NULL, 0);
+        uint8_t mac[MAC_LEN];
+        mac_of(addr, mac);
+        rc = bridge == -LC_ERR_NODEV ? 0 : bridge < 0 ? bridge : rtnl_neigh_forget(&nl, bridge, mac);
+        rtnl_close(&nl);
+    }
+    if (rc == 0)
+        return 0;
+    char digits[16];
+    fmt_int(digits, -rc);
+    print_str(STDERR, "Error: cannot take the container's addresses out of the host's neighbours, ");
+    print_str(STDERR, name);
+    print_str(STDERR, " (errno ");
+    print_str(STDERR, digits);
+    print_str(STDERR, ")\n");
+    return -1;
+}
+
+/*
+ * The bridge's index, the bridge with lightbox's MAC address, the gateway's
+ * (ROADMAP N.4), which it is given where an earlier lightbox made it with
+ * another: under the store's lock, as setup gives it, so that no two starts
+ * both set it, as the kernel forgets the bridge's neighbours each time, the
+ * ones a start has just pinned too. Or minus an errno.
+ */
+static int bridge_with_mac(rtnl *nl, uint32_t gateway) {
+    uint8_t want[MAC_LEN], has[MAC_LEN];
+    mac_of(gateway, want);
+    int bridge = rtnl_link_address(nl, cfg_global.bridge, has);
+    if (bridge < 0 || lc_bytes_compare(has, want, MAC_LEN) == 0)
+        return bridge;
+    bool mine = !store_lock_held();
+    int32_t lock = mine ? store_lock() : -1;
+    bridge = rtnl_link_address(nl, cfg_global.bridge, has);
+    if (bridge >= 0 && lc_bytes_compare(has, want, MAC_LEN) != 0) {
+        int rc = rtnl_link_set_address(nl, bridge, want);
+        if (rc < 0) {
+            bridge = rc;
+        } else {
+            char text[MAC_TEXT_MAX];
+            format_mac(text, want);
+            print_str(STDOUT, "The bridge ");
+            print_str(STDOUT, cfg_global.bridge);
+            print_str(STDOUT, " now has lightbox's MAC address, ");
+            print_str(STDOUT, text);
+            print_str(STDOUT, "\n");
+        }
+    }
+    if (mine)
+        store_unlock(lock);
+    return bridge;
+}
+
 /* What a start that failed leaves behind, removed. Init is gone by now. */
 static void cleanup_start_failure(const char *name, const char *port, bool port_made) {
     /* One this start made goes, whatever its alias: the kernel does not take
@@ -5072,6 +5153,7 @@ static void cleanup_start_failure(const char *name, const char *port, bool port_
     (void)cgroup_destroy(name);     /* it has said so if it could not */
     (void)firewall_remove_links(name);
     (void)firewall_remove_egress(name);
+    (void)forget_host_neighbours(name);
 
     container_forget_pid(name);
     (void)record_container_state(name, "failed\n");
@@ -5108,6 +5190,8 @@ static bool release_container(const char *name) {
             clean = false;
         }
     }
+    if (forget_host_neighbours(name) != 0)
+        clean = false;
     return clean;
 }
 
@@ -5563,7 +5647,7 @@ static void build_container(const struct child_args *ca) {
      * what init may do. */
     if (loopback_up() != 0 ||
         (ca->address && container_interface_up(ca->address, ca->prefix, ca->gateway, ca->has6 ? ca->address6 : NULL,
-                                                ca->gateway6) != 0))
+                                                ca->gateway6, ca->peers, ca->peers6, ca->npeers) != 0))
         lc_kernel_exit(failure_status);
 }
 
@@ -6048,6 +6132,27 @@ static void start_one(const char *name, int hook_wait) {
         address6_of(&net, addr, address6);
         address6_of(&net, net.gateway, gateway6);
     }
+    /* the boxes of its links, by the addresses they have now: one not
+     * created yet, or of --net none, has none, and none is pinned for it */
+    uint32_t peers[MAX_LINKS];
+    uint8_t peers6[MAX_LINKS][16];
+    int npeers = 0;
+    for (int i = 0; networked && i < config.nlinks && npeers < MAX_LINKS; i++) {
+        char peer_ip[IPV4_TEXT_MAX];
+        uint32_t peer = 0;
+        if (streq(config.links[i], name) || read_container_ip(config.links[i], peer_ip, sizeof(peer_ip)) != 0 ||
+            !parse_ipv4(peer_ip, &peer) || address_unusable(&net, peer) != NULL || peer == addr)
+            continue;
+        bool again = false;
+        for (int j = 0; j < npeers && !again; j++)
+            again = peers[j] == peer;
+        if (again)
+            continue;
+        peers[npeers] = peer;
+        if (has6)
+            address6_of(&net, peer, peers6[npeers]);
+        npeers++;
+    }
 
     /* --net outside and proxy are lightbox's firewall rules, which it is not
      * started without */
@@ -6318,6 +6423,9 @@ static void start_one(const char *name, int hook_wait) {
     };
     lc_bytes_copy(ca.address6, address6, sizeof(ca.address6));
     lc_bytes_copy(ca.gateway6, gateway6, sizeof(ca.gateway6));
+    lc_bytes_copy(ca.peers, peers, sizeof(peers[0]) * (size_t)npeers);
+    lc_bytes_copy(ca.peers6, peers6, sizeof(peers6[0]) * (size_t)npeers);
+    ca.npeers = npeers;
     int clone_flags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET |
                       (config.userns ? CLONE_NEWUSER : 0);
 
@@ -6393,11 +6501,16 @@ static void start_one(const char *name, int hook_wait) {
         char alias[64];
         bool cut = false;
         str_append(alias, str_append(alias, 0, "lightbox:", sizeof(alias), &cut), name, sizeof(alias), &cut);
-        int bridge = rtnl_link_get(&nl, cfg_global.bridge, NULL, 0);
+        /* the box's MAC address and the bridge's are lightbox's, so that
+         * the neighbours pinned on either side are known without asking
+         * (ROADMAP N.4) */
+        uint8_t box_mac[MAC_LEN];
+        mac_of(addr, box_mac);
+        int bridge = bridge_with_mac(&nl, net.gateway);
         if (bridge < 0) {
             rc = bridge;
-            failed = "failed to find the bridge (errno ";
-        } else if ((rc = rtnl_veth_add(&nl, port, CONTAINER_IFNAME, child_pid)) < 0) {
+            failed = "failed to find the bridge, or to give it its MAC address (errno ";
+        } else if ((rc = rtnl_veth_add(&nl, port, CONTAINER_IFNAME, child_pid, box_mac)) < 0) {
             failed = "failed to create the container's interface (errno ";
         } else {
             port_made = true;
@@ -6410,8 +6523,18 @@ static void start_one(const char *name, int hook_wait) {
             } else if (!linked && (rc = rtnl_port_isolate(&nl, port)) < 0) {
                 /* isolated ports do not reach each other, whatever the firewall does */
                 failed = "failed to isolate the container's port on the bridge (errno ";
+            } else if ((rc = rtnl_port_pin(&nl, port, box_mac)) < 0) {
+                /* no box takes the bridge's way to another (ROADMAP N.4) */
+                failed = "failed to pin the container's MAC address to its port (errno ";
             } else if ((rc = rtnl_link_up(&nl, port)) < 0) {
                 failed = "failed to bring the container's interface up on the host (errno ";
+            } else {
+                /* and no box the host's (ROADMAP N.4) */
+                uint8_t v4[4] = { (uint8_t)(addr >> 24), (uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr };
+                if ((rc = rtnl_neigh_pin(&nl, bridge, false, v4, box_mac)) == 0 && has6)
+                    rc = rtnl_neigh_pin(&nl, bridge, true, address6, box_mac);
+                if (rc < 0)
+                    failed = "failed to pin the container's addresses as the host's neighbours (errno ";
             }
         }
         rtnl_close(&nl);

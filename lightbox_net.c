@@ -232,6 +232,22 @@ void address6_of(const container_network *net, uint32_t addr, uint8_t out[16]) {
         out[12 + i] = (uint8_t)(host >> (24 - 8 * i));
 }
 
+void mac_of(uint32_t addr, uint8_t out[MAC_LEN]) {
+    out[0] = 0x02;              /* locally administered, and not of a group */
+    out[1] = 0x6c;
+    for (int i = 0; i < 4; i++)
+        out[2 + i] = (uint8_t)(addr >> (24 - 8 * i));
+}
+
+void format_mac(char out[MAC_TEXT_MAX], const uint8_t mac[MAC_LEN]) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < MAC_LEN; i++) {
+        out[3 * i] = hex[mac[i] >> 4];
+        out[3 * i + 1] = hex[mac[i] & 15];
+        out[3 * i + 2] = i + 1 < MAC_LEN ? ':' : '\0';
+    }
+}
+
 static void with_prefix(char out[CIDR_TEXT_MAX], uint32_t addr, int prefix) {
     format_ipv4(out, addr);
     size_t pos = lc_string_length(out);
@@ -2698,12 +2714,16 @@ static void host_network_setup(const container_network *net) {
         int rc = rtnl_open(&nl);
         if (rc < 0)
             die_errno("no netlink socket to make the bridge with", "", rc);
-        int index = rtnl_link_get(&nl, br, NULL, 0);
+        /* its MAC address lightbox's, which a box has as its gateway's
+         * permanent neighbour (ROADMAP N.4) */
+        uint8_t mac[MAC_LEN], has[MAC_LEN];
+        mac_of(net->gateway, mac);
+        int index = rtnl_link_address(&nl, br, has);
         if (index == -LC_ERR_NODEV) {
             print_str(STDOUT, "Creating bridge ");
             print_str(STDOUT, br);
             print_str(STDOUT, "...\n");
-            if ((rc = rtnl_bridge_add(&nl, br)) < 0)
+            if ((rc = rtnl_bridge_add(&nl, br, mac)) < 0)
                 die_errno("cannot make the bridge ", br, rc);
             if ((index = rtnl_link_get(&nl, br, NULL, 0)) < 0)
                 die_errno("cannot find the bridge it made, ", br, index);
@@ -2717,6 +2737,19 @@ static void host_network_setup(const container_network *net) {
             print_str(STDOUT, "Bridge ");
             print_str(STDOUT, br);
             print_str(STDOUT, " already exists, skipping\n");
+            /* asked for only where it is another: the kernel forgets the
+             * bridge's neighbours with it, the boxes' pinned ones too */
+            if (lc_bytes_compare(has, mac, MAC_LEN) != 0) {
+                char text[MAC_TEXT_MAX];
+                format_mac(text, mac);
+                if ((rc = rtnl_link_set_address(&nl, index, mac)) < 0)
+                    die_errno("cannot give its MAC address to the bridge ", br, rc);
+                print_str(STDOUT, "The bridge ");
+                print_str(STDOUT, br);
+                print_str(STDOUT, " now has lightbox's MAC address, ");
+                print_str(STDOUT, text);
+                print_str(STDOUT, "\n");
+            }
         }
         if (net->has6)
             bridge_ipv6_setup(&nl, index, net);

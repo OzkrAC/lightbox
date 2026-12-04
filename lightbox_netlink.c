@@ -242,11 +242,12 @@ static void link_request(struct rtnl_req *r, uint16_t type, uint16_t flags, cons
 }
 
 struct link_found {
-    int     index;
-    char   *alias;
-    size_t  alias_max;
-    char   *name;
-    size_t  name_max;
+    int      index;
+    char    *alias;
+    size_t   alias_max;
+    char    *name;
+    size_t   name_max;
+    uint8_t *mac;           /* its hardware address, of MAC_LEN bytes, when asked for */
 };
 
 static int read_link(uint16_t type, const uint8_t *payload, uint32_t len, void *ctx) {
@@ -261,6 +262,13 @@ static int read_link(uint16_t type, const uint8_t *payload, uint32_t len, void *
         f->alias[0] = '\0';
     if (f->name && !attr_text(attrs, alen, IFLA_IFNAME, f->name, f->name_max))
         return -LC_ERR_INVAL;
+    if (f->mac) {
+        uint32_t mlen = 0;
+        const uint8_t *m = attr_find(attrs, alen, IFLA_ADDRESS, &mlen);
+        if (!m || mlen != MAC_LEN)
+            return -LC_ERR_INVAL;
+        lc_bytes_copy(f->mac, m, MAC_LEN);
+    }
     f->index = ifi.index;
     return 0;
 }
@@ -277,6 +285,27 @@ int rtnl_link_get(rtnl *nl, const char *ifname, char *alias, size_t alias_max) {
     return f.index > 0 ? f.index : -LC_ERR_NODEV;
 }
 
+/* ip link show <ifname>: its index, and its hardware address into mac */
+int rtnl_link_address(rtnl *nl, const char *ifname, uint8_t mac[MAC_LEN]) {
+    struct rtnl_req r;
+    link_request(&r, RTM_GETLINK, 0, ifname, 0, 0);
+    struct link_found f = { .index = 0, .mac = mac };
+    int rc = rtnl_talk(nl, &r, read_link, &f);
+    if (rc < 0)
+        return rc;
+    return f.index > 0 ? f.index : -LC_ERR_NODEV;
+}
+
+/* ip link set dev <index> address <mac>. The kernel forgets the interface's
+ * neighbours with it, permanent ones too, even where the address is the one
+ * it had: asked for only where it is another. */
+int rtnl_link_set_address(rtnl *nl, int index, const uint8_t mac[MAC_LEN]) {
+    struct rtnl_req r;
+    link_request(&r, RTM_NEWLINK, NLM_F_ACK, NULL, index, 0);
+    req_attr(&r, IFLA_ADDRESS, mac, MAC_LEN);
+    return rtnl_talk(nl, &r, NULL, NULL);
+}
+
 int rtnl_link_name(rtnl *nl, int index, char out[IFNAME_TEXT_MAX]) {
     struct rtnl_req r;
     link_request(&r, RTM_GETLINK, 0, NULL, index, 0);
@@ -287,8 +316,9 @@ int rtnl_link_name(rtnl *nl, int index, char out[IFNAME_TEXT_MAX]) {
 
 static const uint16_t CREATE_NEW = NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
 
-/* ip link add <ifname> type veth peer name <peer> netns <pid> */
-int rtnl_veth_add(rtnl *nl, const char *ifname, const char *peer, int peer_pid) {
+/* ip link add <ifname> type veth peer name <peer> address <mac> netns <pid>,
+ * with the peer's address lightbox's where mac is given */
+int rtnl_veth_add(rtnl *nl, const char *ifname, const char *peer, int peer_pid, const uint8_t *peer_mac) {
     struct rtnl_req r;
     link_request(&r, RTM_NEWLINK, CREATE_NEW, ifname, 0, 0);
     req_nest(&r, IFLA_LINKINFO);
@@ -298,6 +328,8 @@ int rtnl_veth_add(rtnl *nl, const char *ifname, const char *peer, int peer_pid) 
     lc_ifinfomsg peer_ifi = { .index = 0 };    /* the peer's own header, then its attributes */
     req_raw(&r, &peer_ifi, sizeof(peer_ifi));
     req_string(&r, IFLA_IFNAME, peer);
+    if (peer_mac)
+        req_attr(&r, IFLA_ADDRESS, peer_mac, MAC_LEN);
     req_u32(&r, IFLA_NET_NS_PID, (uint32_t)peer_pid);
     req_nest_end(&r);
     req_nest_end(&r);
@@ -305,10 +337,14 @@ int rtnl_veth_add(rtnl *nl, const char *ifname, const char *peer, int peer_pid) 
     return rtnl_talk(nl, &r, NULL, NULL);
 }
 
-/* ip link add name <ifname> type bridge */
-int rtnl_bridge_add(rtnl *nl, const char *ifname) {
+/* ip link add name <ifname> address <mac> type bridge: with an address of
+ * its own, which the kernel then keeps, where it would otherwise take the
+ * lowest of its ports' as they come and go */
+int rtnl_bridge_add(rtnl *nl, const char *ifname, const uint8_t *mac) {
     struct rtnl_req r;
     link_request(&r, RTM_NEWLINK, CREATE_NEW, ifname, 0, 0);
+    if (mac)
+        req_attr(&r, IFLA_ADDRESS, mac, MAC_LEN);
     req_nest(&r, IFLA_LINKINFO);
     req_string(&r, IFLA_INFO_KIND, "bridge");
     req_nest_end(&r);
@@ -337,6 +373,138 @@ int rtnl_port_isolate(rtnl *nl, const char *ifname) {
     req_nest_end(&r);
     req_nest_end(&r);
     return rtnl_talk(nl, &r, NULL, NULL);
+}
+
+/* ─── Neighbours, and the bridge's table of addresses ──────────────────── */
+
+/* Of <linux/rtnetlink.h>, <linux/neighbour.h> and <linux/if_link.h>, which
+ * lightc does not have (ROADMAP N.4) */
+#define LB_RTM_NEWNEIGH             28
+#define LB_RTM_DELNEIGH             29
+#define LB_RTM_GETNEIGH             30
+#define LB_NDA_DST                  1       /* the neighbour's address */
+#define LB_NDA_LLADDR               2       /* its hardware address */
+#define LB_NUD_NOARP                0x40    /* of the bridge's table: static, never aged */
+#define LB_NUD_PERMANENT            0x80    /* of a neighbour's: no ARP or NDP changes it */
+#define LB_NTF_MASTER               0x04    /* the bridge's table, which the port's master keeps */
+#define LB_NTF_STICKY               0x40    /* no frame that comes in by another port moves it */
+#define LB_AF_BRIDGE                7
+#define LB_IFLA_BRPORT_LEARNING     8       /* uint8_t: 0 learns no address from what comes in by it */
+#define LB_IFLA_BRPORT_UNICAST_FLOOD 9      /* uint8_t: 0 sends it no frame to an address unknown */
+#define LB_IFLA_BRPORT_LOCKED       39      /* uint8_t: 1 takes in no frame from an address not on it,
+                                             * Linux 5.18; an older kernel passes it over */
+
+typedef struct {
+    uint8_t  family;
+    uint8_t  pad1;
+    uint16_t pad2;
+    int32_t  index;
+    uint16_t state;
+    uint8_t  flags;
+    uint8_t  type;
+} lb_ndmsg;
+
+static const uint16_t REPLACE = NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+
+/*
+ * The port of a box's interface, pinned to its MAC address (ROADMAP N.4):
+ *   bridge fdb replace <mac> dev <ifname> master static sticky
+ *   ip link set <ifname> type bridge_slave learning off flood off locked on
+ * The address is the bridge's for that port, and no frame that comes in by
+ * another moves it; the bridge learns nothing from what comes in by it, so
+ * that what a box sends from another's address takes nothing of the other's;
+ * it sends the port no frame to an address it does not know, which would
+ * otherwise go out by every port; and from Linux 5.18 it takes in by it no
+ * frame from another address.
+ */
+int rtnl_port_pin(rtnl *nl, const char *ifname, const uint8_t mac[MAC_LEN]) {
+    int index = rtnl_link_get(nl, ifname, NULL, 0);
+    if (index < 0)
+        return index;
+    struct rtnl_req r;
+    lb_ndmsg nd = { .family = LB_AF_BRIDGE, .index = index, .state = LB_NUD_NOARP,
+                    .flags = LB_NTF_MASTER | LB_NTF_STICKY };
+    req_begin(&r, LB_RTM_NEWNEIGH, REPLACE, &nd, sizeof(nd));
+    req_attr(&r, LB_NDA_LLADDR, mac, MAC_LEN);
+    int rc = rtnl_talk(nl, &r, NULL, NULL);
+    if (rc < 0)
+        return rc;
+    link_request(&r, RTM_NEWLINK, NLM_F_ACK, ifname, 0, 0);
+    req_nest(&r, IFLA_LINKINFO);
+    req_string(&r, IFLA_INFO_SLAVE_KIND, "bridge");
+    req_nest(&r, IFLA_INFO_SLAVE_DATA);
+    req_u8(&r, LB_IFLA_BRPORT_LEARNING, 0);
+    req_u8(&r, LB_IFLA_BRPORT_UNICAST_FLOOD, 0);
+    req_u8(&r, LB_IFLA_BRPORT_LOCKED, 1);
+    req_nest_end(&r);
+    req_nest_end(&r);
+    return rtnl_talk(nl, &r, NULL, NULL);
+}
+
+/* ip neigh replace <addr> lladdr <mac> nud permanent dev <index>, of IPv4
+ * (4 bytes) or IPv6 (16): an entry that no ARP or NDP changes */
+int rtnl_neigh_pin(rtnl *nl, int index, bool six, const uint8_t *addr, const uint8_t mac[MAC_LEN]) {
+    struct rtnl_req r;
+    lb_ndmsg nd = { .family = six ? LC_AF_INET6 : LC_AF_INET, .index = index, .state = LB_NUD_PERMANENT };
+    req_begin(&r, LB_RTM_NEWNEIGH, REPLACE, &nd, sizeof(nd));
+    req_attr(&r, LB_NDA_DST, addr, six ? 16 : 4);
+    req_attr(&r, LB_NDA_LLADDR, mac, MAC_LEN);
+    return rtnl_talk(nl, &r, NULL, NULL);
+}
+
+#define NEIGH_FORGET_MAX 8
+
+struct neigh_found {
+    int      index;
+    const uint8_t *mac;
+    int      count;
+    uint8_t  family[NEIGH_FORGET_MAX];
+    uint8_t  addr[NEIGH_FORGET_MAX][16];
+};
+
+static int read_neigh(uint16_t type, const uint8_t *payload, uint32_t len, void *ctx) {
+    struct neigh_found *f = ctx;
+    lb_ndmsg nd;
+    if (type != LB_RTM_NEWNEIGH || len < sizeof(nd))
+        return 0;
+    lc_bytes_copy(&nd, payload, sizeof(nd));
+    if (nd.index != f->index || (nd.family != LC_AF_INET && nd.family != LC_AF_INET6) ||
+        f->count == NEIGH_FORGET_MAX)
+        return 0;
+    const uint8_t *attrs = payload + align4(sizeof(nd));
+    uint32_t alen = len - align4(sizeof(nd)), mlen = 0, dlen = 0;
+    const uint8_t *mac = attr_find(attrs, alen, LB_NDA_LLADDR, &mlen);
+    const uint8_t *dst = attr_find(attrs, alen, LB_NDA_DST, &dlen);
+    if (!mac || mlen != MAC_LEN || lc_bytes_compare(mac, f->mac, MAC_LEN) != 0 || !dst ||
+        dlen != (nd.family == LC_AF_INET6 ? 16u : 4u))
+        return 0;
+    f->family[f->count] = nd.family;
+    lc_bytes_copy(f->addr[f->count], dst, dlen);
+    f->count++;
+    return 0;
+}
+
+/* ip neigh del, of every entry on the interface of index whose hardware
+ * address is mac, of IPv4 and of IPv6: what rtnl_neigh_pin put there for a
+ * box, whatever its addresses were. 0, or minus an errno. */
+int rtnl_neigh_forget(rtnl *nl, int index, const uint8_t mac[MAC_LEN]) {
+    struct rtnl_req r;
+    lb_ndmsg all = { .family = 0 };
+    req_begin(&r, LB_RTM_GETNEIGH, NLM_F_DUMP, &all, sizeof(all));
+    struct neigh_found f = { .index = index, .mac = mac };
+    int rc = rtnl_talk(nl, &r, read_neigh, &f);
+    if (rc < 0)
+        return rc;
+    for (int i = 0; i < f.count; i++) {
+        bool six = f.family[i] == LC_AF_INET6;
+        lb_ndmsg nd = { .family = f.family[i], .index = index };
+        req_begin(&r, LB_RTM_DELNEIGH, NLM_F_ACK, &nd, sizeof(nd));
+        req_attr(&r, LB_NDA_DST, f.addr[i], six ? 16 : 4);
+        int del = rtnl_talk(nl, &r, NULL, NULL);
+        if (del < 0 && del != -LC_ERR_NOENT && rc == 0)
+            rc = del;
+    }
+    return rc;
 }
 
 /* ip link set <ifname> up */
@@ -442,13 +610,37 @@ int rtnl_default_route_index(rtnl *nl) {
 /* ─── The container's side ──────────────────────────────────────────────── */
 
 /*
- * What init does in the container's network namespace, where the start put
- * eth0: bring it up, give it its address and route through the bridge, and
- * with addr6 its IPv6 address, a /64, and the route through gateway6. No
- * process enters the namespace from the host for it. 0, or -1 once what
- * failed has been said.
+ * The neighbours a box has from its start, permanent, so that no ARP or NDP
+ * of another box's changes where its packets go (ROADMAP N.4): the gateway,
+ * the bridge, at its MAC address of lightbox's, and each box of its links,
+ * by its address, of IPv6 too with addr6. 0, or minus an errno.
  */
-int container_interface_up(uint32_t addr, int prefix, uint32_t gateway, const uint8_t *addr6, const uint8_t *gateway6) {
+static int pin_neighbours(rtnl *nl, int index, uint32_t gateway, const uint8_t *addr6, const uint8_t *gateway6,
+                          const uint32_t *peers, const uint8_t (*peers6)[16], int npeers) {
+    uint8_t mac[MAC_LEN], v4[4];
+    for (int i = -1; i < npeers; i++) {
+        uint32_t a = i < 0 ? gateway : peers[i];
+        mac_of(a, mac);
+        for (int b = 0; b < 4; b++)
+            v4[b] = (uint8_t)(a >> (24 - 8 * b));
+        int rc = rtnl_neigh_pin(nl, index, false, v4, mac);
+        if (rc == 0 && addr6)
+            rc = rtnl_neigh_pin(nl, index, true, i < 0 ? gateway6 : peers6[i], mac);
+        if (rc < 0)
+            return rc;
+    }
+    return 0;
+}
+
+/*
+ * What init does in the container's network namespace, where the start put
+ * eth0: pin its neighbours, bring it up, give it its address and route
+ * through the bridge, and with addr6 its IPv6 address, a /64, and the route
+ * through gateway6. No process enters the namespace from the host for it. 0,
+ * or -1 once what failed has been said.
+ */
+int container_interface_up(uint32_t addr, int prefix, uint32_t gateway, const uint8_t *addr6, const uint8_t *gateway6,
+                           const uint32_t *peers, const uint8_t (*peers6)[16], int npeers) {
     rtnl nl;
     const char *step = "cannot open a netlink socket for ";
     int rc = rtnl_open(&nl);
@@ -458,6 +650,8 @@ int container_interface_up(uint32_t addr, int prefix, uint32_t gateway, const ui
         if (index < 0) {
             rc = index;
             step = "cannot find ";
+        } else if ((rc = pin_neighbours(&nl, index, gateway, addr6, gateway6, peers, peers6, npeers)) < 0) {
+            step = "cannot give its permanent neighbours to ";
         } else if ((rc = rtnl_link_up(&nl, CONTAINER_IFNAME)) < 0) {
             step = "cannot bring up ";
         } else if ((rc = rtnl_addr_add(&nl, index, addr, prefix)) < 0) {

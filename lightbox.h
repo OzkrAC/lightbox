@@ -1212,6 +1212,13 @@ void subnet6_text(char out[CIDR6_TEXT_MAX], const container_network *net);
  * /64, and the part of addr that the IPv4 subnet does not name, so that the
  * bridge is ::1 where its IPv4 address ends in 1. */
 void address6_of(const container_network *net, uint32_t addr, uint8_t out[16]);
+/* The MAC address of lightbox's of a box's interface, and of the bridge by
+ * the gateway's address: 02:6c and the four bytes of the IPv4 address, a
+ * locally administered one (ROADMAP N.4). */
+#define MAC_LEN 6
+#define MAC_TEXT_MAX 18
+void mac_of(uint32_t addr, uint8_t out[MAC_LEN]);
+void format_mac(char out[MAC_TEXT_MAX], const uint8_t mac[MAC_LEN]);
 
 /* Four numbers of 0 to 255 with dots between them and nothing else. A number
  * with a zero in front of it is refused. */
@@ -1286,14 +1293,29 @@ typedef struct {
 void rtnl_close(rtnl *nl);
 /* The interface's index; with alias, its alias as well, "" when it has none. */
 [[nodiscard]] int rtnl_link_get(rtnl *nl, const char *ifname, char *alias, size_t alias_max);
+/* The interface's index, and its hardware address into mac. */
+[[nodiscard]] int rtnl_link_address(rtnl *nl, const char *ifname, uint8_t mac[MAC_LEN]);
+[[nodiscard]] int rtnl_link_set_address(rtnl *nl, int index, const uint8_t mac[MAC_LEN]);
 [[nodiscard]] int rtnl_link_name(rtnl *nl, int index, char out[IFNAME_TEXT_MAX]);
-/* A veth pair, its peer made in the network namespace of process peer_pid. */
-[[nodiscard]] int rtnl_veth_add(rtnl *nl, const char *ifname, const char *peer, int peer_pid);
-[[nodiscard]] int rtnl_bridge_add(rtnl *nl, const char *ifname);
+/* A veth pair, its peer made in the network namespace of process peer_pid,
+ * with the hardware address peer_mac where it is not NULL. */
+[[nodiscard]] int rtnl_veth_add(rtnl *nl, const char *ifname, const char *peer, int peer_pid,
+                                const uint8_t *peer_mac);
+/* A bridge, with the hardware address mac where it is not NULL. */
+[[nodiscard]] int rtnl_bridge_add(rtnl *nl, const char *ifname, const uint8_t *mac);
 /* The alias, and then the bridge of that index as the interface's master. */
 [[nodiscard]] int rtnl_link_attach(rtnl *nl, const char *ifname, const char *alias, int master);
 /* A bridge's port that does not reach its other isolated ports. */
 [[nodiscard]] int rtnl_port_isolate(rtnl *nl, const char *ifname);
+/* A bridge's port pinned to a box's MAC address: a static and sticky entry
+ * of it, no learning and no flooding of unknown addresses to it, locked from
+ * Linux 5.18 (ROADMAP N.4). */
+[[nodiscard]] int rtnl_port_pin(rtnl *nl, const char *ifname, const uint8_t mac[MAC_LEN]);
+/* A permanent neighbour of the interface of index: addr of IPv4, or with six
+ * of IPv6, at mac. */
+[[nodiscard]] int rtnl_neigh_pin(rtnl *nl, int index, bool six, const uint8_t *addr, const uint8_t mac[MAC_LEN]);
+/* Every neighbour of the interface of index at mac, taken out. */
+[[nodiscard]] int rtnl_neigh_forget(rtnl *nl, int index, const uint8_t mac[MAC_LEN]);
 [[nodiscard]] int rtnl_link_up(rtnl *nl, const char *ifname);
 [[nodiscard]] int rtnl_link_delete(rtnl *nl, const char *ifname);
 [[nodiscard]] int rtnl_addr_add(rtnl *nl, int index, uint32_t addr, int prefix);
@@ -1303,9 +1325,12 @@ void rtnl_close(rtnl *nl);
 /* The index of the interface of the main table's default route, 0 for none. */
 [[nodiscard]] int rtnl_default_route_index(rtnl *nl);
 /* Init, in the container's network namespace: eth0 up, with its address and
- * the default route through the gateway. 0, or -1 once it has said why not. */
+ * the default route through the gateway, and the gateway's and its links'
+ * addresses as permanent neighbours, of IPv6 too with addr6 (ROADMAP N.4).
+ * 0, or -1 once it has said why not. */
 [[nodiscard]] int container_interface_up(uint32_t addr, int prefix, uint32_t gateway, const uint8_t *addr6,
-                                         const uint8_t *gateway6);
+                                         const uint8_t *gateway6, const uint32_t *peers,
+                                         const uint8_t (*peers6)[16], int npeers);
 #define FIREWALL_TEXT_MAX 4096
 /* setup's nftables text: both families and the bridge's (ROADMAP N.3) */
 #define NFT_SETUP_TEXT_MAX 8192

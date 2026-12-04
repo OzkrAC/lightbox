@@ -169,6 +169,10 @@ pid_of()   { cat "$RUN/$1/pid"; }
 # what is on record; a container without a record of its state is stopped
 state_of() { if [ -e "$RUN/$1/state" ]; then cat "$RUN/$1/state"; else echo stopped; fi; }
 addr_of()  { cat "$C/$1/.ip"; }
+# the MAC address of lightbox's of an IPv4 address: a box's, and the
+# bridge's by the gateway's (ROADMAP N.4)
+# shellcheck disable=SC2046  # the address's four numbers, one word each
+mac_of()   { printf '02:6c:%02x:%02x:%02x:%02x\n' $(printf '%s\n' "$1" | tr . ' '); }
 
 next_ip() {
     local last
@@ -354,6 +358,12 @@ nothing_left() { # name
     fi
     if [ -e "$C/$1/.ip" ] && iptables -S LIGHTBOX-LINKS 2>/dev/null | grep -q -- " $(addr_of "$1")/32 -j DROP"; then
         echo "a drop of --net proxy for its address is left in LIGHTBOX-LINKS"; bad=1
+    fi
+    # the host's permanent neighbours of its addresses, at its MAC address,
+    # of IPv4 and IPv6, on whichever bridge (ROADMAP N.4)
+    if [ -e "$C/$1/.ip" ] && ip neigh show nud permanent 2>/dev/null | grep -q " lladdr $(mac_of "$(addr_of "$1")") "; then
+        echo "the host keeps a permanent neighbour at its MAC address: $(ip neigh show nud permanent |
+            grep " lladdr $(mac_of "$(addr_of "$1")") " | paste -sd'|')"; bad=1
     fi
     echo "state: $(state_of "$1")"
     return $bad
@@ -4046,6 +4056,59 @@ t_linked_containers() {
     lb stop linked >/dev/null && nothing_left linked
 }
 
+# ROADMAP N.4: no box takes at the bridge what is another's. A box's eth0
+# has lightbox's MAC address, 02:6c and its IPv4 address, and the bridge the
+# gateway's; the box's port has it as a static and sticky entry, learns
+# nothing, floods it nothing, and is locked where the kernel has that; the
+# host's neighbour of its address is permanent; in the box the gateway's
+# and its link's are permanent, and IPv4 redirects are refused. Two linked
+# boxes still reach each other, and a box the bridge, through locked ports;
+# after a stop the host has no neighbour at the box's MAC address.
+t_box_pinned() {
+    need_nc || return 77
+    command -v bridge >/dev/null 2>&1 || { echo "no bridge of iproute2 to look with"; return 77; }
+    brnf 1 || { echo "br_netfilter is not loaded, and a container with a link does not start without it"; return 77; }
+    local a b c port mac said arp
+    box pinb && box pina --link pinb && box pinc || return 1
+    start pinb && start pina && start pinc || return 1
+    a=$(addr_of pina) b=$(addr_of pinb) c=$(addr_of pinc)
+    port=$(port_of pina) mac=$(mac_of "$a")
+    said=$(ip -o link show dev "$BR")
+    printf '%s\n' "$said" | grep -q " link/ether $(mac_of "$GW") " || { echo "the bridge: $said"; return 1; }
+    said=$(bridge -d link show dev "$port" | tr -s ' \n' ' ')
+    echo "the port: $(printf '%s\n' "$said" | grep -o 'learning [a-z]*\|flood [a-z]*\|isolated [a-z]*\|locked [a-z]*' | paste -sd' ')"
+    for want in 'learning off' 'flood off'; do
+        case $said in *" $want "*) ;; *) echo "the port is not $want"; return 1 ;; esac
+    done
+    case $said in *' locked on '*|*' locked off '*) ;; *) echo "this kernel or bridge tool does not show locked ports" ;; esac
+    case $said in *' locked off '*) echo "the port is not locked"; return 1 ;; esac
+    said=$(bridge fdb show dev "$port" | grep -v ' self \|permanent' | tr -s ' ')
+    echo "its entries: $said"
+    # one, the box's, in whatever order this bridge tool says its flags
+    [ "$(printf '%s\n' "$said" | grep -c .)" = 1 ] || { echo "the port has entries other than the box's"; return 1; }
+    for want in "$mac " ' sticky ' ' static ' " master $BR "; do
+        case " $said " in *"$want"*) ;; *) echo "the port's entry is not '$want'"; return 1 ;; esac
+    done
+    said=$(ip neigh show dev "$BR" | grep "^$a ")
+    echo "the host: $said"
+    printf '%s\n' "$said" | grep -q "^$a lladdr $mac PERMANENT" || { echo "the host's neighbour of $a is not permanent"; return 1; }
+    sh_in pina "$KIT ip link show dev eth0" | grep -q " link/ether $mac " || { echo "eth0 of pina has not $mac"; return 1; }
+    arp=$(sh_in pina 'cat /proc/net/arp')
+    printf '%s\n' "$arp"
+    # 0x6: complete and permanent
+    [ "$(printf '%s\n' "$arp" | awk -v ip="$GW" '$1 == ip { print $3, $4 }')" = "0x6 $(mac_of "$GW")" ] &&
+        [ "$(printf '%s\n' "$arp" | awk -v ip="$b" '$1 == ip { print $3, $4 }')" = "0x6 $(mac_of "$b")" ] ||
+        { echo "pina has not the gateway and its link as permanent neighbours"; return 1; }
+    ! sh_in pinc 'cat /proc/net/arp' | awk '{ print $1 }' | grep -qx "$a" || { echo "pinc has pina, which it is not linked to"; return 1; }
+    said=$(sh_in pina 'cat /proc/sys/net/ipv4/conf/all/accept_redirects /proc/sys/net/ipv4/conf/eth0/accept_redirects' | paste -sd' ')
+    [ "$said" = "0 0" ] || { echo "pina takes IPv4 redirects: $said"; return 1; }
+    reaches pina "$b" && reaches pinb "$a" && reaches pinc "$GW" || { echo "a pinned box does not reach its link or the gateway"; return 1; }
+    ! reaches pinc "$a" || { echo "pinc reached pina, which it is not linked to"; return 1; }
+    lb stop pina >/dev/null && nothing_left pina || return 1
+    [ -z "$(ip neigh show dev "$BR" | grep "^$a ")" ] || { echo "the host keeps a neighbour of $a"; return 1; }
+    [ -n "$c" ]
+}
+
 # A start puts in a container's link rules, and with them the rules of
 # --net outside, the default, with one process, iptables-restore.
 t_link_rules_in_one_process() {
@@ -5295,6 +5358,9 @@ t_ipv6() {
     alt_lb setup >/dev/null 2>&1 && [ "$(xt6)" = "$before" ] || { echo "a second setup changed what the first made"; return 1; }
     LIGHTBOX_CONFIG="$ALT_CONF" box n6nat --net nat --ipv6 && LIGHTBOX_CONFIG="$ALT_CONF" box n6out --ipv6 || return 1
     for n in n6nat n6out; do with_alt_start "$n" >/dev/null || return 1; done
+    # the host's neighbour of its IPv6 address, permanent, as of its IPv4 one (ROADMAP N.4)
+    ip -6 neigh show dev "$BR" | grep -q "^$(six_of n6nat) lladdr $(mac_of "$(addr_of n6nat)") PERMANENT" ||
+        { echo "the host's neighbour of n6nat's IPv6 address is not permanent: $(ip -6 neigh show dev "$BR" | paste -sd'|')"; return 1; }
     answered n6nat "$OUTSIDE6" && answered n6nat "$gw6" ||
         { echo "the box of --net nat and --ipv6 does not reach the stand-in and the host over IPv6"; return 1; }
     answered n6out "$OUTSIDE6" || { echo "the box of --net outside and --ipv6 does not reach the stand-in"; return 1; }
@@ -5990,6 +6056,7 @@ if [ "$MODE" = inside ]; then
     check 'containers cannot reach each other without br_netfilter'      t_isolated_when_not_filtered
     check 'a container with a link is refused where nothing filters bridged traffic' t_link_needs_filtering
     check 'linked containers reach each other, and a third reaches neither' t_linked_containers
+    check 'a box is pinned to its port and its addresses, the host'"'"'s and its own neighbours to theirs' t_box_pinned
     check 'a link to a container created later applies'                  t_link_to_later_container
     check 'a start puts in its link rules with one process'               t_link_rules_in_one_process
     check 'rm of a dead container leaves no firewall rule'                t_rm_leaves_no_rule

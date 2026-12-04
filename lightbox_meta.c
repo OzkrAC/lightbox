@@ -1257,6 +1257,17 @@ void cmd_doctor(int argc, char **argv) {
         doc_setting(d, "bridge_filtering6", bridge_ipv6_traffic_is_filtered()
                     ? "yes" : "no (a box of --ipv6 or with --link will not start; it needs br_netfilter's "
                               "bridge-nf-call-ip6tables)", NULL);
+    /* told, not counted: an older kernel pins a box's port without it
+     * (ROADMAP N.4) */
+    {
+        char release[128];
+        int major, minor;
+        (void)kernel_release(release, sizeof(release));
+        doc_setting(d, "bridge_port_locking", kernel_release_at_least(release, 5, 18, &major, &minor)
+                    ? "yes (a box's port takes in frames from its own MAC address alone)"
+                    : "no (Linux 5.18 locks a port; here a box's frames from another MAC address pass, "
+                      "and the bridge learns nothing from them)", NULL);
+    }
     if (nftables && cfg_global.firewall) {
         /* told, not counted: it is the host's to change */
         static char drops[1024];

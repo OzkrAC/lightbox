@@ -28,13 +28,21 @@
  *                                             remove_own_port: "result <n>"
  *   unit rtnl <request> [args...]             one rtnetlink request, "result <n>" or what it found:
  *                                             index <ifname>; alias <ifname>; name <index>;
- *                                             veth <ifname> <peer> <pid>; bridge <ifname>;
+ *                                             veth <ifname> <peer> <pid> [<address>];
+ *                                             bridge <ifname> [<gateway>], with the MAC address of
+ *                                             lightbox's of that address where it is given;
  *                                             attach <ifname> <alias> <bridge>; isolate <ifname>;
+ *                                             pin <ifname> <address> (rtnl_port_pin);
+ *                                             neigh <ifname> <address> [<address6>] (rtnl_neigh_pin
+ *                                             at the MAC address of <address>);
+ *                                             forget <ifname> <address> (rtnl_neigh_forget);
+ *                                             mac <ifname>; setmac <ifname> <address>;
  *                                             up <ifname>; delete <ifname>;
  *                                             addr <ifname> <address> <prefix>; route <gateway> <ifname>;
  *                                             wan (the default route's interface, or none);
  *                                             inside <address> <prefix> <gateway> [<address6> <gateway6>]
- *                                             (container_interface_up)
+ *                                             [peers <address>...] (container_interface_up, the
+ *                                             peers' IPv6 addresses in address6's /64)
  *   unit chain <text>                         link_chain_ok: ok or refused
  *   unit firewall links <name> [<link>...]    firewall_links_text for a container with those links;
  *                                             links-into-64 gives it 64 bytes to write into
@@ -398,12 +406,25 @@ static uint32_t ipv4_arg(const char *text) {
 /* "unit rtnl <request> [args...]" */
 static int unit_rtnl(int argc, char **argv) {
     const char *op = argv[0];
-    if ((argc == 4 || argc == 6) && streq(op, "inside")) {
+    if (argc >= 4 && streq(op, "inside")) {
+        int at = argc;              /* where "peers" is, if it is */
+        for (int i = 4; i < argc; i++)
+            if (streq(argv[i], "peers")) { at = i; break; }
         uint8_t addr6[16], gw6[16];
-        if (argc == 6 && (!parse_ipv6(argv[4], addr6) || !parse_ipv6(argv[5], gw6)))
-            die("unit: rtnl inside <address> <prefix> <gateway> [<IPv6 address> <IPv6 gateway>]");
+        if ((at != 4 && at != 6) || (at == 6 && (!parse_ipv6(argv[4], addr6) || !parse_ipv6(argv[5], gw6))) ||
+            argc - at - 1 > MAX_LINKS)
+            die("unit: rtnl inside <address> <prefix> <gateway> [<IPv6 address> <IPv6 gateway>] [peers <address>...]");
+        uint32_t peers[MAX_LINKS];
+        uint8_t peers6[MAX_LINKS][16];
+        int npeers = at < argc ? argc - at - 1 : 0;
+        container_network net = { .prefix = number_arg(argv[2]) };
+        lc_bytes_copy(net.prefix6, addr6, 8);
+        for (int i = 0; i < npeers; i++) {
+            peers[i] = ipv4_arg(argv[at + 1 + i]);
+            address6_of(&net, peers[i], peers6[i]);
+        }
         put_result(container_interface_up(ipv4_arg(argv[1]), number_arg(argv[2]), ipv4_arg(argv[3]),
-                                          argc == 6 ? addr6 : NULL, gw6));
+                                          at == 6 ? addr6 : NULL, gw6, peers, peers6, npeers));
         return 0;
     }
     rtnl nl;
@@ -423,10 +444,46 @@ static int unit_rtnl(int argc, char **argv) {
         char name[IFNAME_TEXT_MAX];
         rc = rtnl_link_name(&nl, number_arg(argv[1]), name);
         if (rc == 0) put_line("name ", name);
-    } else if (argc == 4 && streq(op, "veth")) {
-        rc = rtnl_veth_add(&nl, argv[1], argv[2], number_arg(argv[3]));
-    } else if (argc == 2 && streq(op, "bridge")) {
-        rc = rtnl_bridge_add(&nl, argv[1]);
+    } else if ((argc == 4 || argc == 5) && streq(op, "veth")) {
+        uint8_t mac[MAC_LEN];
+        if (argc == 5)
+            mac_of(ipv4_arg(argv[4]), mac);
+        rc = rtnl_veth_add(&nl, argv[1], argv[2], number_arg(argv[3]), argc == 5 ? mac : NULL);
+    } else if ((argc == 2 || argc == 3) && streq(op, "bridge")) {
+        uint8_t mac[MAC_LEN];
+        if (argc == 3)
+            mac_of(ipv4_arg(argv[2]), mac);
+        rc = rtnl_bridge_add(&nl, argv[1], argc == 3 ? mac : NULL);
+    } else if (argc == 3 && streq(op, "pin")) {
+        uint8_t mac[MAC_LEN];
+        mac_of(ipv4_arg(argv[2]), mac);
+        rc = rtnl_port_pin(&nl, argv[1], mac);
+    } else if ((argc == 3 || argc == 4) && streq(op, "neigh")) {
+        uint32_t addr = ipv4_arg(argv[2]);
+        uint8_t mac[MAC_LEN], v4[4] = { (uint8_t)(addr >> 24), (uint8_t)(addr >> 16), (uint8_t)(addr >> 8),
+                                         (uint8_t)addr }, v6[16];
+        mac_of(addr, mac);
+        if (argc == 4 && !parse_ipv6(argv[3], v6))
+            die2("unit: not an IPv6 address: ", argv[3]);
+        int index = rtnl_link_get(&nl, argv[1], NULL, 0);
+        rc = index < 0 ? index : rtnl_neigh_pin(&nl, index, false, v4, mac);
+        if (rc == 0 && argc == 4)
+            rc = rtnl_neigh_pin(&nl, index, true, v6, mac);
+    } else if (argc == 3 && streq(op, "forget")) {
+        uint8_t mac[MAC_LEN];
+        mac_of(ipv4_arg(argv[2]), mac);
+        int index = rtnl_link_get(&nl, argv[1], NULL, 0);
+        rc = index < 0 ? index : rtnl_neigh_forget(&nl, index, mac);
+    } else if (argc == 2 && streq(op, "mac")) {
+        uint8_t mac[MAC_LEN];
+        char text[MAC_TEXT_MAX];
+        rc = rtnl_link_address(&nl, argv[1], mac);
+        if (rc > 0) { format_mac(text, mac); put_line("mac ", text); rc = 0; }
+    } else if (argc == 3 && streq(op, "setmac")) {
+        uint8_t mac[MAC_LEN];
+        mac_of(ipv4_arg(argv[2]), mac);
+        int index = rtnl_link_get(&nl, argv[1], NULL, 0);
+        rc = index < 0 ? index : rtnl_link_set_address(&nl, index, mac);
     } else if (argc == 4 && streq(op, "attach")) {
         int master = rtnl_link_get(&nl, argv[3], NULL, 0);
         rc = master < 0 ? master : rtnl_link_attach(&nl, argv[1], argv[2], master);
@@ -455,7 +512,8 @@ static int unit_rtnl(int argc, char **argv) {
         else if (rc > 0 && (rc = rtnl_link_name(&nl, rc, name)) == 0) put_line("wan ", name);
     } else {
         rtnl_close(&nl);
-        die("unit: rtnl index|alias|name|veth|bridge|attach|isolate|up|delete|addr|route|wan|inside ...");
+        die("unit: rtnl index|alias|name|veth|bridge|attach|isolate|pin|neigh|forget|mac|setmac|up|delete|addr|route|"
+            "wan|inside ...");
     }
     rtnl_close(&nl);
     put_result(rc);

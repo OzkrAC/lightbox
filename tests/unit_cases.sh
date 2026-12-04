@@ -386,7 +386,8 @@ t_paths_are_masked() {
 # ─── netns_disable_ipv6 ─────────────────────────────────────────────────────
 
 # Another network namespace, held by a process. Afterwards it has no IPv6
-# address and gives none to an interface it gets, and this one is as it was.
+# address and gives none to an interface it gets, and takes no redirect of
+# IPv4 (ROADMAP N.4), and this one is as it was.
 t_ipv6_switched_off() {
     [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
     command -v ip >/dev/null 2>&1 && command -v nsenter >/dev/null 2>&1 || { echo "no ip and nsenter to look with"; return 77; }
@@ -408,11 +409,12 @@ t_ipv6_switched_off() {
         all=$(there cat /proc/sys/net/ipv6/conf/all/disable_ipv6)
         default=$(there cat /proc/sys/net/ipv6/conf/default/disable_ipv6)
         still=$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)
+        redirects=$(there cat /proc/sys/net/ipv4/conf/all/accept_redirects /proc/sys/net/ipv4/conf/default/accept_redirects | paste -sd" ")
         kill "$holder"
         echo "addresses there before: $(printf "%s\n" "$before" | grep -c .); $result; after: $(printf "%s\n" "$after" | grep -c .)"
-        echo "there: all=$all default=$default; here: $mine before, $still after"
+        echo "there: all=$all default=$default; here: $mine before, $still after; IPv4 redirects there: $redirects"
         [ -n "$before" ] && [ "$result" = "result 0" ] && [ -z "$after" ] &&
-        [ "$all" = 1 ] && [ "$default" = 1 ] && [ "$still" = "$mine" ]' _ "$UNIT"
+        [ "$all" = 1 ] && [ "$default" = 1 ] && [ "$still" = "$mine" ] && [ "$redirects" = "0 0" ]' _ "$UNIT"
 }
 
 # No process has this number, so there is no namespace to join. start must
@@ -425,7 +427,8 @@ t_ipv6_failure_is_an_error() {
 # The same for a container of --ipv6 (ROADMAP N.3): IPv6 on, and nothing
 # of it that the container's address does not come from. No router
 # advertisement taken, no address made of a prefix, none temporary, no
-# redirect, no solicitation, no duplicate detection; this namespace as it was.
+# redirect, no solicitation, no duplicate detection, and no redirect of IPv4
+# either (ROADMAP N.4); this namespace as it was.
 t_ipv6_set_up() {
     [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
     command -v nsenter >/dev/null 2>&1 || { echo "no nsenter to look with"; return 77; }
@@ -445,11 +448,12 @@ t_ipv6_set_up() {
         result=$("$1" ipv6on "$holder" 2>&1)
         all=$(settings all there)
         default=$(settings default there)
+        redirects=$(there cat /proc/sys/net/ipv4/conf/all/accept_redirects /proc/sys/net/ipv4/conf/default/accept_redirects | paste -sd" ")
         kill "$holder"
         want="accept_ra=0 autoconf=0 accept_redirects=0 router_solicitations=0 accept_dad=0 use_tempaddr=0 disable_ipv6=0 "
         echo "$result; there, all: $all"
-        echo "there, default: $default"
-        [ "$result" = "result 0" ] && [ "$all" = "$want" ] && [ "$default" = "$want" ] &&
+        echo "there, default: $default; IPv4 redirects: $redirects"
+        [ "$result" = "result 0" ] && [ "$all" = "$want" ] && [ "$default" = "$want" ] && [ "$redirects" = "0 0" ] &&
             [ "$(settings all "")" = "$mine" ]' _ "$UNIT"
 }
 
@@ -483,16 +487,17 @@ in_two_namespaces() { # script
 }
 
 # What setup and start ask for, and what init does in the container: the
-# bridge with its address, up; the pair with its peer as eth0 over there; the
-# alias, the bridge as master, the isolated port, up; eth0 up with its address
-# and the default route. Then the container reaches the bridge.
+# bridge with its address, and its MAC address of lightbox's, up; the pair
+# with its peer as eth0 over there; the alias, the bridge as master, the
+# isolated port, up; eth0 up with its address and the default route. Then
+# the container reaches the bridge, whose MAC address init has pinned.
 t_rtnl_makes_what_ip_made() {
     # shellcheck disable=SC2016     # the script is for the shell in the namespaces
     in_two_namespaces '
         bad=0
         step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
-        step bridge lbt0 && step addr lbt0 10.9.0.1 24 && step up lbt0
-        step veth vb-x eth0 "$holder" && step attach vb-x lightbox:x lbt0 && step isolate vb-x && step up vb-x
+        step bridge lbt0 10.9.0.1 && step addr lbt0 10.9.0.1 24 && step up lbt0
+        step veth vb-x eth0 "$holder" 10.9.0.2 && step attach vb-x lightbox:x lbt0 && step isolate vb-x && step up vb-x
         inside=$(there "$U" rtnl inside 10.9.0.2 24 10.9.0.1 2>&1)
         echo "the bridge: $(ip -o -4 addr show dev lbt0 | awk "{ print \$4 }"), $(ip -o link show dev lbt0 | grep -o "state [A-Z]*")"
         echo "the port: $(ip -d link show dev vb-x | grep -o "veth\|master lbt0\|state [A-Z]*\|isolated on\|alias .*" | paste -sd" ")"
@@ -524,9 +529,9 @@ t_rtnl_gives_ipv6() {
     in_two_namespaces '
         bad=0
         step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
-        step bridge lbt0 && step addr lbt0 10.9.0.1 24 && step addr6 lbt0 fd3a:91c2:7e05::1 64 && step up lbt0
+        step bridge lbt0 10.9.0.1 && step addr lbt0 10.9.0.1 24 && step addr6 lbt0 fd3a:91c2:7e05::1 64 && step up lbt0
         on=$("$U" ipv6on "$holder" 2>&1)
-        step veth vb-x eth0 "$holder" && step attach vb-x lightbox:x lbt0 && step up vb-x
+        step veth vb-x eth0 "$holder" 10.9.0.124 && step attach vb-x lightbox:x lbt0 && step up vb-x
         inside=$(there "$U" rtnl inside 10.9.0.124 24 10.9.0.1 fd3a:91c2:7e05::7c fd3a:91c2:7e05::1 2>&1)
         global=$(there ip -o -6 addr show dev eth0 scope global | awk "{ print \$4 }")
         echo "the bridge: $(ip -o -6 addr show dev lbt0 scope global | awk "{ print \$4 }")"
@@ -545,6 +550,64 @@ t_rtnl_gives_ipv6() {
         if command -v ping >/dev/null 2>&1; then
             there ping -6 -c 1 -W 2 fd3a:91c2:7e05::1 >/dev/null 2>&1 || { echo "the container does not reach the bridge over IPv6"; bad=1; }
         fi
+        exit $bad'
+}
+
+# What start and init pin, so that no box takes what is another's at the
+# bridge (ROADMAP N.4): the bridge's MAC address and the box's, lightbox's,
+# 02:6c and the IPv4 address; the port with the box's as a static and sticky
+# entry, no learning, no flooding of unknown addresses, and locked where the
+# kernel has it; the host's neighbour of the box's addresses, permanent; in
+# the box, the gateway's and its links', permanent, and eth0 taking no
+# redirect. A ping each way changes none of it, and forget takes the host's
+# out, of both families, and a second time finds nothing.
+t_rtnl_pins_a_box() {
+    command -v bridge >/dev/null 2>&1 || { echo "no bridge of iproute2 to look with"; return 77; }
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    # shellcheck disable=SC2016     # the script is for the shell in the namespaces
+    in_two_namespaces '
+        bad=0
+        step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
+        step bridge lbt0 10.9.0.1 && step addr lbt0 10.9.0.1 24 && step addr6 lbt0 fd3a:91c2:7e05::1 64 && step up lbt0
+        on=$("$U" ipv6on "$holder" 2>&1)
+        step veth vb-x eth0 "$holder" 10.9.0.2 && step attach vb-x lightbox:x lbt0 && step isolate vb-x &&
+            step pin vb-x 10.9.0.2 && step up vb-x && step neigh lbt0 10.9.0.2 fd3a:91c2:7e05::2
+        inside=$(there "$U" rtnl inside 10.9.0.2 24 10.9.0.1 fd3a:91c2:7e05::2 fd3a:91c2:7e05::1 peers 10.9.0.3 10.9.0.9 2>&1)
+        echo "ipv6on: $on; init: $inside"
+        echo "the bridge: $("$U" rtnl mac lbt0 | head -1)"
+        port=$(bridge -d link show dev vb-x | tr -s " \n" " ")
+        echo "the port: $(echo "$port" | grep -o "learning [a-z]*\|flood [a-z]*\|isolated [a-z]*\|locked [a-z]*" | paste -sd" ")"
+        echo "its entries: $(bridge fdb show dev vb-x | grep -v " self \|permanent" | paste -sd"|")"
+        host() { ip neigh show dev lbt0 | sort | paste -sd"|"; }
+        box() { there ip neigh show dev eth0 | sort | paste -sd"|"; }
+        echo "the host: $(host)"
+        echo "the box: $(box); its MAC address $(there ip -o link show dev eth0 | grep -o "ether [0-9a-f:]*")"
+        "$U" rtnl mac lbt0 | grep -qx "mac 02:6c:0a:09:00:01" || { echo "the bridge has not its MAC address"; bad=1; }
+        for want in "learning off" "flood off" "isolated on"; do
+            echo "$port" | grep -q " $want " || { echo "the port is not $want"; bad=1; }
+        done
+        # Linux 5.18 locks a port; an older kernel passes the setting over
+        if echo "$port" | grep -q " locked "; then
+            echo "$port" | grep -q " locked on " || { echo "the port is not locked"; bad=1; }
+        fi
+        [ "$(bridge fdb show dev vb-x | grep -v " self \|permanent" | tr -s " " | sed "s/ $//")" = "02:6c:0a:09:00:02 sticky master lbt0 static" ] ||
+            { echo "the port has not the box MAC address as its entry, static and sticky"; bad=1; }
+        want_host="10.9.0.2 lladdr 02:6c:0a:09:00:02 PERMANENT |fd3a:91c2:7e05::2 lladdr 02:6c:0a:09:00:02 PERMANENT "
+        want_box="10.9.0.1 lladdr 02:6c:0a:09:00:01 PERMANENT |10.9.0.3 lladdr 02:6c:0a:09:00:03 PERMANENT |10.9.0.9 lladdr 02:6c:0a:09:00:09 PERMANENT |fd3a:91c2:7e05::1 lladdr 02:6c:0a:09:00:01 PERMANENT |fd3a:91c2:7e05::3 lladdr 02:6c:0a:09:00:03 PERMANENT |fd3a:91c2:7e05::9 lladdr 02:6c:0a:09:00:09 PERMANENT "
+        [ "$on" = "result 0" ] && [ "$inside" = "result 0" ] || bad=1
+        [ "$(host)" = "$want_host" ] || { echo "the host has not the box as its permanent neighbour"; bad=1; }
+        [ "$(box)" = "$want_box" ] || { echo "the box has not its permanent neighbours"; bad=1; }
+        there ip -o link show dev eth0 | grep -q "ether 02:6c:0a:09:00:02 " || { echo "eth0 has not its MAC address"; bad=1; }
+        [ "$(there cat /proc/sys/net/ipv4/conf/eth0/accept_redirects)" = 0 ] || { echo "eth0 takes redirects"; bad=1; }
+        if command -v ping >/dev/null 2>&1; then
+            there ping -c 1 -W 2 10.9.0.1 >/dev/null 2>&1 && there ping -6 -c 1 -W 2 fd3a:91c2:7e05::1 >/dev/null 2>&1 ||
+                { echo "the box does not reach the bridge through its locked port"; bad=1; }
+            [ "$(host)" = "$want_host" ] && [ "$(box)" = "$want_box" ] || { echo "the neighbours changed with traffic"; bad=1; }
+        fi
+        step forget lbt0 10.9.0.2
+        [ -z "$(host)" ] || { echo "forget left: $(host)"; bad=1; }
+        step forget lbt0 10.9.0.2
+        step setmac lbt0 10.9.0.1
         exit $bad'
 }
 
@@ -581,6 +644,13 @@ t_rtnl_reads_and_refuses() {
         ip link add lbt-v0 type veth peer name lbt-v1
         expect "result -95" rtnl attach lbt-v0 lightbox:v lbt-v1
         expect "result -95" rtnl isolate lbt-v0
+        expect "result -95" rtnl pin lbt-v0 10.9.0.5
+        expect "result -19" rtnl pin nosuch 10.9.0.5
+        expect "result -19" rtnl neigh nosuch 10.9.0.5
+        expect "result -19" rtnl forget nosuch 10.9.0.5
+        expect "result 0" rtnl forget lbt-v0 10.9.0.5
+        expect "result -19" rtnl mac nosuch
+        expect "result -19" rtnl setmac nosuch 10.9.0.1
         expect "result -19" rtnl up nosuch
         ip route add default via 10.9.0.3 dev lbt0 onlink table 100    # not the main table: not the one
         expect "wan none|result 0" rtnl wan
@@ -2590,11 +2660,14 @@ PYEND
         bad=0
         step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
         ip link set lo up
-        step bridge lbt0; step addr lbt0 10.9.0.1 24; step up lbt0
+        # the bridge, the port and eth0 as setup, start and init make them,
+        # their MAC addresses and neighbours pinned (ROADMAP N.4)
+        step bridge lbt0 10.9.0.1; step addr lbt0 10.9.0.1 24; step up lbt0
         echo 0 > /proc/sys/net/ipv6/conf/lbt0/accept_dad
         step addr6 lbt0 fd3a:91c2:7e05::1 64
         "$U" ipv6on "$box" >/dev/null
-        step veth vb-x eth0 "$box"; step attach vb-x lightbox:x lbt0; step up vb-x
+        step veth vb-x eth0 "$box" 10.9.0.124; step attach vb-x lightbox:x lbt0; step pin vb-x 10.9.0.124; step up vb-x
+        step neigh lbt0 10.9.0.124 fd3a:91c2:7e05::7c
         inbox "$U" rtnl inside 10.9.0.124 24 10.9.0.1 fd3a:91c2:7e05::7c fd3a:91c2:7e05::1 >/dev/null
         ip link add wan0 type veth peer name eth0 netns "$out"
         ip addr add 2001:db8:1::1/64 dev wan0 nodad && ip link set wan0 up
@@ -4035,6 +4108,7 @@ check 'a namespace that cannot be joined is an error'            t_ipv6_failure_
 check 'IPv6 for --ipv6: on, and nothing of it but its address'     t_ipv6_set_up
 check 'rtnetlink makes the bridge, the pair, the port and eth0 as ip made them' t_rtnl_makes_what_ip_made
 check 'rtnetlink gives a box of --ipv6 its IPv6 address and route, and the bridge its own' t_rtnl_gives_ipv6
+check 'rtnetlink pins a box to its port, and its neighbours and the host'"'"'s to their MAC addresses' t_rtnl_pins_a_box
 check 'rtnetlink finds interfaces by name and alias, and answers a refusal with its errno' t_rtnl_reads_and_refuses
 
 check 'init reports ready, then the end of a hook it does not have' t_handshake_without_hook

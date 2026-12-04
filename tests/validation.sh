@@ -1154,14 +1154,22 @@ t_firewall_settings() {
 # firewall_backend and bridge_accept_fwmark, as Docker's firewall-backend and
 # bridge-accept-fwmark: iptables and no mark unless lightbox.conf says
 # otherwise. doctor looks for the firewall tools of the backend in use and not
-# the other's, and a value that is not one is said and not taken.
+# the other's, and a value that is not one is said and not taken. Under
+# either, it says whether a box's port is locked, which Linux 5.18 does
+# (ROADMAP N.4).
 t_firewall_backend_settings() {
-    shown() { printf '%s\n' "$report" | grep -E '^(Warning|that a packet|firewall_backend|bridge_accept_fwmark|bridge_filtering|forward_drops|bin\.(iptables|iptables-restore|nft))'; }
+    shown() { printf '%s\n' "$report" | grep -E '^(Warning|that a packet|firewall_backend|bridge_accept_fwmark|bridge_filtering|bridge_port_locking|forward_drops|bin\.(iptables|iptables-restore|nft))'; }
     has() { printf '%s\n' "$report" | grep -qx -- "$1"; }
     report=$(lb doctor 2>&1); shown
     has 'firewall_backend: iptables' && has 'bridge_accept_fwmark: none' &&
     printf '%s\n' "$report" | grep -q '^bin.iptables-restore: ' && ! printf '%s\n' "$report" | grep -q '^bin.nft: ' ||
         { echo "the built-in values are not Docker's, or doctor looks for nft"; return 1; }
+    major=$(uname -r | cut -d. -f1); minor=$(uname -r | cut -d. -f2 | grep -o '^[0-9]*')
+    if [ "$major" -gt 5 ] || { [ "$major" = 5 ] && [ "$minor" -ge 18 ]; }; then
+        has "bridge_port_locking: yes (a box's port takes in frames from its own MAC address alone)"
+    else
+        printf '%s\n' "$report" | grep -q '^bridge_port_locking: no (Linux 5.18 locks a port; '
+    fi || { echo "doctor does not say whether a box's port is locked"; return 1; }
     cp "$CONF" "$W/conf.good"
     printf 'firewall_backend = nftables\nbridge_accept_fwmark = 0x10/0xf0\n' >> "$CONF"
     report=$(lb doctor 2>&1); shown
