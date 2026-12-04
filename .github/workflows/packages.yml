@@ -90,10 +90,16 @@ jobs:
           echo "the build ID of /usr/bin/lightbox: $id"
           test "${#id}" = 40
           debug=$tmp/symbols/usr/lib/debug/.build-id/${id:0:2}/${id:2}.debug
-          readelf -n "$debug" | grep -q "Build ID: $id"
-          readelf -SW "$debug" | grep -q ' \.debug_info '
-          readelf -sW "$debug" | grep -qE ' FUNC +GLOBAL +DEFAULT +[0-9]+ main$'
-          if readelf -SW "$tmp/package/usr/bin/lightbox" | grep -E ' \.(symtab|debug_info) '; then
+          # into files first: grep -q stops at its first match, and readelf,
+          # with more to write, would then die of SIGPIPE and fail the step
+          readelf -n "$debug" > "$tmp/notes"
+          readelf -SW "$debug" > "$tmp/sections"
+          readelf -sW "$debug" > "$tmp/symtab"
+          readelf -SW "$tmp/package/usr/bin/lightbox" > "$tmp/binary-sections"
+          grep -q "Build ID: $id" "$tmp/notes"
+          grep -q ' \.debug_info ' "$tmp/sections"
+          grep -qE ' FUNC +GLOBAL +DEFAULT +[0-9]+ main$' "$tmp/symtab"
+          if grep -E ' \.(symtab|debug_info) ' "$tmp/binary-sections"; then
             echo "::error title=lightbox-dbgsym (${{ matrix.arch }})::the binary in the .deb still holds symbols"
             exit 1
           fi
