@@ -1,4 +1,7 @@
 #include "lightbox.h"
+#include "lightbox_seccomp.h"
+
+#include <lightc/deflate.h>
 
 /*
  * Images (ROADMAP Track I): a container as an OCI image layout, the directory
@@ -50,7 +53,7 @@
 #define IMAGE_TEXT_MAX  4096    /* a manifest, a configuration or an index that export writes */
 
 struct blob {
-    char     digest[SHA256_HEX + 1];
+    char     digest[LC_SHA256_HEX + 1];
     uint64_t size;
 };
 
@@ -88,17 +91,17 @@ static void made_file(const char *path) {
 static struct {
     bool     there;
     int      nblobs;
-    char     blobs[BEFORE_BLOBS_MAX][SHA256_HEX + 1];
-    char     base[SHA256_HEX + 1];      /* its first layer of two: a snapshot */
+    char     blobs[BEFORE_BLOBS_MAX][LC_SHA256_HEX + 1];
+    char     base[LC_SHA256_HEX + 1];   /* its first layer of two: a snapshot */
     uint64_t base_size;
 } earlier;
 
 static bool blob_was_there(const char *path) {
     size_t len = lc_string_length(path);
-    if (!earlier.there || len < SHA256_HEX)
+    if (!earlier.there || len < LC_SHA256_HEX)
         return false;
     for (int i = 0; i < earlier.nblobs; i++)
-        if (streq(path + len - SHA256_HEX, earlier.blobs[i]))
+        if (streq(path + len - LC_SHA256_HEX, earlier.blobs[i]))
             return true;
     return false;
 }
@@ -192,7 +195,7 @@ static void text_whole(const struct text *t, const char *what) {
 
 static void sync_dir_or_die(const char *path) {
     lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_DIRECTORY, 0);
-    lc_sysret rc = fd < 0 ? fd : lb_sys_fsync((int32_t)fd);
+    lc_sysret rc = fd < 0 ? fd : lc_kernel_sync_file((int32_t)fd);
     if (fd >= 0)
         lc_kernel_close_file((int32_t)fd);
     if (rc < 0)
@@ -200,35 +203,35 @@ static void sync_dir_or_die(const char *path) {
 }
 
 static void blob_path(char out[MAX_PATH], const char *name) {
-    if (!path_join(out, MAX_PATH, made.sha256, name))
+    if (lc_path_join(out, MAX_PATH, made.sha256, name).error)
         die2("Error: the path of the image's directory is too long: ", made.dir);
 }
 
 /* A text as a blob: its digest and its size, and the file of that name */
 static void blob_of_text(const struct text *t, struct blob *blob) {
-    sha256_ctx hash;
-    uint8_t digest[SHA256_BYTES];
+    lc_sha256_context hash;
+    uint8_t digest[LC_SHA256_BYTES];
     char path[MAX_PATH];
-    sha256_init(&hash);
-    sha256_update(&hash, t->bytes, t->len);
-    sha256_final(&hash, digest);
-    sha256_hex(digest, blob->digest);
+    lc_sha256_start(&hash);
+    lc_sha256_add(&hash, t->bytes, t->len);
+    lc_sha256_finish(&hash, digest);
+    lc_sha256_hex(digest, blob->digest);
     blob->size = t->len;
     blob_path(path, blob->digest);
     made_file(path);
-    if (write_file_atomic(path, t->bytes, MODE_PRIVATE_FILE) != 0)
+    if (write_text(path, t->bytes, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error)
         die2("Error: cannot write ", path);
 }
 
 struct layer_sink {
     int32_t    fd;
-    sha256_ctx hash;
+    lc_sha256_context hash;
     uint64_t   bytes;
 };
 
 static int layer_write(void *to, const void *data, size_t len) {
     struct layer_sink *sink = to;
-    sha256_update(&sink->hash, data, len);
+    lc_sha256_add(&sink->hash, data, len);
     sink->bytes += len;
     return lc_kernel_write_all(sink->fd, data, len) < 0 ? -1 : 0;
 }
@@ -247,19 +250,19 @@ static void blob_of_tree(const char *tree, bool upper, uint32_t uid_start, uint3
     static tar_writer w;
     struct layer_sink sink = { 0 };
     char fresh[MAX_PATH], path[MAX_PATH];
-    uint8_t digest[SHA256_BYTES];
+    uint8_t digest[LC_SHA256_BYTES];
 
     lc_sysret dirfd = lc_kernel_open_file(tree, O_RDONLY | O_DIRECTORY, 0);
     if (dirfd < 0)
         die2("Error: cannot read the container's files in ", tree);
     blob_path(fresh, ".layer.new");
-    lc_sysret fd = lc_kernel_open_file(fresh, O_WRONLY | O_CREAT | LB_O_EXCL, MODE_PRIVATE_FILE);
+    lc_sysret fd = lc_kernel_open_file(fresh, O_WRONLY | O_CREAT | O_EXCL, MODE_PRIVATE_FILE);
     if (fd < 0)
         die2("Error: cannot write ", fresh);
     made_file(fresh);
 
     sink.fd = (int32_t)fd;
-    sha256_init(&sink.hash);
+    lc_sha256_start(&sink.hash);
     w = (tar_writer){ .sink = layer_write, .to = &sink, .uid_start = uid_start, .gid_start = gid_start,
                       .overlay = upper };
     if (tar_write_tree(&w, (int32_t)dirfd) != 0) {
@@ -276,18 +279,18 @@ static void blob_of_tree(const char *tree, bool upper, uint32_t uid_start, uint3
         fail_now();
     }
     lc_kernel_close_file((int32_t)dirfd);
-    lc_sysret rc = lb_sys_fsync((int32_t)fd);
+    lc_sysret rc = lc_kernel_sync_file((int32_t)fd);
     lc_kernel_close_file((int32_t)fd);
     if (rc < 0)
         die2("Error: the layer is not known to be on the disk: ", fresh);
 
-    sha256_final(&sink.hash, digest);
-    sha256_hex(digest, blob->digest);
+    lc_sha256_finish(&sink.hash, digest);
+    lc_sha256_hex(digest, blob->digest);
     blob->size = sink.bytes;
     blob_path(path, blob->digest);
     /* the name it is given is the one that is taken away from here on */
     str_copy_or_die(made.files[made.nfiles - 1], path, MAX_PATH, "a layer of the image");
-    if (lb_sys_renameat(AT_FDCWD, fresh, AT_FDCWD, path) < 0) {
+    if (lc_kernel_renameat2(AT_FDCWD, fresh, AT_FDCWD, path, 0) < 0) {
         (void)lc_kernel_unlinkat(AT_FDCWD, fresh, 0);
         die2("Error: cannot give the layer its name: ", path);
     }
@@ -301,22 +304,22 @@ static void blob_of_tree(const char *tree, bool upper, uint32_t uid_start, uint3
 /* Whether a directory is another one or is under it, by what the two are
  * and not by how their paths are written. */
 static bool dir_is_under(const char *dir, const char *above) {
-    struct lb_statx top, at, before = { 0 };
-    if (lb_sys_statx(AT_FDCWD, above, 0, LB_STATX_INO, &top) < 0)
+    lc_file_info top, at, before = { 0 };
+    if (lc_file_stat_at(AT_FDCWD, above, 0, &top).error)
         return false;
-    lc_sysret fd = lc_kernel_open_file(dir, LB_O_PATH | O_DIRECTORY, 0);
+    lc_sysret fd = lc_kernel_open_file(dir, O_PATH | O_DIRECTORY, 0);
     bool under = false;
     for (int up = 0; fd >= 0 && up < TAR_PATH_MAX; up++) {
-        if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_INO, &at) < 0)
+        if (lc_file_stat_fd((int32_t)fd, &at).error)
             break;
-        under = at.stx_ino == top.stx_ino && at.stx_dev_major == top.stx_dev_major &&
-                at.stx_dev_minor == top.stx_dev_minor;
+        under = at.inode == top.inode && at.dev_major == top.dev_major &&
+                at.dev_minor == top.dev_minor;
         /* the root is the one directory that is its own parent */
-        if (under || (up && at.stx_ino == before.stx_ino && at.stx_dev_major == before.stx_dev_major &&
-                      at.stx_dev_minor == before.stx_dev_minor))
+        if (under || (up && at.inode == before.inode && at.dev_major == before.dev_major &&
+                      at.dev_minor == before.dev_minor))
             break;
         before = at;
-        lc_sysret parent = lc_kernel_open_file_at((int32_t)fd, "..", LB_O_PATH | O_DIRECTORY, 0);
+        lc_sysret parent = lc_kernel_open_file_at((int32_t)fd, "..", O_PATH | O_DIRECTORY, 0);
         lc_kernel_close_file((int32_t)fd);
         fd = parent;
     }
@@ -335,7 +338,7 @@ static bool dir_is_under(const char *dir, const char *above) {
  */
 /* The names in a directory, of no more than 64 characters each: how many,
  * or -1 where it has more than max, a longer one, or cannot be read. */
-static int dir_names(const char *path, char names[][SHA256_HEX + 1], int max) {
+static int dir_names(const char *path, char names[][LC_SHA256_HEX + 1], int max) {
     lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
     if (fd < 0)
         return -1;
@@ -353,7 +356,7 @@ static int dir_names(const char *path, char names[][SHA256_HEX + 1], int max) {
             lc_bytes_copy(&reclen, buf + pos + 16, sizeof(reclen));
             const char *entry = buf + pos + 19;
             bool dot = entry[0] == '.' && (entry[1] == '\0' || (entry[1] == '.' && entry[2] == '\0'));
-            if (reclen == 0 || (!dot && (count == max || !str_copy(names[count], entry, SHA256_HEX + 1))))
+            if (reclen == 0 || (!dot && (count == max || !str_copy(names[count], entry, LC_SHA256_HEX + 1))))
                 count = -1;
             else if (!dot)
                 count++;
@@ -364,7 +367,7 @@ static int dir_names(const char *path, char names[][SHA256_HEX + 1], int max) {
     return count;
 }
 
-static bool among(const char *name, char names[][SHA256_HEX + 1], int count) {
+static bool among(const char *name, char names[][LC_SHA256_HEX + 1], int count) {
     for (int i = 0; i < count; i++)
         if (streq(names[i], name))
             return true;
@@ -385,10 +388,10 @@ static void image_dir_before(const char *dir, const generation *gen) {
     static const char not_empty[] = "Error: export writes an image into a directory of its own, and this one is not empty: ";
     static const char not_one[] = "Error: export writes over the image of an export of the container before and over nothing\n"
                                   "else, and this directory holds another image, or more than one: ";
-    static char names[BEFORE_BLOBS_MAX][SHA256_HEX + 1];
+    static char names[BEFORE_BLOBS_MAX][LC_SHA256_HEX + 1];
     static image img;
     char blobs[MAX_PATH], sha256[MAX_PATH];
-    if (!path_join(blobs, sizeof(blobs), dir, "blobs") || !path_join(sha256, sizeof(sha256), blobs, "sha256"))
+    if (lc_path_join(blobs, sizeof(blobs), dir, "blobs").error || lc_path_join(sha256, sizeof(sha256), blobs, "sha256").error)
         die2("Error: the path of the image's directory is too long: ", dir);
     /* the three of an image layout, and the blobs in their one directory */
     if (dir_names(dir, names, BEFORE_BLOBS_MAX) != 3 || !among(OCI_LAYOUT_FILE, names, 3) ||
@@ -433,27 +436,27 @@ static void image_dir_before(const char *dir, const generation *gen) {
 }
 
 static void image_dir_take(const char *dir, const generation *gen) {
-    struct lb_statx st;
+    lc_file_info st;
     lc_sysret fd = lc_kernel_open_file(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
-    if (fd < 0 && lb_sys_statx(AT_FDCWD, dir, AT_SYMLINK_NOFOLLOW, LB_STATX_TYPE, &st) == 0 &&
-        (st.stx_mode & LB_S_IFMT) == LB_S_IFLNK)
+    if (fd < 0 && !lc_file_stat_at(AT_FDCWD, dir, AT_SYMLINK_NOFOLLOW, &st).error &&
+        st.type == LC_DT_LNK)
         die2("Error: export writes an image into a directory, and this is a link: ", dir);
     if (fd < 0)
         die2("Error: export writes an image into a directory, and this is none: ", dir);
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_UID, &st) < 0 || st.stx_uid != (uint32_t)lb_sys_geteuid())
+    if (lc_file_stat_fd((int32_t)fd, &st).error || st.uid != (uint32_t)lc_kernel_geteuid())
         die2("Error: export writes an image into a directory of its caller's own, and this is another user's: ", dir);
     /* empty before its mode is touched, and empty still once nobody else can
      * write in it; or with the image of an export of this container before in
      * it, and nothing else */
-    int empty = dir_is_empty(dir);
-    if (empty < 0)
+    lc_result empty = lc_directory_is_empty(dir);
+    if (empty.error)
         die2("Error: cannot read the directory the image is to be written into: ", dir);
-    if (empty == 0)
+    if (!empty.value)
         image_dir_before(dir, gen);     /* which ends the command where it is none: the directory is as it was */
-    if (lb_sys_fchmod((int32_t)fd, MODE_PRIVATE_DIR) < 0)
+    if (lc_kernel_fchmod((int32_t)fd, MODE_PRIVATE_DIR) < 0)
         die2("Error: cannot make the image's directory its owner's alone: ", dir);
     lc_kernel_close_file((int32_t)fd);
-    if (empty == 1 && dir_is_empty(dir) != 1)
+    if (empty.value && lc_directory_is_empty(dir).value != 1)
         die2("Error: export writes an image into a directory of its own, and this one is not empty: ", dir);
 }
 
@@ -461,7 +464,8 @@ static void image_dir_take(const char *dir, const generation *gen) {
  * inside it that hold the blobs. */
 static void image_dir_make(const char *dir, const generation *gen) {
     str_copy_or_die(made.dir, dir, MAX_PATH, "the image's directory");
-    if (!path_join(made.blobs, MAX_PATH, dir, "blobs") || !path_join(made.sha256, MAX_PATH, made.blobs, "sha256"))
+    if (lc_path_join(made.blobs, MAX_PATH, dir, "blobs").error ||
+        lc_path_join(made.sha256, MAX_PATH, made.blobs, "sha256").error)
         die2("Error: the path of the image's directory is too long: ", dir);
     on_failure(export_undo);
 
@@ -479,7 +483,7 @@ static void image_dir_make(const char *dir, const generation *gen) {
     if (len < sizeof(within)) {
         lc_bytes_copy(within, dir, len);
         within[len] = '\0';
-        if (parent_dir(above, sizeof(above), within) &&
+        if (!lc_path_parent(above, sizeof(above), within).error &&
             (dir_is_under(above, cfg_global.container_dir) || dir_is_under(above, bases)))
             die2("Error: export does not write an image among lightbox's own files: ", dir);
     }
@@ -487,7 +491,7 @@ static void image_dir_make(const char *dir, const generation *gen) {
     lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, dir, MODE_PRIVATE_DIR);
     if (rc == 0) {
         made.made_dir = true;
-    } else if (rc != -LB_EEXIST) {
+    } else if (rc != -LC_ERR_EXIST) {
         die2("Error: cannot make the image's directory, which has to be in one that is there: ", dir);
     } else {
         image_dir_take(dir, gen);
@@ -509,10 +513,10 @@ static void image_dir_make(const char *dir, const generation *gen) {
 
 static void image_file(const char *name, const char *content) {
     char path[MAX_PATH];
-    if (!path_join(path, sizeof(path), made.dir, name))
+    if (lc_path_join(path, sizeof(path), made.dir, name).error)
         die2("Error: the path of the image's directory is too long: ", made.dir);
     made_file(path);
-    if (write_file_atomic(path, content, MODE_PRIVATE_FILE) != 0)
+    if (write_text(path, content, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error)
         die2("Error: cannot write ", path);
 }
 
@@ -543,7 +547,7 @@ void cmd_export(int argc, char **argv) {
     container_lock(name);
     char creating[MAX_PATH];
     container_creating_path(creating, name);
-    if (path_exists(creating))
+    if (lc_file_exists(creating).value)
         die2("Error: the container was not created completely, and is not exported; remove it with rm: ", name);
     if (is_running(name))
         die2("Error: container is running (stop it first): ", name);
@@ -552,9 +556,9 @@ void cmd_export(int argc, char **argv) {
     container_config_load_or_die(name, &cfg);
     char root[MAX_PATH], lower[MAX_PATH] = "";
     container_root(root, name);
-    if (!path_is_directory(root))
+    if (!lc_file_is_directory(root).value)
         die2("Error: the container has no root filesystem to export: ", name);
-    if (cfg.base[0] && (!base_rootfs_path(lower, cfg.base) || !path_is_directory(lower)))
+    if (cfg.base[0] && (!base_rootfs_path(lower, cfg.base) || !lc_file_is_directory(lower).value))
         die2("Error: the base snapshot that the container overlays is not there: ", cfg.base);
 
     /* The generation this export is: the one on record where the container
@@ -565,15 +569,17 @@ void cmd_export(int argc, char **argv) {
     bool of_a_line = generation_read(name, &gen), started_since = generation_changed(name);
     if (!of_a_line) {
         gen = (generation){ .number = 1, .count = 1 };
-        if (!random_hex(gen.lineage, LINEAGE_HEX / 2) || !random_hex(gen.tokens[0], GENERATION_HEX / 2))
+        if (lc_random_hex(gen.lineage, LINEAGE_HEX).error || lc_random_hex(gen.tokens[0], GENERATION_HEX).error)
             die("Error: cannot draw what names the container's line and this generation of it");
+        gen.lineage[LINEAGE_HEX] = gen.tokens[0][GENERATION_HEX] = '\0';
     } else if (started_since) {
         if (gen.count == GENERATIONS_KEPT) {
             lc_bytes_move(gen.tokens[0], gen.tokens[1], sizeof(gen.tokens[0]) * (GENERATIONS_KEPT - 1));
             gen.count--;
         }
-        if (gen.number == INT32_MAX || !random_hex(gen.tokens[gen.count++], GENERATION_HEX / 2))
+        if (gen.number == INT32_MAX || lc_random_hex(gen.tokens[gen.count], GENERATION_HEX).error)
             die("Error: cannot draw what names this generation of the container");
+        gen.tokens[gen.count++][GENERATION_HEX] = '\0';
         gen.number++;
     }
 
@@ -592,7 +598,7 @@ void cmd_export(int argc, char **argv) {
     bool base_there = false;
     if (cfg.base[0]) {
         struct blob *base = &layers[nlayers++];
-        char kept[SHA256_HEX + 1];
+        char kept[LC_SHA256_HEX + 1];
         uint64_t kept_size;
         /* The snapshot as a layer is in the directory from the export before,
          * named by the digest the snapshot keeps and held to it when the
@@ -684,20 +690,21 @@ void cmd_export(int argc, char **argv) {
          * step: until then the directory is the image it was, and a failure
          * leaves it so. Then the blobs that only the image before named go. */
         char index[MAX_PATH], gone[MAX_PATH];
-        if (!path_join(index, sizeof(index), made.dir, OCI_INDEX_FILE) || write_file_atomic(index, t.bytes, MODE_PRIVATE_FILE) != 0)
+        if (lc_path_join(index, sizeof(index), made.dir, OCI_INDEX_FILE).error ||
+            write_text(index, t.bytes, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error)
             die2("Error: cannot write the image's index in ", made.dir);
         on_failure(NULL);
         for (int i = 0; i < earlier.nblobs; i++) {
             bool named = streq(earlier.blobs[i], manifest.digest) || streq(earlier.blobs[i], config.digest);
             for (int l = 0; l < nlayers; l++)
                 named = named || streq(earlier.blobs[i], layers[l].digest);
-            if (!named && path_join(gone, sizeof(gone), made.sha256, earlier.blobs[i]))
+            if (!named && !lc_path_join(gone, sizeof(gone), made.sha256, earlier.blobs[i]).error)
                 (void)lc_kernel_unlinkat(AT_FDCWD, gone, 0);
         }
         sync_dir_or_die(made.sha256);
     }
     char parent[MAX_PATH];
-    if (made.made_dir && parent_dir(parent, sizeof(parent), dir))
+    if (made.made_dir && !lc_path_parent(parent, sizeof(parent), dir).error)
         sync_dir_or_die(parent);
     on_failure(NULL);
 
@@ -759,7 +766,7 @@ static char image_text[JSON_TEXT_MAX + 1];      /* the index, then the manifest,
 /* A text of an image's as it is said to whoever runs the command: not one
  * with control characters in it, which a terminal would obey. */
 static const char *shown(const char *text) {
-    return has_control_chars(text) ? "(a text with control characters)" : text;
+    return lc_string_has_control(text, lc_string_length(text)) ? "(a text with control characters)" : text;
 }
 
 [[noreturn]] static void image_refused(const char *dir, const char *what, const char *detail) {
@@ -837,24 +844,24 @@ static bool hex_digits(const char *text, size_t count) {
 }
 
 /* "sha256:<64 hex digits>": the digits, or false */
-static bool digest_of(const char *text, char digest[SHA256_HEX + 1]) {
+static bool digest_of(const char *text, char digest[LC_SHA256_HEX + 1]) {
     size_t prefix = sizeof(DIGEST_PREFIX) - 1;
-    if (lc_string_length(text) != prefix + SHA256_HEX || lc_bytes_compare(text, DIGEST_PREFIX, prefix) != 0 ||
-        !sha256_hex_ok(text + prefix))
+    if (lc_string_length(text) != prefix + LC_SHA256_HEX || lc_bytes_compare(text, DIGEST_PREFIX, prefix) != 0 ||
+        !lc_sha256_hex_valid(text + prefix, LC_SHA256_HEX))
         return false;
-    lc_bytes_copy(digest, text + prefix, SHA256_HEX + 1);
+    lc_bytes_copy(digest, text + prefix, LC_SHA256_HEX + 1);
     return true;
 }
 
 struct descriptor {
     char     media[MEDIA_TEXT_MAX];
-    char     digest[SHA256_HEX + 1];
+    char     digest[LC_SHA256_HEX + 1];
     uint64_t size;
 };
 
 /* What names a blob: its media type, its digest and its size */
 static void descriptor_at(const char *dir, json_value v, const char *what, struct descriptor *d) {
-    char digest[sizeof(DIGEST_PREFIX) + SHA256_HEX + 1];
+    char digest[sizeof(DIGEST_PREFIX) + LC_SHA256_HEX + 1];
     if (json_kind_of(v) != JSON_OBJECT || !text_at(dir, v, "/mediaType", what, d->media, sizeof(d->media)))
         image_refused(dir, what, " is named without a media type");
     if (!text_at(dir, v, "/digest", what, digest, sizeof(digest)) || !digest_of(digest, d->digest))
@@ -865,11 +872,11 @@ static void descriptor_at(const char *dir, json_value v, const char *what, struc
 
 /* A file of the image's own directory, which is no blob: its text, and its length */
 static size_t image_file_read(const char *dir, int32_t dirfd, const char *name) {
-    struct lb_statx st;
+    lc_file_info st;
     lc_sysret fd = lc_kernel_open_file_at(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
     if (fd < 0)
         image_refused(dir, "it has no ", name);
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE, &st) < 0 || (st.stx_mode & LB_S_IFMT) != LB_S_IFREG)
+    if (lc_file_stat_fd((int32_t)fd, &st).error || st.type != LC_DT_REG)
         image_refused(dir, "it has no file ", name);
     lc_sysret n = lc_kernel_read_all((int32_t)fd, image_text, sizeof(image_text));
     lc_kernel_close_file((int32_t)fd);
@@ -886,34 +893,34 @@ static size_t image_file_read(const char *dir, int32_t dirfd, const char *name) 
  */
 static int32_t blob_held(const char *dir, int32_t blobs, const char *what, const struct descriptor *d, bool text) {
     static uint8_t piece[65536];
-    struct lb_statx st;
-    sha256_ctx hash;
-    uint8_t digest[SHA256_BYTES];
-    char hex[SHA256_HEX + 1];
+    lc_file_info st;
+    lc_sha256_context hash;
+    uint8_t digest[LC_SHA256_BYTES];
+    char hex[LC_SHA256_HEX + 1];
 
     lc_sysret fd = lc_kernel_open_file_at(blobs, d->digest, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
     if (fd < 0)
         image_refused(dir, what, " is not among its blobs");
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE | LB_STATX_SIZE, &st) < 0 ||
-        (st.stx_mode & LB_S_IFMT) != LB_S_IFREG)
+    if (lc_file_stat_fd((int32_t)fd, &st).error ||
+        st.type != LC_DT_REG)
         image_refused(dir, what, " is no regular file");
-    if (st.stx_size != d->size)
+    if (st.size != d->size)
         image_refused(dir, what, " has another size than it is named with");
     if (text && d->size > JSON_TEXT_MAX)
         image_refused(dir, what, " is longer than is read");
 
-    sha256_init(&hash);
+    lc_sha256_start(&hash);
     uint64_t left = d->size;
     while (left) {
         size_t want = left < sizeof(piece) ? (size_t)left : sizeof(piece);
         lc_sysret n = lc_kernel_read_retry((int32_t)fd, text ? (void *)(image_text + (d->size - left)) : (void *)piece, want);
         if (n <= 0)
             image_refused(dir, what, " cannot be read to its end");
-        sha256_update(&hash, text ? (const void *)(image_text + (d->size - left)) : (const void *)piece, (size_t)n);
+        lc_sha256_add(&hash, text ? (const void *)(image_text + (d->size - left)) : (const void *)piece, (size_t)n);
         left -= (uint64_t)n;
     }
-    sha256_final(&hash, digest);
-    sha256_hex(digest, hex);
+    lc_sha256_finish(&hash, digest);
+    lc_sha256_hex(digest, hex);
     if (!streq(hex, d->digest))
         image_refused(dir, what, " is not what it is named by: its bytes have another SHA-256");
     if (text) {
@@ -950,7 +957,7 @@ static void annotations_read(const char *dir, json_value manifest, image *img) {
     /* its generation: a line, a number and the tokens, or none of the three */
     static generation gen;
     char lineage[LINEAGE_HEX + 1] = "", number[16] = "", history[GENERATION_HISTORY_MAX] = "";
-    int64_t generation_number = 0;
+    int generation_number = 0;
     gen = (generation){ 0 };
     size_t prefix = sizeof(ANNOTATION) - 1;
     json_item item;
@@ -966,7 +973,7 @@ static void annotations_read(const char *dir, json_value manifest, image *img) {
             continue;
         const char *key = name + prefix;
         bool is_text = json_kind_of(item.value) == JSON_STRING && json_text(item.value, value, sizeof(value)) >= 0 &&
-                       !has_control_chars(value);
+                       !lc_string_has_control(value, lc_string_length(value));
         int64_t ms;
         int quota;
         char *into = NULL;
@@ -990,7 +997,7 @@ static void annotations_read(const char *dir, json_value manifest, image *img) {
         } else if (streq(key, "lineage")) {
             into = lineage, size = sizeof(lineage), ok = is_text && hex_digits(value, LINEAGE_HEX);
         } else if (streq(key, "generation")) {
-            into = number, size = sizeof(number), ok = is_text && parse_number(value, 1, INT32_MAX, &generation_number);
+            into = number, size = sizeof(number), ok = is_text && parse_int_in(value, 1, INT32_MAX, &generation_number);
         } else if (streq(key, "history")) {
             into = history, size = sizeof(history), ok = is_text && generation_history_take(value, &gen);
         }
@@ -1049,7 +1056,7 @@ bool generation_history_take(const char *text, generation *g) {
 static bool generation_path(char out[MAX_PATH], const char *name, const char *file) {
     char cdir[MAX_PATH];
     container_dir_path(cdir, name);
-    return path_join(out, MAX_PATH, cdir, file);
+    return !lc_path_join(out, MAX_PATH, cdir, file).error;
 }
 
 bool generation_read(const char *name, generation *g) {
@@ -1070,14 +1077,13 @@ bool generation_read(const char *name, generation *g) {
     if (*tokens != ' ')
         return false;
     *tokens++ = '\0';
-    int64_t n;
-    if (!hex_digits(text, LINEAGE_HEX) || !parse_number(number, 1, INT32_MAX, &n) || !generation_history_take(tokens, g) ||
-        n < g->count) {
+    lc_result n = lc_parse_int64(number, lc_string_length(number), 1, INT32_MAX);
+    if (!hex_digits(text, LINEAGE_HEX) || n.error || !generation_history_take(tokens, g) || n.value < g->count) {
         *g = (generation){ 0 };
         return false;
     }
     lc_bytes_copy(g->lineage, text, LINEAGE_HEX + 1);
-    g->number = (uint32_t)n;
+    g->number = (uint32_t)n.value;
     return true;
 }
 
@@ -1094,19 +1100,19 @@ int generation_keep(const char *name, const generation *g) {
     str_append(text, pos, "\n", sizeof(text), &cut);
     if (cut || !g->lineage[0] || g->count < 1 || !generation_path(path, name, ".generation"))
         return -1;
-    return write_file_atomic(path, text, MODE_PRIVATE_FILE);
+    return write_text(path, text, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error ? -1 : 0;
 }
 
 void generation_forget(const char *name) {
     char path[MAX_PATH];
-    if (generation_path(path, name, ".generation") && path_exists(path))
-        (void)remove_file_durably(path);
+    if (generation_path(path, name, ".generation") && lc_file_exists(path).value)
+        (void)lc_file_remove_durable(path);
     generation_unchanged(name);
 }
 
 bool generation_changed(const char *name) {
     char path[MAX_PATH];
-    return generation_path(path, name, ".changed") && path_exists(path);
+    return generation_path(path, name, ".changed") && lc_file_exists(path).value;
 }
 
 int generation_started(const char *name) {
@@ -1114,15 +1120,15 @@ int generation_started(const char *name) {
     if (!generation_path(record, name, ".generation") || !generation_path(path, name, ".changed"))
         return -1;
     /* a container of no line has nothing an image could continue */
-    if (!path_exists(record) || path_exists(path))
+    if (!lc_file_exists(record).value || lc_file_exists(path).value)
         return 0;
-    return write_file_atomic(path, "", MODE_PRIVATE_FILE);
+    return write_text(path, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error ? -1 : 0;
 }
 
 void generation_unchanged(const char *name) {
     char path[MAX_PATH];
-    if (generation_path(path, name, ".changed") && path_exists(path))
-        (void)remove_file_durably(path);
+    if (generation_path(path, name, ".changed") && lc_file_exists(path).value)
+        (void)lc_file_remove_durable(path);
 }
 
 /* where among a generation's tokens one is, the newest being 0; -1: nowhere */
@@ -1150,7 +1156,7 @@ bool image_layout_at(const char *dir) {
     static const char *const parts[] = { OCI_LAYOUT_FILE, OCI_INDEX_FILE, "blobs" };
     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
         char path[MAX_PATH];
-        if (!path_join(path, sizeof(path), dir, parts[i]) || !path_exists(path))
+        if (lc_path_join(path, sizeof(path), dir, parts[i]).error || !lc_file_exists(path).value)
             return false;
     }
     return true;
@@ -1261,7 +1267,7 @@ void image_open(const char *dir, image *img) {
         image_refused(dir, "the configuration", " does not name the manifest's layers as they are unpacked");
     int n = 0;
     for (bool more = json_first(ids, &item); more; more = json_next(&item), n++) {
-        char digest[sizeof(DIGEST_PREFIX) + SHA256_HEX + 1];
+        char digest[sizeof(DIGEST_PREFIX) + LC_SHA256_HEX + 1];
         image_layer *layer = &img->layers[n];
         if (json_text(item.value, digest, sizeof(digest)) < 0 || !digest_of(digest, layer->diff_id))
             image_refused(dir, "the configuration", " names a layer by what is no SHA-256");
@@ -1296,39 +1302,153 @@ static int64_t layer_read(void *from, void *data, size_t len) {
 }
 
 /*
- * The host's gzip, given a layer's blob to read and a pipe to write what it
- * unpacks into: its process, or less than 0. It has those two and the
- * command's standard error, and runs as sandbox_host_tool leaves it, as it
- * reads what somebody else wrote. *out is the pipe's other end.
+ * The inflater (ROADMAP L.3). A compressed layer is bytes somebody else
+ * wrote, which the host's gzip read before L.3, as nobody, with no
+ * capability, a network of its own and a filter of the forty-odd calls a
+ * program of a C library makes. The inflater is held to less: it closes
+ * every descriptor but the blob and its two pipes, and puts itself in
+ * seccomp's strict mode, in which read, write, exit and rt_sigreturn are its
+ * calls, and any other ends it with SIGKILL, for good. lightc's decoder makes
+ * no call and allocates nothing, and its state and buffers are this file's,
+ * so it needs no other.
+ *
+ * A fault of the decoder's that bytes of a layer could reach then has the
+ * blob to read and two pipes to write into, and nothing else: no file to
+ * open, no process to signal or trace, no memory to map, no network. Its
+ * ids, root's, and its capabilities let it make no call that it may not
+ * make, so they are left as they are. What it writes is read by the process
+ * that unpacks, as a layer that is not compressed is, and held all the same
+ * to the digest the configuration names.
  */
-static lc_sysret gzip_start(int32_t blob, int32_t *out) {
-    static const char *const argv[] = { "gzip", "-dc", NULL };
-    int32_t pipe[2];
-    if (lc_kernel_create_pipe(pipe, O_CLOEXEC) < 0)
-        return -1;
-    lc_sysret pid = lc_kernel_fork();
-    if (pid < 0) {
-        lc_kernel_close_file(pipe[0]);
-        lc_kernel_close_file(pipe[1]);
-        return pid;
+static lc_inflate_state inflate_state;
+static uint8_t inflate_in[65536], inflate_out[65536];
+
+/* The blob unpacked into data, from where the blob stands: how it went. */
+static image_inflated inflate_all(int32_t blob, int32_t data) {
+    lc_inflate_start(&inflate_state, LC_INFLATE_GZIP);
+    size_t have = 0, at = 0;
+    bool last = false;
+    for (;;) {
+        if (at == have && !last) {
+            lc_sysret n = lc_kernel_read_retry(blob, inflate_in, sizeof(inflate_in));
+            if (n < 0)
+                return (image_inflated){ INFLATE_UNREAD, (int32_t)-n, inflate_state.input_total };
+            have = (size_t)n;
+            at = 0;
+            last = n == 0;
+        }
+        size_t consumed = 0, produced = 0;
+        lc_result step = lc_inflate_step(&inflate_state, inflate_in + at, have - at, last, inflate_out,
+                                         sizeof(inflate_out), &consumed, &produced);
+        at += consumed;
+        if (produced > 0) {
+            lc_sysret n = lc_kernel_write_all(data, inflate_out, produced);
+            if (n != (lc_sysret)produced)
+                return (image_inflated){ INFLATE_UNWRITTEN, n < 0 ? (int32_t)-n : 0, inflate_state.input_total };
+        }
+        /* a stream that the blob ends before is wrong where the blob ends */
+        if (step.error)
+            return (image_inflated){
+                last && inflate_state.error_offset == inflate_state.input_total ? INFLATE_CUT : INFLATE_WRONG,
+                step.error, inflate_state.error_offset };
+        if (step.value == LC_INFLATE_DONE)
+            return (image_inflated){ INFLATE_OK, 0, inflate_state.input_total };
     }
+}
+
+/* The inflater's process: confined before it reads a byte, then at work;
+ * then it says how it went and ends, by exit, as strict mode has it. */
+static _Noreturn void inflate_and_end(int32_t blob, int32_t data, int32_t say) {
+    image_inflated how = { INFLATE_CONFINE, 0, 0 };
+    if (close_all_fds_but(blob, data, say) == 0 &&
+        lc_kernel_prctl(PR_SET_SECCOMP, LB_SECCOMP_MODE_STRICT, 0, 0, 0) == 0)
+        how = inflate_all(blob, data);
+    lb_sys_exit_thread(lc_kernel_write_all(say, &how, sizeof(how)) == (lc_sysret)sizeof(how) ? 0 : 1);
+}
+
+int image_inflate_start(int32_t blob, image_inflater *inflater) {
+    int32_t data[2], said[2];
+    if (lc_kernel_create_pipe(data, O_CLOEXEC) < 0)
+        return -1;
+    if (lc_kernel_create_pipe(said, O_CLOEXEC) < 0) {
+        lc_kernel_close_file(data[0]);
+        lc_kernel_close_file(data[1]);
+        return -1;
+    }
+    lc_sysret pid = lc_kernel_fork();
     if (pid == 0) {
+        /* as the host's gzip had them: no signal blocked, and nothing of the
+         * parent's to clean up */
         uint64_t no_signals = 0;
         lc_kernel_set_signal_mask(LC_SIG_SETMASK, &no_signals, NULL);
         on_failure(NULL);
-        if (lc_kernel_duplicate_fd(blob, STDIN, 0) < 0 || lc_kernel_duplicate_fd(pipe[1], STDOUT, 0) < 0 ||
-            lb_sys_close_range(STDERR + 1, ~0u, 0) < 0)
-            die("Error: cannot give gzip the layer and a pipe, and nothing else");
-        const char *gzip = tool_path_gzip();
-        sandbox_host_tool(gzip);
-        lc_sysret failed = exec_program(gzip, argv, TOOL_ENV);
-        (void)failed;
-        print_str(STDERR, "Error: cannot run gzip to unpack a layer that is compressed\n");
-        lc_kernel_exit(127);
+        inflate_and_end(blob, data[1], said[1]);
     }
-    lc_kernel_close_file(pipe[1]);
-    *out = pipe[0];
-    return pid;
+    lc_kernel_close_file(data[1]);
+    lc_kernel_close_file(said[1]);
+    if (pid < 0) {
+        lc_kernel_close_file(data[0]);
+        lc_kernel_close_file(said[0]);
+        return -1;
+    }
+    *inflater = (image_inflater){ (int32_t)pid, data[0], said[0] };
+    return 0;
+}
+
+image_inflated image_inflate_end(image_inflater *inflater) {
+    image_inflated how = { 0 };
+    lc_wait_status status;
+    lc_sysret got = lc_kernel_read_all(inflater->said, &how, sizeof(how));
+    lc_kernel_close_file(inflater->said);
+    bool waited = wait_child(inflater->pid, &status) == 0;
+    int32_t signal = waited && status.state == LC_CHILD_KILLED ? status.signal : 0;
+    /* the reader stopped, and closed its end, before it had all */
+    if (signal == LC_SIGPIPE)
+        return (image_inflated){ INFLATE_UNWRITTEN, LC_ERR_PIPE, 0 };
+    /* what came back is not taken on trust */
+    if (!waited || lc_wait_status_exit_code(&status) != 0 || got != (lc_sysret)sizeof(how) ||
+        how.failure >= INFLATE_FAILURES ||
+        how.failure == INFLATE_ENDED)
+        return (image_inflated){ INFLATE_ENDED, signal, 0 };
+    return how;
+}
+
+void image_inflate_say(const image_inflated *how) {
+    char number[24];
+    switch (how->failure) {
+    case INFLATE_OK:
+        print_str(STDERR, "its gzip stream was unpacked whole");
+        break;
+    case INFLATE_WRONG:
+        u64_text(number, how->at);
+        print_str(STDERR, "it is not gzip, or its gzip stream is wrong, at offset ");
+        print_str(STDERR, number);
+        break;
+    case INFLATE_CUT:
+        u64_text(number, how->at);
+        print_str(STDERR, "its blob ends at offset ");
+        print_str(STDERR, number);
+        print_str(STDERR, ", before its gzip stream does");
+        break;
+    case INFLATE_UNREAD:
+        print_str(STDERR, "its blob could not be read: ");
+        print_str(STDERR, lc_error_name(how->error));
+        break;
+    case INFLATE_UNWRITTEN:
+        print_str(STDERR, "what its gzip stream unpacks to was not all read");
+        break;
+    case INFLATE_CONFINE:
+        print_str(STDERR, "the process that unpacks its gzip stream could not be held to what that needs");
+        break;
+    default:
+        print_str(STDERR, "the process that unpacks its gzip stream ended without a result");
+        if (how->error > 0) {
+            u64_text(number, (uint64_t)how->error);
+            print_str(STDERR, ", by signal ");
+            print_str(STDERR, number);
+        }
+        break;
+    }
 }
 
 int image_unpack(const image *img, int first, int count, const char *dir, tar_into into, uint32_t uid_start,
@@ -1342,9 +1462,8 @@ int image_unpack(const image *img, int first, int count, const char *dir, tar_in
     int rc = 0;
     for (int i = first; rc == 0 && i < first + count && i < img->nlayers; i++) {
         const image_layer *layer = &img->layers[i];
-        char number[24], hex[SHA256_HEX + 1];
-        int32_t source = layer->fd, status = 0;
-        lc_sysret gzip = 0;
+        char number[24], hex[LC_SHA256_HEX + 1];
+        image_inflater inflater = { -1, -1, -1 };
         u64_text(number, (uint64_t)i + 1);
         if (lc_kernel_seek_position(layer->fd, 0, 0) != 0) {
             print_str(STDERR, "Error: cannot read layer ");
@@ -1353,25 +1472,35 @@ int image_unpack(const image *img, int first, int count, const char *dir, tar_in
             rc = -1;
             break;
         }
-        if (layer->gzip && (gzip = gzip_start(layer->fd, &source)) < 0) {
-            print_str(STDERR, "Error: cannot start gzip to unpack layer ");
+        if (layer->gzip && image_inflate_start(layer->fd, &inflater) != 0) {
+            print_str(STDERR, "Error: cannot start to unpack layer ");
             print_str(STDERR, number);
-            lc_print_char(STDERR, '\n');
+            print_str(STDERR, " of the image, which is compressed\n");
             rc = -1;
             break;
         }
 
+        int32_t source = layer->gzip ? inflater.data : layer->fd;
         r = (tar_reader){ .source = layer_read, .from = &source, .source_fd = source, .uid_start = uid_start, .gid_start = gid_start,
                           .into = into };
         int unpacked = tar_read_tree(&r, (int32_t)dirfd);
-        bool gzip_failed = false;
+        image_inflated inflated = { INFLATE_OK, 0, 0 };
         if (layer->gzip) {
-            /* closed first: a gzip that still writes then ends, and does not wait for a reader */
-            lc_kernel_close_file(source);
-            gzip_failed = wait_child((int32_t)gzip, &status) < 0 || exit_code_from_status(status) != 0;
+            /* closed first: an inflater that still writes then ends, and does not wait for a reader */
+            lc_kernel_close_file(inflater.data);
+            inflated = image_inflate_end(&inflater);
         }
-        sha256_hex(r.digest, hex);
-        if (unpacked != 0) {
+        lc_sha256_hex(r.digest, hex);
+        /* a stream that is wrong is why the reader failed, where it did, and
+         * one that was not all read is because the reader failed */
+        if (inflated.failure != INFLATE_OK && (unpacked == 0 || inflated.failure != INFLATE_UNWRITTEN)) {
+            print_str(STDERR, "Error: layer ");
+            print_str(STDERR, number);
+            print_str(STDERR, " of the image cannot be unpacked: ");
+            image_inflate_say(&inflated);
+            lc_print_char(STDERR, '\n');
+            rc = -1;
+        } else if (unpacked != 0) {
             print_str(STDERR, "Error: layer ");
             print_str(STDERR, number);
             print_str(STDERR, " of the image cannot be unpacked");
@@ -1382,11 +1511,6 @@ int image_unpack(const image *img, int first, int count, const char *dir, tar_in
             print_str(STDERR, ": ");
             print_str(STDERR, r.failure ? r.failure : "it could not be read");
             lc_print_char(STDERR, '\n');
-            rc = -1;
-        } else if (gzip_failed) {
-            print_str(STDERR, "Error: gzip did not unpack layer ");
-            print_str(STDERR, number);
-            print_str(STDERR, " of the image to its end\n");
             rc = -1;
         } else if (!streq(hex, layer->diff_id)) {
             print_str(STDERR, "Error: layer ");
@@ -1423,8 +1547,8 @@ void image_notes(const image *img, const image_unpacked *unpacked) {
 
 /*
  * A compressed layer that is not unpacked, as its snapshot is here: held all
- * the same to the digest its configuration names, through the host's gzip,
- * and nothing written (the maintainer's word of 2026-11-23). What a snapshot
+ * the same to the digest its configuration names, through the inflater, and
+ * nothing written (the maintainer's word of 2026-11-23). What a snapshot
  * has was held to that digest when it was made, so that no byte of a blob
  * that is another tree could reach a container; but an image that is not what
  * it says would be taken on a machine that has the layer and refused on one
@@ -1436,30 +1560,37 @@ static int layers_held(const image *img, int count) {
         const image_layer *layer = &img->layers[i];
         if (!layer->gzip)
             continue;   /* its blob is the layer, held to that digest when it was read */
-        char number[24], hex[SHA256_HEX + 1];
-        uint8_t digest[SHA256_BYTES];
-        int32_t out = -1, status = 0;
-        sha256_ctx hash;
+        char number[24], hex[LC_SHA256_HEX + 1];
+        uint8_t digest[LC_SHA256_BYTES];
+        image_inflater inflater;
+        lc_sha256_context hash;
         u64_text(number, (uint64_t)i + 1);
-        lc_sysret gzip = lc_kernel_seek_position(layer->fd, 0, 0) == 0 ? gzip_start(layer->fd, &out) : -1;
-        if (gzip < 0) {
-            print_str(STDERR, "Error: cannot start gzip to hold layer ");
+        if (lc_kernel_seek_position(layer->fd, 0, 0) != 0 || image_inflate_start(layer->fd, &inflater) != 0) {
+            print_str(STDERR, "Error: cannot start to unpack layer ");
             print_str(STDERR, number);
-            print_str(STDERR, " to its digest\n");
+            print_str(STDERR, " of the image, to hold it to its digest\n");
             return -1;
         }
-        sha256_init(&hash);
+        lc_sha256_start(&hash);
         lc_sysret n;
-        while ((n = lc_kernel_read_retry(out, piece, sizeof(piece))) > 0)
-            sha256_update(&hash, piece, (size_t)n);
-        lc_kernel_close_file(out);
-        bool gzip_failed = wait_child((int32_t)gzip, &status) < 0 || exit_code_from_status(status) != 0;
-        sha256_final(&hash, digest);
-        sha256_hex(digest, hex);
-        if (n < 0 || gzip_failed) {
-            print_str(STDERR, "Error: gzip did not unpack layer ");
+        while ((n = lc_kernel_read_retry(inflater.data, piece, sizeof(piece))) > 0)
+            lc_sha256_add(&hash, piece, (size_t)n);
+        lc_kernel_close_file(inflater.data);
+        image_inflated inflated = image_inflate_end(&inflater);
+        lc_sha256_finish(&hash, digest);
+        lc_sha256_hex(digest, hex);
+        if (n < 0) {
+            print_str(STDERR, "Error: what layer ");
             print_str(STDERR, number);
-            print_str(STDERR, " of the image to its end\n");
+            print_str(STDERR, " of the image unpacks to could not be read\n");
+            return -1;
+        }
+        if (inflated.failure != INFLATE_OK) {
+            print_str(STDERR, "Error: layer ");
+            print_str(STDERR, number);
+            print_str(STDERR, " of the image cannot be unpacked: ");
+            image_inflate_say(&inflated);
+            lc_print_char(STDERR, '\n');
             return -1;
         }
         if (!streq(hex, layer->diff_id)) {
@@ -1480,7 +1611,7 @@ int image_base(const image *img, int count, char id[BASE_ID_TEXT], bool *took, i
         return layers_held(img, count);
 
     /* its source line is no path: what it was unpacked from */
-    char source[sizeof(DIGEST_PREFIX) + SHA256_HEX + 32], fresh[MAX_PATH], rootfs[MAX_PATH];
+    char source[sizeof(DIGEST_PREFIX) + LC_SHA256_HEX + 32], fresh[MAX_PATH], rootfs[MAX_PATH];
     bool cut = false;
     size_t pos = str_append(source, 0, DIGEST_PREFIX, sizeof(source), &cut);
     pos = str_append(source, pos, img->layers[0].diff_id, sizeof(source), &cut);
@@ -1488,7 +1619,7 @@ int image_base(const image *img, int count, char id[BASE_ID_TEXT], bool *took, i
         (void)str_append(source, pos, " and the layers over it", sizeof(source), &cut);
     if (cut || base_begin(source, id, fresh) != 0)
         return -1;
-    if (!path_join(rootfs, sizeof(rootfs), fresh, "rootfs") || lc_kernel_mkdirat(AT_FDCWD, rootfs, 0755) < 0 ||
+    if (lc_path_join(rootfs, sizeof(rootfs), fresh, "rootfs").error || lc_kernel_mkdirat(AT_FDCWD, rootfs, 0755) < 0 ||
         image_unpack(img, 0, count, rootfs, TAR_INTO_TREE, 0, 0, total) != 0 || base_image_keep(fresh, layers) != 0) {
         require_rm_rf(fresh);
         return -1;

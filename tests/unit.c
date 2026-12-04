@@ -28,24 +28,41 @@
  *                                             remove_own_port: "result <n>"
  *   unit rtnl <request> [args...]             one rtnetlink request, "result <n>" or what it found:
  *                                             index <ifname>; alias <ifname>; name <index>;
- *                                             veth <ifname> <peer> <pid>; bridge <ifname>;
+ *                                             veth <ifname> <peer> <pid> [<address>];
+ *                                             bridge <ifname> [<gateway>], with the MAC address of
+ *                                             lightbox's of that address where it is given;
  *                                             attach <ifname> <alias> <bridge>; isolate <ifname>;
+ *                                             pin <ifname> <address> (rtnl_port_pin);
+ *                                             neigh <ifname> <address> [<address6>] (rtnl_neigh_pin
+ *                                             at the MAC address of <address>);
+ *                                             forget <ifname> <address> (rtnl_neigh_forget);
+ *                                             mac <ifname>; setmac <ifname> <address>;
  *                                             up <ifname>; delete <ifname>;
  *                                             addr <ifname> <address> <prefix>; route <gateway> <ifname>;
  *                                             wan (the default route's interface, or none);
- *                                             inside <address> <prefix> <gateway> (container_interface_up)
+ *                                             inside <address> <prefix> <gateway> [<address6> <gateway6>]
+ *                                             [peers <address>...] (container_interface_up, the
+ *                                             peers' IPv6 addresses in address6's /64)
  *   unit chain <text>                         link_chain_ok: ok or refused
  *   unit firewall links <name> [<link>...]    firewall_links_text for a container with those links;
  *                                             links-into-64 gives it 64 bytes to write into
  *   unit firewall setup <subnet> <gw> <bridge> <ip_masq>
  *                                             firewall_setup_text for that network
+ *   unit firewall setup6 <subnet> <gw> <bridge> <ip_masq> <subnet6>
+ *                                             firewall_setup_text6 with that subnet6, into as
+ *                                             much as setup gives it
  *   unit firewall nft-setup <subnet> <gw> <bridge> <ip_masq> [<fwmark>]
  *                                             nft_setup_text, with bridge_accept_fwmark if given
+ *   unit firewall nft-setup6 <subnet> <gw> <bridge> <ip_masq> <subnet6> [<fwmark>]
+ *                                             the same with ipv6 = true and that subnet6
  *   unit firewall nft-record <name> [<link>...]
  *                                             nft_links_record for a container with those links
  *   unit firewall egress <name> <ip> [<dns>...]
  *                                             firewall_egress_text for a container of --net outside
+ *   unit firewall egress6 <name> <ip6>        firewall_egress_text6 for one of --ipv6 at ip6
  *   unit firewall nft-egress <ip> [<dns>...]  nft_egress_record for it
+ *   unit firewall nft-egress6 <subnet6> <ip> [<dns>...]
+ *                                             the same for one of --ipv6, on 10.0.0.0/24 and that subnet6
  *   unit firewall both <name> <ip> <dns> <link>
  *                                             what a start gives iptables-restore for a container
  *                                             of --net outside with that name server and link
@@ -63,23 +80,45 @@
  *                                             given, env, etc, home or none
  *   unit dropping <listing>                   forward_drop_chains of what "nft list chains"
  *                                             printed: how many, and their names
- *   unit status  <wait status>                exit_code_from_status
  *   unit mount   <source> <target> <fstype> <flags> <data>     do_mount
  *   unit mkdirs  <path>                       make_dirs
  *   unit loopback                             loopback_up
  *   unit caps                                 drop_capabilities, then this process's own sets
  *   unit sandbox <program> [args...]          apply_sandbox, then the program in its place
- *   unit tool-sandbox <program> [args...]     sandbox_host_tool, then the program in its place
  *   unit maskproc                             mask_proc_paths
- *   unit noipv6  <pid>                        netns_disable_ipv6
+ *   unit noipv6  <pid>                        netns_ipv6, off
+ *   unit ipv6on  <pid>                        netns_ipv6, on
  *   unit seconds <text>                       parse_seconds
- *   unit number  <text> <min> <max>           parse_number: the number, or "refused"
+ *   unit backoff <policy> failed|exited|expired <ran ms> <restarts>
+ *                                             restart_backoff of a box of that --restart that
+ *                                             ended so, after it ran that long, after that many
+ *                                             restarts in a row: "wait <ms> after <restarts>",
+ *                                             "none" or "given up"; "refused" for a policy that
+ *                                             is none
+ *   unit logrelay <log> <half> <hook> <record> stop|kill-monitor
+ *                                             init_spawn_monitored with init's own life, in a
+ *                                             PID namespace, and a relay to the log, rotated at
+ *                                             half bytes: the log when start would have asked
+ *                                             for it after the hook, whether the log is held,
+ *                                             and then a stop, or the monitor killed and the
+ *                                             log taken over by init; then the stop, and what
+ *                                             the monitor said in the record (ROADMAP M.3)
+ *   unit logsize <text>                       parse_log_size: the bytes, or "refused"
+ *   unit logwrite <file> <half> <piece>...    a log_writer of the file, rotated at half bytes
+ *                                             (0: never), stamped 2026-12-04T22:00:00.123Z,
+ *                                             given each piece, \n in it a newline; a piece
+ *                                             "say:<text>" is log_say's
+ *   unit since   <text> <now ms>              log_since_parse: the stamp, or "refused"
+ *   unit logread <since|-> 0|1 <piece size>   the standard input through a log_filter, in
+ *                                             pieces of that size, with --timestamps or not
+ *   unit number  <text> <min> <max>           lc_parse_int64, as lightbox reads a number:
+ *                                             the number, or "refused"
  *   unit limit   mem|pids|cpu|oom <text>      the check that an option, a setting and a .conf
  *                                             share: "ok", for cpu "quota <n>", for oom
  *                                             "score <n>"; or "refused"
  *   unit text copy   <size> <text>            str_copy into <size> bytes
  *   unit text append <size> <a> <b>           str_append of <b> after <a>
- *   unit text join   <size> <a> <b>           path_join
+ *   unit text join   <size> <a> <b>           lc_path_join, as lightbox joins two paths
  *                                             each: "whole <text>", or "cut <what is there>"
  *   unit config <dir> <name> [nodefaults]     container_config_load of <dir>/<name>/.conf: a line
  *                                             for each value, or "refused: <why>"; nodefaults
@@ -87,8 +126,9 @@
  *   unit config-write <dir> <name> [<field>=<value>...]
  *                                             container_config_save of a configuration with these
  *                                             values put in unchecked, as no command would: mem,
- *                                             pids, cpu, io, link, and src and dst for a volume.
- *                                             "written", or "refused: <why>"
+ *                                             pids, cpu, io, link, src and dst for a volume, swap,
+ *                                             ttl, id, profile, workdir, and restart, a policy or
+ *                                             "broken". "written", or "refused: <why>"
  *   unit streams <file>                       reserve_standard_streams, then the number
  *                                             the next descriptor gets, written to <file>
  *   unit init    <how> confined|open <seconds> <hook script | -> <log file | -> [<grace>]
@@ -96,17 +136,24 @@
  *   unit stop    <pid> <seconds>              ask_init_to_stop, then wait as stop does:
  *                                             "asked" or "gone", then "ended" or "still there"
  *   unit pids    <file>                       each_listed_pid: a line for each, then the count
- *   unit remove  <file>                       remove_file_durably
+ *   unit remove  <file>                       lc_file_remove_durable, as lightbox removes a
+ *                                             record: 0, or -1
  *   unit record  <run_dir> <name> <state>     record_container_state, which makes run_dir and the
  *                                             container's directory in it when they are missing
  *   unit reconcile <container_dir> <run_dir> <name>
  *                                             reconcile, as start, stop and rm call it for a
  *                                             container that ended without a stop: "cleared" or
  *                                             "nothing", then "state <what is on record now>"
- *   unit sha256 <file> [<piece>]              the SHA-256 of a file, given to sha256_update in
+ *   unit sha256 <file> [<piece>]              the SHA-256 of a file, given to lc_sha256_add in
  *                                             pieces of at most that many bytes, 65536 without
  *                                             one: its 64 hex digits
- *   unit sha256-name <text>                   sha256_hex_ok: ok or refused
+ *   unit sha256-name <text>                   lc_sha256_hex_valid: ok or refused
+ *   unit inflate <file>                       the file unpacked by the inflater of a compressed
+ *                                             layer, on standard output; on standard error
+ *                                             "inflater <pid>" once it is started, and at its
+ *                                             end "<how> <offset>" and "said: <what it says>",
+ *                                             how being ok, wrong, cut, unread, unwritten,
+ *                                             confine or ended. Exit 0 for ok, else 1
  *   unit tar <dir> <archive> [overlay] [<uid_start> <gid_start>]
  *                                             tar_write_tree of what is in <dir> into the file
  *                                             <archive>, as an overlay's upper directory with
@@ -174,8 +221,9 @@
  *                                             "file <host> <name>[ bin]" and "link <name> <target>"
  *                                             lines; "none", or "missing <name>" with status 1
  *   unit musl <rootfs>                        root_has_musl: "musl" or "not musl"
- *   unit gidmap <gid_start> [<group>...]      userns_gid_map_text: the gid map of a container of
- *                                             --userns with its devices' groups, or "refused"
+ *   unit gidmap <gid_start> [<group>...]      userns_gid_map: the gid map of a container of
+ *                                             --userns with its devices' groups, a line each
+ *                                             as "<inside> <outside> <count>", or "refused"
  *   unit devgroups <file>                     gid_map_device_groups of a gid_map's text: the gids
  *                                             inside of the devices' groups, a line each
  *   unit cgroup2-root <store> <cgroup_root>   ensure_cgroup2_for_start with the store's lock in
@@ -340,13 +388,12 @@ static void put_line(const char *label, const char *text) {
 
 /* a number of 64 bits on a line of its own: the harness prints ints */
 static void put_int64(int64_t number) {
-    if (number < 0) put("-");
-    uint64_t magnitude = number < 0 ? 0 - (uint64_t)number : (uint64_t)number;
-    char digits[24];
-    int at = (int)sizeof(digits);
-    digits[--at] = '\0';
-    do { digits[--at] = (char)('0' + magnitude % 10); magnitude /= 10; } while (magnitude);
-    put_line("", digits + at);
+    (void)LC_PRINT_LINE(STDOUT, number);
+}
+
+/* a line of an id map, "<inside> <outside> <count>", after label */
+static void put_map_line(const char *label, const lc_id_range *map) {
+    (void)LC_PRINT_LINE(STDOUT, label, map->inside, " ", map->outside, " ", map->count);
 }
 
 static uint32_t ipv4_arg(const char *text) {
@@ -359,8 +406,25 @@ static uint32_t ipv4_arg(const char *text) {
 /* "unit rtnl <request> [args...]" */
 static int unit_rtnl(int argc, char **argv) {
     const char *op = argv[0];
-    if (argc == 4 && streq(op, "inside")) {
-        put_result(container_interface_up(ipv4_arg(argv[1]), number_arg(argv[2]), ipv4_arg(argv[3])));
+    if (argc >= 4 && streq(op, "inside")) {
+        int at = argc;              /* where "peers" is, if it is */
+        for (int i = 4; i < argc; i++)
+            if (streq(argv[i], "peers")) { at = i; break; }
+        uint8_t addr6[16], gw6[16];
+        if ((at != 4 && at != 6) || (at == 6 && (!parse_ipv6(argv[4], addr6) || !parse_ipv6(argv[5], gw6))) ||
+            argc - at - 1 > MAX_LINKS)
+            die("unit: rtnl inside <address> <prefix> <gateway> [<IPv6 address> <IPv6 gateway>] [peers <address>...]");
+        uint32_t peers[MAX_LINKS];
+        uint8_t peers6[MAX_LINKS][16];
+        int npeers = at < argc ? argc - at - 1 : 0;
+        container_network net = { .prefix = number_arg(argv[2]) };
+        lc_bytes_copy(net.prefix6, addr6, 8);
+        for (int i = 0; i < npeers; i++) {
+            peers[i] = ipv4_arg(argv[at + 1 + i]);
+            address6_of(&net, peers[i], peers6[i]);
+        }
+        put_result(container_interface_up(ipv4_arg(argv[1]), number_arg(argv[2]), ipv4_arg(argv[3]),
+                                          at == 6 ? addr6 : NULL, gw6, peers, peers6, npeers));
         return 0;
     }
     rtnl nl;
@@ -380,10 +444,46 @@ static int unit_rtnl(int argc, char **argv) {
         char name[IFNAME_TEXT_MAX];
         rc = rtnl_link_name(&nl, number_arg(argv[1]), name);
         if (rc == 0) put_line("name ", name);
-    } else if (argc == 4 && streq(op, "veth")) {
-        rc = rtnl_veth_add(&nl, argv[1], argv[2], number_arg(argv[3]));
-    } else if (argc == 2 && streq(op, "bridge")) {
-        rc = rtnl_bridge_add(&nl, argv[1]);
+    } else if ((argc == 4 || argc == 5) && streq(op, "veth")) {
+        uint8_t mac[MAC_LEN];
+        if (argc == 5)
+            mac_of(ipv4_arg(argv[4]), mac);
+        rc = rtnl_veth_add(&nl, argv[1], argv[2], number_arg(argv[3]), argc == 5 ? mac : NULL);
+    } else if ((argc == 2 || argc == 3) && streq(op, "bridge")) {
+        uint8_t mac[MAC_LEN];
+        if (argc == 3)
+            mac_of(ipv4_arg(argv[2]), mac);
+        rc = rtnl_bridge_add(&nl, argv[1], argc == 3 ? mac : NULL);
+    } else if (argc == 3 && streq(op, "pin")) {
+        uint8_t mac[MAC_LEN];
+        mac_of(ipv4_arg(argv[2]), mac);
+        rc = rtnl_port_pin(&nl, argv[1], mac);
+    } else if ((argc == 3 || argc == 4) && streq(op, "neigh")) {
+        uint32_t addr = ipv4_arg(argv[2]);
+        uint8_t mac[MAC_LEN], v4[4] = { (uint8_t)(addr >> 24), (uint8_t)(addr >> 16), (uint8_t)(addr >> 8),
+                                         (uint8_t)addr }, v6[16];
+        mac_of(addr, mac);
+        if (argc == 4 && !parse_ipv6(argv[3], v6))
+            die2("unit: not an IPv6 address: ", argv[3]);
+        int index = rtnl_link_get(&nl, argv[1], NULL, 0);
+        rc = index < 0 ? index : rtnl_neigh_pin(&nl, index, false, v4, mac);
+        if (rc == 0 && argc == 4)
+            rc = rtnl_neigh_pin(&nl, index, true, v6, mac);
+    } else if (argc == 3 && streq(op, "forget")) {
+        uint8_t mac[MAC_LEN];
+        mac_of(ipv4_arg(argv[2]), mac);
+        int index = rtnl_link_get(&nl, argv[1], NULL, 0);
+        rc = index < 0 ? index : rtnl_neigh_forget(&nl, index, mac);
+    } else if (argc == 2 && streq(op, "mac")) {
+        uint8_t mac[MAC_LEN];
+        char text[MAC_TEXT_MAX];
+        rc = rtnl_link_address(&nl, argv[1], mac);
+        if (rc > 0) { format_mac(text, mac); put_line("mac ", text); rc = 0; }
+    } else if (argc == 3 && streq(op, "setmac")) {
+        uint8_t mac[MAC_LEN];
+        mac_of(ipv4_arg(argv[2]), mac);
+        int index = rtnl_link_get(&nl, argv[1], NULL, 0);
+        rc = index < 0 ? index : rtnl_link_set_address(&nl, index, mac);
     } else if (argc == 4 && streq(op, "attach")) {
         int master = rtnl_link_get(&nl, argv[3], NULL, 0);
         rc = master < 0 ? master : rtnl_link_attach(&nl, argv[1], argv[2], master);
@@ -396,6 +496,12 @@ static int unit_rtnl(int argc, char **argv) {
     } else if (argc == 4 && streq(op, "addr")) {
         int index = rtnl_link_get(&nl, argv[1], NULL, 0);
         rc = index < 0 ? index : rtnl_addr_add(&nl, index, ipv4_arg(argv[2]), number_arg(argv[3]));
+    } else if (argc == 4 && streq(op, "addr6")) {
+        uint8_t addr6[16];
+        if (!parse_ipv6(argv[2], addr6))
+            die2("unit: not an IPv6 address: ", argv[2]);
+        int index = rtnl_link_get(&nl, argv[1], NULL, 0);
+        rc = index < 0 ? index : rtnl_addr6_add(&nl, index, addr6, number_arg(argv[3]));
     } else if (argc == 3 && streq(op, "route")) {
         int index = rtnl_link_get(&nl, argv[2], NULL, 0);
         rc = index < 0 ? index : rtnl_default_route_add(&nl, ipv4_arg(argv[1]), index);
@@ -406,7 +512,8 @@ static int unit_rtnl(int argc, char **argv) {
         else if (rc > 0 && (rc = rtnl_link_name(&nl, rc, name)) == 0) put_line("wan ", name);
     } else {
         rtnl_close(&nl);
-        die("unit: rtnl index|alias|name|veth|bridge|attach|isolate|up|delete|addr|route|wan|inside ...");
+        die("unit: rtnl index|alias|name|veth|bridge|attach|isolate|pin|neigh|forget|mac|setmac|up|delete|addr|route|"
+            "wan|inside ...");
     }
     rtnl_close(&nl);
     put_result(rc);
@@ -448,6 +555,10 @@ static void put_config(const container_config *config) {
     } else {
         put("ttl -\n");
     }
+    char restart[RESTART_TEXT_MAX];
+    restart_policy_text(restart, config->restart, config->restart_tries);
+    put_line("restart ", restart);
+    put_line("log_size ", config->log_size[0] ? config->log_size : "-");
     put_line("id ", config->id[0] ? config->id : "-");
     put_line("profile ", config->profile == PROFILE_AGENT ? "agent" : "-");
     put_line("workdir ", config->workdir[0] ? config->workdir : "-");
@@ -475,7 +586,8 @@ static void put_config(const container_config *config) {
 /* A field of a configuration set to a value as it is, however long it is
  * allowed to be and whatever is in it. */
 static void set_unchecked(container_config *config, const char *assignment) {
-    static const char *const fields[] = { "mem=", "pids=", "cpu=", "io=", "link=", "src=", "dst=", "swap=", "ttl=", "id=", "profile=", "workdir=" };
+    static const char *const fields[] = { "mem=", "pids=", "cpu=", "io=", "link=", "src=", "dst=", "swap=", "ttl=", "id=", "profile=", "workdir=",
+                                          "restart=", "log_size=" };
     size_t which = 0, len = 0;
     for (; which < sizeof(fields) / sizeof(fields[0]); which++) {
         len = lc_string_length(fields[which]);
@@ -510,6 +622,16 @@ static void set_unchecked(container_config *config, const char *assignment) {
         /* agent, the one profile there is */
         case 10: config->profile = PROFILE_AGENT; fits = streq(value, "agent"); break;
         case 11: fits = str_copy(config->workdir, value, sizeof(config->workdir)); break;
+        /* a policy, or "broken": on-failure with no tries, which no reader takes */
+        case 12: if (streq(value, "broken")) {
+                     config->restart = RESTART_ON_FAILURE;
+                     config->restart_tries = 0;
+                     fits = true;
+                 } else {
+                     fits = parse_restart_policy(value, &config->restart, &config->restart_tries);
+                 }
+                 break;
+        case 13: fits = str_copy(config->log_size, value, sizeof(config->log_size)); break;
         default: break;
     }
     if (!fits)
@@ -572,14 +694,14 @@ static void put_own_privileges(void) {
 
 /* Wait up to 5 s for fd to have something to read, or to take a write. */
 static bool unit_ready(int32_t fd, int16_t events) {
-    struct lb_pollfd one = { .fd = fd, .events = events, .revents = 0 };
+    lc_pollfd one = { .fd = fd, .events = events, .revents = 0 };
     lc_timespec limit = { .seconds = 5, .nanoseconds = 0 };
-    return lb_sys_ppoll(&one, 1, &limit) == 1;
+    return lc_kernel_ppoll(&one, 1, &limit, NULL, 0) == 1;
 }
 
 /* A blocking socket connected to that port of loopback's, or -1. */
 static int32_t unit_connect(int port) {
-    lc_result made = lc_socket_create(LC_SOCK_STREAM | LB_SOCK_CLOEXEC);
+    lc_result made = lc_socket_open(LC_AF_INET, LC_SOCK_STREAM, 0);
     if (made.error)
         return -1;
     lc_socket_address to = lc_socket_address_create(127, 0, 0, 1, (uint16_t)port);
@@ -593,7 +715,7 @@ static int32_t unit_connect(int port) {
 
 /* What fd sends within 5 s, up to len bytes: how many, 0 at its end, -1 on none. */
 static lc_sysret unit_read_some(int32_t fd, char *buf, size_t len) {
-    if (!unit_ready(fd, LB_POLLIN))
+    if (!unit_ready(fd, POLLIN))
         return -1;
     return lc_kernel_read_bytes(fd, buf, len);
 }
@@ -646,7 +768,7 @@ static int unit_relay(void) {
     lc_kernel_close_file(ready[1]);
     lc_kernel_close_file((int32_t)front);
     char byte = 0;
-    if (pid < 0 || !unit_ready(ready[0], LB_POLLIN) || lc_kernel_read_bytes(ready[0], &byte, 1) != 1 || byte != 'R') {
+    if (pid < 0 || !unit_ready(ready[0], POLLIN) || lc_kernel_read_bytes(ready[0], &byte, 1) != 1 || byte != 'R') {
         put("the relay did not say it was ready\n");
         return 1;
     }
@@ -662,7 +784,9 @@ static int unit_relay(void) {
 
     /* one connection, through to the box's port */
     int32_t client = unit_connect(front_port);
-    lc_sysret server = client >= 0 && unit_ready((int32_t)box, LB_POLLIN) ? lb_sys_accept4((int32_t)box, LB_SOCK_CLOEXEC) : -1;
+    lc_result accepted = client >= 0 && unit_ready((int32_t)box, POLLIN)
+        ? lc_socket_accept_flags((int32_t)box, NULL, NULL, 0) : (lc_result){ .error = LC_ERR_AGAIN };
+    lc_sysret server = accepted.error ? -1 : accepted.value;
     if (server < 0) {
         put("no connection came through to the box's port\n");
         return 1;
@@ -682,12 +806,12 @@ static int unit_relay(void) {
     size_t sent = 0, got = 0;
     bool same = true;
     while (got < total) {
-        struct lb_pollfd two[2] = { { .fd = sent < total ? client : -1, .events = LB_POLLOUT, .revents = 0 },
-                                    { .fd = (int32_t)server, .events = LB_POLLIN, .revents = 0 } };
+        lc_pollfd two[2] = { { .fd = sent < total ? client : -1, .events = POLLOUT, .revents = 0 },
+                                    { .fd = (int32_t)server, .events = POLLIN, .revents = 0 } };
         lc_timespec limit = { .seconds = 5, .nanoseconds = 0 };
-        if (lb_sys_ppoll(two, 2, &limit) <= 0)
+        if (lc_kernel_ppoll(two, 2, &limit, NULL, 0) <= 0)
             break;
-        if (two[0].revents & LB_POLLOUT) {
+        if (two[0].revents & POLLOUT) {
             char chunk[4096];
             size_t len = total - sent < sizeof(chunk) ? total - sent : sizeof(chunk);
             for (size_t i = 0; i < len; i++)
@@ -697,7 +821,7 @@ static int unit_relay(void) {
                 break;
             sent += (size_t)w;
         }
-        if (two[1].revents & LB_POLLIN) {
+        if (two[1].revents & POLLIN) {
             lc_sysret r = lc_kernel_read_bytes((int32_t)server, buf, sizeof(buf));
             if (r <= 0)
                 break;
@@ -739,7 +863,7 @@ static int unit_relay(void) {
     int32_t status = 0;
     if (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == pid)
         put((status & 0x7f) == SIGKILL ? "ended by SIGKILL, and by nothing before it\n"
-                                       : (status & 0x7f) == LB_SIGSYS ? "ended by its filter\n" : "ended otherwise\n");
+                                       : (status & 0x7f) == LC_SIGSYS ? "ended by its filter\n" : "ended otherwise\n");
     return 0;
 }
 
@@ -755,17 +879,14 @@ static int unit_sleeper(void *arg) {
 
 /* What the monitor saw, into the file that the name is (ROADMAP M.1): the
  * exit code of its child, and the descriptors it holds. */
-static void unit_monitor_ended(const char *record, int32_t pid, const char *started, int32_t status, bool expired,
-                               int32_t log_fd) {
-    (void)log_fd;
-    (void)pid;
-    (void)started;
+static bool unit_monitor_ended(struct monitor_end *end) {
+    const char *record = end->name;
     char text[256], digits[16];
     bool cut = false;
-    fmt_int(digits, exit_code_from_status(status));
+    fmt_int(digits, lc_wait_status_exit_code(end->status));
     size_t pos = str_append(text, 0, "status ", sizeof(text), &cut);
     pos = str_append(text, pos, digits, sizeof(text), &cut);
-    if (expired)
+    if (end->expired)
         pos = str_append(text, pos, " expired", sizeof(text), &cut);
     pos = str_append(text, pos, " fds", sizeof(text), &cut);
     lc_sysret dir = lc_kernel_open_file("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
@@ -785,7 +906,8 @@ static void unit_monitor_ended(const char *record, int32_t pid, const char *star
         pos = str_append(text, pos, entry, sizeof(text), &cut);
     }
     str_append(text, pos, "\n", sizeof(text), &cut);
-    (void)write_file(record, text);
+    (void)lc_file_write_all(record, text, lc_string_length(text));
+    return false;
 }
 
 static int unit_init_child(void *arg) {
@@ -795,9 +917,9 @@ static int unit_init_child(void *arg) {
 }
 
 /* Give init five seconds to end. */
-static bool unit_init_ended(struct init_link *link, int32_t *status) {
+static bool unit_init_ended(struct init_link *link, lc_wait_status *status) {
     for (int i = 0; i < 100; i++) {
-        if (lc_kernel_wait_for_child(link->pid, status, WNOHANG) == link->pid) {
+        if (child_ended(link->pid, status)) {
             link->pid = -1;
             return true;
         }
@@ -810,6 +932,26 @@ static bool unit_init_ended(struct init_link *link, int32_t *status) {
 static void unit_close(int32_t *fd) {
     lc_kernel_close_file(*fd);
     *fd = -1;
+}
+
+/* What the log says now, without its stamps: console.log.1, then the log */
+static void put_log(const char *log) {
+    char older[MAX_PATH];
+    struct log_filter f;
+    log_filter_start(&f, NULL, false);
+    if (LC_FORMAT(older, sizeof(older), log, ".1").error)
+        return;
+    const char *paths[2] = { older, log };
+    for (int i = 0; i < 2; i++) {
+        lc_sysret fd = lc_kernel_open_file(paths[i], O_RDONLY | O_CLOEXEC, 0);
+        static char in[4096], out[4096 + LOG_STAMP_LEN];
+        for (lc_sysret n; fd >= 0 && (n = lc_kernel_read_retry((int32_t)fd, in, sizeof(in))) > 0; )
+            (void)lc_kernel_write_all(STDOUT, out, log_filter_feed(&f, in, (size_t)n, out));
+        if (fd >= 0)
+            lc_kernel_close_file((int32_t)fd);
+    }
+    char rest[LOG_STAMP_LEN];
+    (void)lc_kernel_write_all(STDOUT, rest, log_filter_end(&f, rest));
 }
 
 static void put_pid(int pid) {
@@ -837,6 +979,7 @@ static void unit_init(const char *how, bool confined, int seconds, const char *s
         .starter_signals = signal_fd,
         .null_fd = null_fd,
         .log_fd = log_fd,
+        .relay_fd = -1, .host_mnt_fd = -1,
         .exit_fd = exit_fd,
         .name = "unit",
         .root = "/",
@@ -948,9 +1091,9 @@ static void unit_init(const char *how, bool confined, int seconds, const char *s
         lc_kernel_send_signal(link.pid, SIGTERM);
         put("sent SIGTERM\n");
     }
-    int32_t status = 0;
+    lc_wait_status status;
     if (unit_init_ended(&link, &status))
-        put_number("init-exit", exit_code_from_status(status));
+        put_number("init-exit", lc_wait_status_exit_code(&status));
     else
         put("init-stays\n");
     init_abandon(&link);
@@ -1014,7 +1157,7 @@ static void unit_report_sealed(int argc, char **argv) {
     put("\n");
 
     lc_sysret fd = lc_kernel_open_file("/proc/self/exe", O_RDONLY | O_CLOEXEC, 0);
-    lc_sysret seals = fd >= 0 ? lb_sys_fcntl((int32_t)fd, LB_F_GET_SEALS, 0) : -1;
+    lc_sysret seals = fd >= 0 ? lc_kernel_fcntl((int32_t)fd, F_GET_SEALS, 0) : -1;
     if (fd >= 0)
         lc_kernel_close_file((int32_t)fd);
     /* the seals as the kernel numbers them, for the case to compare with what it expects:
@@ -1026,8 +1169,8 @@ static void unit_report_sealed(int argc, char **argv) {
         put("none");
     put("\n");
 
-    struct lb_statfs fs;
-    put(lb_sys_statfs("/proc/self/exe", &fs) >= 0 && (fs.f_flags & LB_ST_RDONLY) ? "mount read-only\n" : "mount writable\n");
+    lc_statfs fs;
+    put(lc_kernel_statfs("/proc/self/exe", &fs) >= 0 && (fs.flags & ST_RDONLY) ? "mount read-only\n" : "mount writable\n");
     put(runs_sealed() ? "sealed yes\n" : "sealed no\n");
 
     static char name[64];
@@ -1070,13 +1213,13 @@ static void unit_request(int argc, char **argv, struct exec_request *req, struct
 /* "unit tar": the archive into a file, hashed and counted on its way */
 struct unit_tar_sink {
     int32_t    fd;
-    sha256_ctx hash;
+    lc_sha256_context hash;
     uint64_t   bytes;
 };
 
 static int unit_tar_write(void *to, const void *data, size_t len) {
     struct unit_tar_sink *sink = to;
-    sha256_update(&sink->hash, data, len);
+    lc_sha256_add(&sink->hash, data, len);
     sink->bytes += len;
     return lc_kernel_write_all(sink->fd, data, len) < 0 ? -1 : 0;
 }
@@ -1106,8 +1249,8 @@ static int64_t unit_tar_read(void *from, void *data, size_t len) {
             (void)lc_kernel_get_process_id();
         int open = 0;
         for (int32_t fd = 0; fd < 1024; fd++) {
-            struct lb_statx st;
-            if (lb_sys_statx(fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE, &st) == 0)
+            lc_file_info st;
+            if (!lc_file_stat_fd(fd, &st).error)
                 open++;
         }
         if (open != 3)
@@ -1286,18 +1429,13 @@ int main(int argc, char **argv, char **envp) {
         for (int i = 0; i < 4; i++)
             if (!parse_u32_text(argv[2 + i], &ids[i]))
                 die2("unit: not a number: ", argv[2 + i]);
-        id_map uids, gids;
+        lc_id_range uids, gids;
         if (!volume_maps(ids[0], ids[1], ids[2], ids[3], &uids, &gids)) {
             put("plain\n");
             return 0;
         }
-        char line[ID_MAP_LINE_MAX];
-        id_map_line(line, &uids);
-        put("uid_map ");
-        put(line);
-        id_map_line(line, &gids);
-        put("gid_map ");
-        put(line);
+        put_map_line("uid_map ", &uids);
+        put_map_line("gid_map ", &gids);
         return 0;
     }
     if (argc == 5 && streq(argv[1], "userns-volume")) {
@@ -1340,6 +1478,40 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc >= 3 && streq(argv[1], "rtnl"))
         return unit_rtnl(argc - 2, argv + 2);
+    if (argc == 3 && streq(argv[1], "ipv6")) {
+        uint8_t addr[16];
+        char text[IPV6_TEXT_MAX];
+        if (!parse_ipv6(argv[2], addr)) {
+            put("invalid\n");
+            return 0;
+        }
+        format_ipv6(text, addr);
+        put_line("", text);
+        return 0;
+    }
+    if (argc == 5 && streq(argv[1], "subnet6")) {
+        container_network net;
+        const char *setting;
+        if (container_network_parse(argv[3], "10.0.0.1", &net, &setting) != NULL)
+            die("unit: subnet6 <subnet6> <IPv4 subnet with 10.0.0.1 in it> <IPv4 address>");
+        const char *wrong = subnet6_parse(argv[2], net.prefix6);
+        if (wrong) {
+            put_line("wrong: ", wrong);
+            return 0;
+        }
+        net.has6 = true;
+        char text[CIDR6_TEXT_MAX], addr[IPV6_TEXT_MAX];
+        uint8_t six[16];
+        uint32_t v4;
+        subnet6_text(text, &net);
+        put_line("", text);
+        if (!parse_ipv4(argv[4], &v4))
+            die("unit: subnet6 <subnet6> <IPv4 subnet> <IPv4 address>");
+        address6_of(&net, v4, six);
+        format_ipv6(addr, six);
+        put_line("", addr);
+        return 0;
+    }
     if (argc == 3 && streq(argv[1], "chain")) {
         put(link_chain_ok(argv[2]) ? "ok\n" : "refused\n");
         return 0;
@@ -1353,7 +1525,7 @@ int main(int argc, char **argv, char **envp) {
         return 0;
     }
     if (argc >= 4 && streq(argv[1], "firewall")) {
-        static char text[FIREWALL_TEXT_MAX];
+        static char text[NFT_SETUP_TEXT_MAX];
         static container_config config;
         bool fits = false;
         cfg_global_init();
@@ -1371,15 +1543,39 @@ int main(int argc, char **argv, char **envp) {
                 die("unit: firewall setup <subnet> <gw> <bridge> <true|false>");
             cfg_global.ip_masq = streq(argv[6], "true");
             fits = firewall_setup_text(&net, text, sizeof(text));
-        } else if (streq(argv[2], "nft-setup") && (argc == 7 || argc == 8)) {
+        } else if (streq(argv[2], "setup6") && argc == 8) {
             container_network net;
             const char *setting;
             if (container_network_parse(argv[3], argv[4], &net, &setting) != NULL ||
-                !str_copy(cfg_global.bridge, argv[5], sizeof(cfg_global.bridge)))
-                die("unit: firewall nft-setup <subnet> <gw> <bridge> <true|false> [<fwmark>]");
+                !str_copy(cfg_global.bridge, argv[5], sizeof(cfg_global.bridge)) ||
+                subnet6_parse(argv[7], net.prefix6) != NULL)
+                die("unit: firewall setup6 <subnet> <gw> <bridge> <true|false> <subnet6>");
+            net.has6 = true;
             cfg_global.ip_masq = streq(argv[6], "true");
-            if (argc == 8) {
-                if (!parse_fwmark(argv[7], &cfg_global.accept_fwmark, &cfg_global.accept_fwmask))
+            fits = firewall_setup_text6(&net, text, FIREWALL_TEXT_MAX);
+        } else if (streq(argv[2], "egress6") && argc == 5) {
+            container_config_init(&config);
+            config.net = NET_OUTSIDE;
+            config.ipv6 = true;
+            fits = firewall_egress_text6(argv[3], argv[4], &config, text, sizeof(text));
+        } else if ((streq(argv[2], "nft-setup") && (argc == 7 || argc == 8)) ||
+                   (streq(argv[2], "nft-setup6") && (argc == 8 || argc == 9))) {
+            container_network net;
+            const char *setting;
+            bool six = streq(argv[2], "nft-setup6");
+            if (container_network_parse(argv[3], argv[4], &net, &setting) != NULL ||
+                !str_copy(cfg_global.bridge, argv[5], sizeof(cfg_global.bridge)))
+                die("unit: firewall nft-setup <subnet> <gw> <bridge> <true|false> [<fwmark>],\n"
+                    "      firewall nft-setup6 <subnet> <gw> <bridge> <true|false> <subnet6> [<fwmark>]");
+            cfg_global.ip_masq = streq(argv[6], "true");
+            const char *mark = six ? (argc == 9 ? argv[8] : NULL) : (argc == 8 ? argv[7] : NULL);
+            if (six) {
+                if (subnet6_parse(argv[7], net.prefix6) != NULL)
+                    die2("unit: subnet6_parse refuses ", argv[7]);
+                net.has6 = true;
+            }
+            if (mark) {
+                if (!parse_fwmark(mark, &cfg_global.accept_fwmark, &cfg_global.accept_fwmask))
                     die("unit: a fwmark that parse_fwmark refuses");
                 cfg_global.accept_fwmark_set = true;
             }
@@ -1392,10 +1588,10 @@ int main(int argc, char **argv, char **envp) {
                     die("unit: a name server that is too long");
             fits = firewall_egress_text(argv[3], argv[4], "", &config, text, sizeof(text));
         } else if (streq(argv[2], "egress-proxy") && argc == 7) {
-            int64_t port;
+            int port;
             container_config_init(&config);
             config.net = NET_PROXY;
-            if (!parse_number(argv[6], 0, 99999, &port))
+            if (!parse_int_in(argv[6], 0, 99999, &port))
                 die("unit: firewall egress-proxy <name> <ip> <gw> <port>");
             config.proxy_port = (int)port;
             fits = firewall_egress_text(argv[3], argv[4], argv[5], &config, text, sizeof(text));
@@ -1411,18 +1607,28 @@ int main(int argc, char **argv, char **envp) {
             fits = firewall_links_text(argv[3], &config, links_text, sizeof(links_text)) &&
                    firewall_egress_text(argv[3], argv[4], "", &config, egress_text, sizeof(egress_text)) &&
                    firewall_rules_text(false, links_text, egress_text, text, sizeof(text));
-        } else if (streq(argv[2], "nft-egress")) {
+        } else if (streq(argv[2], "nft-egress") || (streq(argv[2], "nft-egress6") && argc >= 5)) {
             container_config_init(&config);
             config.net = NET_OUTSIDE;
-            for (int i = 4; i < argc && config.ndns < MAX_DNS; i++)
+            int first = 4;
+            if (streq(argv[2], "nft-egress6")) {
+                /* the built-in subnet, 10.0.0.0/24, and this subnet6 */
+                cfg_global.ipv6 = true;
+                if (!str_copy(cfg_global.subnet6, argv[3], sizeof(cfg_global.subnet6)))
+                    die("unit: a subnet6 that is too long");
+                config.ipv6 = true;
+                argv++;
+                argc--;
+            }
+            for (int i = first; i < argc && config.ndns < MAX_DNS; i++)
                 if (!str_copy(config.dns[config.ndns++], argv[i], sizeof(config.dns[0])))
                     die("unit: a name server that is too long");
             fits = nft_egress_record("unit", argv[3], "", &config, text, sizeof(text));
         } else if (streq(argv[2], "nft-egress-proxy") && argc == 7) {
-            int64_t port;
+            int port;
             container_config_init(&config);
             config.net = NET_PROXY;
-            if (!parse_number(argv[6], 0, 99999, &port))
+            if (!parse_int_in(argv[6], 0, 99999, &port))
                 die("unit: firewall nft-egress-proxy <name> <ip> <gw> <port>");
             config.proxy_port = (int)port;
             fits = nft_egress_record(argv[3], argv[4], argv[5], &config, text, sizeof(text));
@@ -1440,7 +1646,7 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc == 4 && streq(argv[1], "nftegress")) {
         static char text[FIREWALL_TEXT_MAX];
-        put(nft_egress_text(argv[3], streq(argv[2], "remove"), text, sizeof(text)) ? text : "refused\n");
+        put(nft_egress_text(argv[3], streq(argv[2], "remove"), true, text, sizeof(text)) ? text : "refused\n");
         return 0;
     }
     if (argc == 4 && streq(argv[1], "nftlinks")) {
@@ -1507,10 +1713,6 @@ int main(int argc, char **argv, char **envp) {
         put_line("", chains);
         return 0;
     }
-    if (argc == 3 && streq(argv[1], "status")) {
-        put_result(exit_code_from_status(number_arg(argv[2])));
-        return 0;
-    }
     if (argc == 7 && streq(argv[1], "mount")) {
         put_result(do_mount(given(argv[2]), argv[3], given(argv[4]), mount_flags_named(argv[5]), given(argv[6])));
         return 0;
@@ -1533,18 +1735,175 @@ int main(int argc, char **argv, char **envp) {
         exec_program(argv[2], (const char *const *)(argv + 2), TOOL_ENV);
         die2("unit: cannot execute ", argv[2]);
     }
-    if (argc >= 3 && streq(argv[1], "tool-sandbox")) {
-        sandbox_host_tool(argv[2]);
-        exec_program(argv[2], (const char *const *)(argv + 2), TOOL_ENV);
-        die2("unit: cannot execute ", argv[2]);
-    }
     if (argc == 2 && streq(argv[1], "maskproc")) {
         mask_proc_paths();
         put_result(0);
         return 0;
     }
-    if (argc == 3 && streq(argv[1], "noipv6")) {
-        put_result(netns_disable_ipv6(number_arg(argv[2])));
+    if (argc == 3 && (streq(argv[1], "noipv6") || streq(argv[1], "ipv6on"))) {
+        put_result(netns_ipv6(number_arg(argv[2]), streq(argv[1], "ipv6on")));
+        return 0;
+    }
+    if (argc == 6 && streq(argv[1], "backoff")) {
+        container_config config;
+        container_config_init(&config);
+        if (!parse_restart_policy(argv[2], &config.restart, &config.restart_tries)) {
+            put("refused\n");
+            return 0;
+        }
+        lc_result ran = lc_parse_int64(argv[4], lc_string_length(argv[4]), 0, INT64_MAX);
+        int restarts = number_arg(argv[5]);
+        if (ran.error || (!streq(argv[3], "failed") && !streq(argv[3], "exited") && !streq(argv[3], "expired")))
+            die("unit: backoff <policy> failed|exited|expired <ran ms> <restarts>");
+        int64_t wait = 0;
+        int got = restart_backoff(&config, streq(argv[3], "failed"), streq(argv[3], "expired"), ran.value,
+                                  &restarts, &wait);
+        if (got == 0)
+            (void)LC_PRINT_LINE(STDOUT, "wait ", wait, " after ", restarts);
+        else
+            put(got == -2 ? "given up\n" : "none\n");
+        return 0;
+    }
+    if (argc == 7 && streq(argv[1], "logrelay")) {
+        const char *log = argv[2], *record = argv[5];
+        bool kill_monitor = streq(argv[6], "kill-monitor");
+        lc_result half = lc_parse_int64(argv[3], lc_string_length(argv[3]), 0, INT64_MAX);
+        if (half.error || (!kill_monitor && !streq(argv[6], "stop")))
+            die("unit: logrelay <log> <half> <hook> <record> stop|kill-monitor");
+        int32_t signal_fd = hold_signals();
+        int32_t null_fd = -1, log_fd = -1;
+        lc_sysret relay_fd = -1;
+        if (signal_fd < 0 || !open_container_streams(log, &null_fd, &log_fd) ||
+            (relay_fd = lc_kernel_open_file(log, O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0)) < 0)
+            die2("unit: cannot open ", log);
+        struct init_link link = INIT_LINK_NONE;
+        struct child_args ca = {
+            .starter_signals = signal_fd, .null_fd = null_fd, .log_fd = log_fd, .relay_fd = (int32_t)relay_fd,
+            .host_mnt_fd = -1, .log_path = log, .log_half = (uint64_t)half.value, .exit_fd = -1, .name = record, .root = "/",
+            .hook = argv[4], .stop_grace = 2, .privileged = 1,
+        };
+        const char *failed = init_spawn_monitored(&link, &ca, CLONE_NEWPID, unit_init_child, unit_monitor_ended, NULL);
+        close_container_streams(&null_fd, &log_fd);
+        lc_kernel_close_file((int32_t)relay_fd);
+        if (failed)
+            die2("unit: ", failed);
+        struct start_report report = { 0, 0 };
+        int stop_signal = 0;
+        if (!init_go(&link) || await_report(link.report_rd, signal_fd, 5, &report, &stop_signal) != AWAIT_REPORT ||
+            report.what != START_READY || !init_go(&link) ||
+            await_report(link.report_rd, signal_fd, 10, &report, &stop_signal) != AWAIT_REPORT ||
+            report.what != START_HOOK_DONE) {
+            init_abandon(&link);
+            die("unit: init did not run its hook");
+        }
+        put_number("hook", report.status);
+        init_log_written(&link);
+        put("the log when start would have asked for it:\n");
+        put_log(log);
+        put(log_wait_written(log, 200) ? "the log is not held while init runs\n" : "the log is held while init runs\n");
+        /* a service of the hook's that waits for <record>.asked, and makes
+         * <record>.done once it has written all it writes */
+        char flag[MAX_PATH];
+        if (!kill_monitor && !LC_FORMAT(flag, sizeof(flag), record, ".asked").error) {
+            lc_sysret made = lc_kernel_open_file(flag, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+            if (made >= 0)
+                lc_kernel_close_file((int32_t)made);
+            if (!LC_FORMAT(flag, sizeof(flag), record, ".done").error)
+                for (int i = 0; i < 100 && !lc_file_exists(flag).value; i++)
+                    lc_time_sleep_milliseconds(100);
+        }
+        int32_t pid = link.pid;
+        lc_sysret pidfd = lc_kernel_pidfd_open(pid, 0);
+        char path[64], status[512];
+        int monitor = 0;
+        if (proc_pid_path(path, sizeof(path), pid, "/status") && read_file(path, status, sizeof(status)) > 0) {
+            int64_t at = lc_string_find_substring(status, lc_string_length(status), "PPid:\t", 6);
+            for (int64_t i = at + 6; at >= 0 && status[i] >= '0' && status[i] <= '9'; i++)
+                monitor = monitor * 10 + (status[i] - '0');
+        }
+        link.pid = -1;
+        init_link_close(&link);         /* start is done with init */
+        if (kill_monitor) {
+            (void)lc_kernel_send_signal(monitor, SIGKILL);
+            lc_time_sleep_milliseconds(1500);
+            put("the log a while after the monitor was killed:\n");
+            put_log(log);
+        }
+        put(pidfd >= 0 && ask_init_to_stop((int32_t)pidfd, 2) && readable_within((int32_t)pidfd, 2000 + STOP_MARGIN_MS)
+            ? "init ended\n" : "init did not end\n");
+        put(log_wait_written(log, 5000) ? "the log is written\n" : "the log is still held\n");
+        /* the record is made, and then written */
+        static char text[256];
+        bool said = false;
+        for (int i = 0; !kill_monitor && i < 50 && !(said = read_file(record, text, sizeof(text)) > 0); i++)
+            lc_time_sleep_milliseconds(100);
+        put(kill_monitor ? "" : said ? text : "the monitor said nothing\n");
+        put("the log at the end:\n");
+        put_log(log);
+        return 0;
+    }
+    if (argc == 3 && streq(argv[1], "logsize")) {
+        uint64_t bytes;
+        if (parse_log_size(argv[2], &bytes))
+            (void)LC_PRINT_LINE(STDOUT, bytes);
+        else
+            put("refused\n");
+        return 0;
+    }
+    if (argc >= 4 && streq(argv[1], "logwrite")) {
+        lc_result half = lc_parse_int64(argv[3], lc_string_length(argv[3]), 0, INT64_MAX);
+        lc_sysret fd = lc_kernel_open_file(argv[2], O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (half.error || fd < 0)
+            die("unit: logwrite <file> <half> <piece>...");
+        struct log_writer w;
+        log_writer_open(&w, (int32_t)fd, argv[2], (uint64_t)half.value);
+        w.stamp = "2026-12-04T22:00:00.123Z";
+        for (int i = 4; i < argc; i++) {
+            static char piece[8192];
+            size_t n = 0;
+            for (const char *c = argv[i]; *c && n < sizeof(piece); c++) {
+                if (c[0] == '\\' && c[1] == 'n') {
+                    piece[n++] = '\n';
+                    c++;
+                } else {
+                    piece[n++] = *c;
+                }
+            }
+            if (n > 4 && lc_bytes_compare(piece, "say:", 4) == 0) {
+                piece[n] = '\0';
+                log_say(&w, piece + 4);
+            } else {
+                log_write_stamped(&w, piece, n);
+            }
+        }
+        lc_kernel_close_file((int32_t)fd);
+        return 0;
+    }
+    if (argc == 4 && streq(argv[1], "since")) {
+        lc_result now = lc_parse_int64(argv[3], lc_string_length(argv[3]), 0, INT64_MAX);
+        char since[UTC_TEXT_LEN + 1];
+        if (!now.error && log_since_parse(argv[2], now.value, since))
+            put_line("", since);
+        else
+            put("refused\n");
+        return 0;
+    }
+    if (argc == 5 && streq(argv[1], "logread")) {
+        struct log_filter f;
+        log_filter_start(&f, streq(argv[2], "-") ? NULL : argv[2], streq(argv[3], "1"));
+        int size = number_arg(argv[4]);
+        if (size < 1 || size > 4096)
+            die("unit: logread <since|-> 0|1 <piece size>");
+        static char in[4096], out[4096 + LOG_STAMP_LEN];
+        for (;;) {
+            lc_sysret n = lc_kernel_read_all(STDIN, in, (size_t)size);
+            if (n <= 0)
+                break;
+            size_t m = log_filter_feed(&f, in, (size_t)n, out);
+            (void)lc_kernel_write_all(STDOUT, out, m);
+        }
+        size_t m = log_filter_end(&f, out);
+        (void)lc_kernel_write_all(STDOUT, out, m);
         return 0;
     }
     if (argc == 3 && streq(argv[1], "seconds")) {
@@ -1554,15 +1913,16 @@ int main(int argc, char **argv, char **envp) {
         return 0;
     }
     if (argc == 5 && streq(argv[1], "number")) {
-        int64_t min, max, number;
-        if (!parse_number(argv[3], INT64_MIN, INT64_MAX, &min) ||
-            !parse_number(argv[4], INT64_MIN, INT64_MAX, &max))
+        lc_result min = lc_parse_int64(argv[3], lc_string_length(argv[3]), INT64_MIN, INT64_MAX);
+        lc_result max = lc_parse_int64(argv[4], lc_string_length(argv[4]), INT64_MIN, INT64_MAX);
+        if (min.error || max.error)
             die("unit: number <text> <min> <max>");
-        if (!parse_number(argv[2], min, max, &number)) {
+        lc_result number = lc_parse_int64(argv[2], lc_string_length(argv[2]), min.value, max.value);
+        if (number.error) {
             put("refused\n");
             return 0;
         }
-        put_int64(number);
+        put_int64(number.value);
         return 0;
     }
     /* keeper <file>: exec --timeout's worker ending its cgroup without
@@ -1800,7 +2160,7 @@ int main(int argc, char **argv, char **envp) {
             str_append(buf, pos, argv[5], (size_t)size, &cut);
             put_text(!cut, buf);
         } else if (argc == 6 && streq(argv[2], "join")) {
-            put_text(path_join(buf, (size_t)size, argv[4], argv[5]), buf);
+            put_text(!lc_path_join(buf, (size_t)size, argv[4], argv[5]).error, buf);
         } else {
             die("unit: text copy|append|join");
         }
@@ -1835,7 +2195,7 @@ int main(int argc, char **argv, char **envp) {
         return 0;
     }
     if (argc == 3 && streq(argv[1], "remove")) {
-        put_result(remove_file_durably(argv[2]));
+        put_result(lc_file_remove_durable(argv[2]).error ? -1 : 0);
         return 0;
     }
     if (argc == 5 && streq(argv[1], "record")) {
@@ -1881,22 +2241,24 @@ int main(int argc, char **argv, char **envp) {
         if (!parse_duration_ms(argv[3], &config.ttl_ms))
             return 2;
         struct init_link link = INIT_LINK_NONE;
-        struct child_args ca = { .null_fd = -1, .log_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2],
+        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .host_mnt_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2],
                                  .config = &config, .stop_grace = 0 };
-        int64_t began = boottime_ms();
+        int64_t began = lc_time_boottime_ms();
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, NULL);
         if (failed)
             die2("unit: ", failed);
         link.pid = -1;
         init_link_close(&link);
-        for (int i = 0; i < 200 && !path_exists(argv[2]); i++) {
+        /* the record is made, and then written */
+        static char text[256];
+        bool said = false;
+        for (int i = 0; i < 200 && !(said = read_file(argv[2], text, sizeof(text)) > 0); i++) {
             lc_timespec tenth = { .seconds = 0, .nanoseconds = 100000000 };
             lc_kernel_sleep(&tenth);
         }
-        static char text[256];
-        put(read_file(argv[2], text, sizeof(text)) > 0 ? text : "the monitor said nothing\n");
+        put(said ? text : "the monitor said nothing\n");
         char ms[24];
-        fmt_int(ms, (int)(boottime_ms() - began));
+        fmt_int(ms, (int)(lc_time_boottime_ms() - began));
         put_line("after ms ", ms);
         return 0;
     }
@@ -1917,16 +2279,15 @@ int main(int argc, char **argv, char **envp) {
     if (argc == 4 && streq(argv[1], "monitor-cgroup")) {
         /* a cgroup the monitor cannot go into: start is told, and no init is cloned */
         struct init_link link = INIT_LINK_NONE;
-        struct child_args ca = { .null_fd = -1, .log_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
+        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .host_mnt_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, argv[3]);
         put_line("said ", failed ? failed : "nothing: init was cloned");
-        int32_t status = 0;
-        lc_sysret waited = lc_kernel_wait_for_child(-1, &status, 0);
-        if (waited < 0) {
+        lc_wait_status status;
+        if (lc_process_wait_pid(-1, 0, &status).error) {
             put("the monitor is not the command's child\n");
         } else {
             char digits[16];
-            fmt_int(digits, exit_code_from_status(status));
+            fmt_int(digits, lc_wait_status_exit_code(&status));
             put_line("the monitor ended with status ", digits);
         }
         return failed ? 0 : 1;
@@ -1934,17 +2295,17 @@ int main(int argc, char **argv, char **envp) {
     if (argc == 3 && streq(argv[1], "monitor")) {
         /* init_spawn_monitored with a child that waits to be killed */
         struct init_link link = INIT_LINK_NONE;
-        struct child_args ca = { .null_fd = -1, .log_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
+        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .host_mnt_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, NULL);
         if (failed)
             die2("unit: ", failed);
         int32_t status;
         put(lc_kernel_wait_for_child(link.pid, &status, WNOHANG) == -10 /* ECHILD */ ? "not the command's child\n"
                                                                                    : "the command's child\n");
-        (void)lb_sys_pidfd_send_signal(link.pidfd, SIGKILL, NULL, 0);
-        struct lb_pollfd one = { .fd = link.pidfd, .events = LB_POLLIN, .revents = 0 };
+        (void)lc_kernel_pidfd_send_signal(link.pidfd, SIGKILL, NULL, 0);
+        lc_pollfd one = { .fd = link.pidfd, .events = POLLIN, .revents = 0 };
         lc_timespec limit = { .seconds = 5, .nanoseconds = 0 };
-        put(lb_sys_ppoll(&one, 1, &limit) == 1 ? "ended, as its pidfd says\n" : "not ended\n");
+        put(lc_kernel_ppoll(&one, 1, &limit, NULL, 0) == 1 ? "ended, as its pidfd says\n" : "not ended\n");
         /* not reaped while the command holds the control pipe: the pid is still init's */
         char path[64], stat[256];
         if (proc_pid_path(path, sizeof(path), link.pid, "/stat") && read_file(path, stat, sizeof(stat)) > 0) {
@@ -1959,13 +2320,15 @@ int main(int argc, char **argv, char **envp) {
         int32_t pid = link.pid;
         link.pid = -1;
         init_link_close(&link);
-        for (int i = 0; i < 50 && !path_exists(argv[2]); i++) {
+        /* the record is made, and then written */
+        static char text[256];
+        bool said = false;
+        for (int i = 0; i < 50 && !(said = read_file(argv[2], text, sizeof(text)) > 0); i++) {
             lc_timespec tenth = { .seconds = 0, .nanoseconds = 100000000 };
             lc_kernel_sleep(&tenth);
         }
-        static char text[256];
-        put(read_file(argv[2], text, sizeof(text)) > 0 ? text : "the monitor said nothing\n");
-        put(proc_pid_path(path, sizeof(path), pid, "/stat") && path_exists(path) ? "still there\n" : "reaped\n");
+        put(said ? text : "the monitor said nothing\n");
+        put(proc_pid_path(path, sizeof(path), pid, "/stat") && lc_file_exists(path).value ? "still there\n" : "reaped\n");
         return 0;
     }
     if ((argc == 7 || argc == 8) && streq(argv[1], "init")) {
@@ -1981,7 +2344,7 @@ int main(int argc, char **argv, char **envp) {
         int seconds = 0;
         if (!parse_seconds(argv[3], &seconds))
             die("unit: stop <pid> <seconds>");
-        lc_sysret pidfd = lb_sys_pidfd_open(number_arg(argv[2]), 0);
+        lc_sysret pidfd = lc_kernel_pidfd_open(number_arg(argv[2]), 0);
         if (pidfd < 0)
             die2("unit: no process ", argv[2]);
         put(ask_init_to_stop((int32_t)pidfd, seconds) ? "asked\n" : "gone\n");
@@ -2043,10 +2406,10 @@ int main(int argc, char **argv, char **envp) {
         int64_t limit_ms = 0;
         if (limited && !parse_duration_ms(argv[3], &limit_ms))
             die2("unit: not a duration: ", argv[3]);
-        int64_t deadline = limited ? monotonic_ms() + limit_ms : 0;
+        int64_t deadline = limited ? lc_time_monotonic_ms() + limit_ms : 0;
         char **command_argv = argv + (limited ? 5 : 4);
-        struct lb_termios modes;
-        bool restore = lc_kernel_device_control(STDIN, LB_TCGETS, &modes) >= 0;
+        lc_termios modes;
+        bool restore = lc_kernel_device_control(STDIN, TCGETS, &modes) >= 0;
         int32_t signal_fd = hold_relay_signals();
         if (signal_fd < 0)
             die("unit: cannot hold signals back");
@@ -2068,7 +2431,7 @@ int main(int argc, char **argv, char **envp) {
                              (const char *const *)(uintptr_t)envp);
                 die2("unit: cannot execute ", command_argv[0]);
             }
-            lc_kernel_exit(exit_code_from_status(serve_command(&streams, (int32_t)command, worker_signals, NULL)));
+            lc_kernel_exit(serve_command(&streams, (int32_t)command, worker_signals, NULL));
         }
 
         bool timed_out;
@@ -2087,7 +2450,7 @@ int main(int argc, char **argv, char **envp) {
             lc_sysret clone = readonly_clone();
             if (clone < 0)
                 die("unit: no read-only clone of the binary");
-            lb_sys_execveat((int32_t)clone, "", argv, envp, LB_AT_EMPTY_PATH);
+            lc_kernel_execveat((int32_t)clone, "", argv, envp, AT_EMPTY_PATH);
             die("unit: the read-only clone could not be executed");
         }
         unit_report_sealed(argc, argv);
@@ -2101,26 +2464,58 @@ int main(int argc, char **argv, char **envp) {
         lc_sysret fd = lc_kernel_open_file(argv[2], O_RDONLY, 0);
         if (fd < 0)
             die2("unit: cannot open ", argv[2]);
-        sha256_ctx ctx;
-        sha256_init(&ctx);
+        lc_sha256_context ctx;
+        lc_sha256_start(&ctx);
         for (;;) {
             lc_sysret n = lc_kernel_read_retry((int32_t)fd, piece, (size_t)size);
             if (n < 0)
                 die2("unit: cannot read ", argv[2]);
             if (n == 0)
                 break;
-            sha256_update(&ctx, piece, (size_t)n);
+            lc_sha256_add(&ctx, piece, (size_t)n);
         }
-        uint8_t digest[SHA256_BYTES];
-        char hex[SHA256_HEX + 1];
-        sha256_final(&ctx, digest);
-        sha256_hex(digest, hex);
-        /* what sha256_hex writes is what sha256_hex_ok takes */
-        if (!sha256_hex_ok(hex))
-            die("unit: sha256_hex wrote what sha256_hex_ok refuses");
+        uint8_t digest[LC_SHA256_BYTES];
+        char hex[LC_SHA256_HEX + 1];
+        lc_sha256_finish(&ctx, digest);
+        lc_sha256_hex(digest, hex);
+        /* what lc_sha256_hex writes is what lc_sha256_hex_valid takes */
+        if (!lc_sha256_hex_valid(hex, lc_string_length(hex)))
+            die("unit: lc_sha256_hex wrote what lc_sha256_hex_valid refuses");
         put(hex);
         put("\n");
         return 0;
+    }
+    if (argc == 3 && streq(argv[1], "inflate")) {
+        static uint8_t piece[65536];
+        static const char *const hows[INFLATE_FAILURES] = {
+            [INFLATE_OK] = "ok", [INFLATE_WRONG] = "wrong", [INFLATE_CUT] = "cut", [INFLATE_UNREAD] = "unread",
+            [INFLATE_UNWRITTEN] = "unwritten", [INFLATE_CONFINE] = "confine", [INFLATE_ENDED] = "ended",
+        };
+        lc_sysret fd = lc_kernel_open_file(argv[2], O_RDONLY | O_CLOEXEC, 0);
+        if (fd < 0)
+            die2("unit: cannot open ", argv[2]);
+        image_inflater inflater;
+        if (image_inflate_start((int32_t)fd, &inflater) != 0)
+            die("unit: cannot start the inflater");
+        lc_kernel_close_file((int32_t)fd);
+        print_str(STDERR, "inflater ");
+        lc_print_unsigned(STDERR, (uint64_t)inflater.pid);
+        lc_print_char(STDERR, '\n');
+        lc_sysret n;
+        while ((n = lc_kernel_read_retry(inflater.data, piece, sizeof(piece))) > 0)
+            if (lc_kernel_write_all(STDOUT, piece, (size_t)n) != n)
+                die("unit: cannot write what the inflater unpacked");
+        lc_kernel_close_file(inflater.data);
+        image_inflated how = image_inflate_end(&inflater);
+        if (n < 0)
+            die("unit: cannot read what the inflater unpacked");
+        print_str(STDERR, hows[how.failure]);
+        lc_print_char(STDERR, ' ');
+        lc_print_unsigned(STDERR, how.at);
+        print_str(STDERR, "\nsaid: ");
+        image_inflate_say(&how);
+        lc_print_char(STDERR, '\n');
+        return how.failure == INFLATE_OK ? 0 : 1;
     }
     if (argc >= 4 && argc <= 7 && streq(argv[1], "tar")) {
         static tar_writer w;
@@ -2140,7 +2535,7 @@ int main(int argc, char **argv, char **envp) {
         if (out < 0)
             die2("unit: cannot write ", argv[3]);
         to.fd = (int32_t)out;
-        sha256_init(&to.hash);
+        lc_sha256_start(&to.hash);
         w.sink = unit_tar_write;
         w.to = &to;
         if (tar_write_tree(&w, (int32_t)dirfd) != 0) {
@@ -2151,10 +2546,10 @@ int main(int argc, char **argv, char **envp) {
             put("\n");
             return 1;
         }
-        uint8_t digest[SHA256_BYTES];
-        char hex[SHA256_HEX + 1];
-        sha256_final(&to.hash, digest);
-        sha256_hex(digest, hex);
+        uint8_t digest[LC_SHA256_BYTES];
+        char hex[LC_SHA256_HEX + 1];
+        lc_sha256_finish(&to.hash, digest);
+        lc_sha256_hex(digest, hex);
         put("entries ");
         put_int64((int64_t)w.entries);
         put("sockets ");
@@ -2195,7 +2590,7 @@ int main(int argc, char **argv, char **envp) {
         if (dirfd < 0 || out < 0)
             die("unit: cannot open the directory or the archive");
         to.fd = (int32_t)out;
-        sha256_init(&to.hash);
+        lc_sha256_start(&to.hash);
         w.sink = unit_tar_write;
         w.to = &to;
         if (tar_write_one(&w, (int32_t)dirfd, argv[3], argv[4]) != 0) {
@@ -2283,8 +2678,8 @@ int main(int argc, char **argv, char **envp) {
             put("\n");
             return 1;
         }
-        char hex[SHA256_HEX + 1];
-        sha256_hex(r.digest, hex);
+        char hex[LC_SHA256_HEX + 1];
+        lc_sha256_hex(r.digest, hex);
         put("entries ");
         put_int64((int64_t)r.entries);
         put("devices ");
@@ -2425,12 +2820,14 @@ int main(int argc, char **argv, char **envp) {
         for (int i = 3; i < argc && n < sizeof(groups) / sizeof(groups[0]); i++)
             if (!parse_u32_text(argv[i], &groups[n++]))
                 return 2;
-        static char text[USERNS_MAP_TEXT_MAX + 64];
-        if (!userns_gid_map_text(text, sizeof(text), start, groups, n)) {
+        lc_id_range map[1 + MAX_DEVICES];
+        size_t lines = n > MAX_DEVICES ? 0 : userns_gid_map(map, start, groups, n);
+        if (lines == 0) {
             put("refused\n");
             return 1;
         }
-        put(text);
+        for (size_t i = 0; i < lines; i++)
+            put_map_line("", &map[i]);
         return 0;
     }
     if (argc == 3 && streq(argv[1], "devgroups")) {
@@ -2484,7 +2881,7 @@ int main(int argc, char **argv, char **envp) {
         return 0;
     }
     if (argc == 3 && streq(argv[1], "sha256-name")) {
-        put(sha256_hex_ok(argv[2]) ? "ok\n" : "refused\n");
+        put(lc_sha256_hex_valid(argv[2], lc_string_length(argv[2])) ? "ok\n" : "refused\n");
         return 0;
     }
     if (argc == 3 && (streq(argv[1], "nameservers") || streq(argv[1], "dnslist"))) {
@@ -2543,7 +2940,7 @@ int main(int argc, char **argv, char **envp) {
         put_result(each_listed_pid(argv[2], put_pid));
         return 0;
     }
-    die("usage: unit run|quiet <program> [args...] | unit capture <size> <program> [args...] | unit status <n>\n"
+    die("usage: unit run|quiet <program> [args...] | unit capture <size> <program> [args...]\n"
         "       unit mount <source> <target> <fstype> <flags> <data> | unit mkdirs <path> | unit loopback\n"
         "       unit caps | unit sandbox <program> [args...] | unit maskproc | unit noipv6 <pid>\n"
         "       unit seconds <text> | unit streams <file> | unit init <how> confined|open <seconds> <hook script | -> <log file | -> [<grace>]\n"

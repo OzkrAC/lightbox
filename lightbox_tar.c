@@ -2,6 +2,7 @@
 #include "lightbox_seccomp.h"
 
 #include <lightc/memory.h>
+#include <lightc/sort.h>
 
 /*
  * tar, as the layers of an image have it: a writer (ROADMAP I.2) and, after
@@ -171,20 +172,13 @@ static int emit_padding(struct out *o, uint64_t size) {
     return over ? emit(o, zeros, TAR_BLOCK - over) : 0;
 }
 
-static int text_compare(const char *a, const char *b) {
-    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
-    while (*x && *x == *y) {
-        x++;
-        y++;
-    }
-    return (int)*x - (int)*y;
+/* lightc's comparisons, of C strings: by their bytes, a shorter one first */
+static int32_t text_compare(const char *a, const char *b) {
+    return lc_string_compare(a, lc_string_length(a), b, lc_string_length(b));
 }
 
 static bool starts_with(const char *text, const char *prefix) {
-    while (*prefix)
-        if (*text++ != *prefix++)
-            return false;
-    return true;
+    return lc_string_starts_with(text, lc_string_length(text), prefix, lc_string_length(prefix));
 }
 
 /* ─── Headers ───────────────────────────────────────────────────────────── */
@@ -309,8 +303,8 @@ static bool attribute_is_carried(const char *name) {
 /* The value of an attribute into xattr_value: its length, -1 for one that
  * is gone again, or -2 once a failure is said. */
 static int64_t attribute_value(struct out *o, int32_t fd, const char *name) {
-    lc_sysret n = lb_sys_fgetxattr(fd, name, o->xattr_value, XATTR_VALUE_MAX);
-    if (n == -LB_ENODATA)
+    lc_sysret n = lc_kernel_fgetxattr(fd, name, o->xattr_value, XATTR_VALUE_MAX);
+    if (n == -LC_ERR_NODATA)
         return -1;
     if (n < 0) {
         (void)fail(o, "has an attribute that cannot be read");
@@ -333,8 +327,8 @@ static int64_t attribute_value(struct out *o, int32_t fd, const char *name) {
  */
 static int take_attributes(struct out *o, int32_t fd, bool *opaque) {
     *opaque = false;
-    lc_sysret listed = lb_sys_flistxattr(fd, o->xattr_names, XATTR_LIST_MAX);
-    if (listed == 0 || listed == -LB_EOPNOTSUPP)
+    lc_sysret listed = lc_kernel_flistxattr(fd, o->xattr_names, XATTR_LIST_MAX);
+    if (listed == 0 || listed == -LC_ERR_OPNOTSUPP)
         return 0;
     if (listed < 0)
         return fail(o, "has attributes that cannot be listed");
@@ -392,11 +386,11 @@ static int write_dir(struct out *o, int32_t dirfd);
 
 /* The first name a file with several names was written under, or NULL for
  * one that is seen now, whose name in path is then kept as that. */
-static const char *first_name(struct out *o, const struct lb_statx *st, bool *failed) {
-    uint32_t *head = &o->link_heads[st->stx_ino % LINK_BUCKETS];
+static const char *first_name(struct out *o, const lc_file_info *st, bool *failed) {
+    uint32_t *head = &o->link_heads[st->inode % LINK_BUCKETS];
     for (uint32_t at = *head; at; ) {
         const struct link *l = (const struct link *)o->links.data + (at - 1);
-        if (l->ino == st->stx_ino && l->dev_major == st->stx_dev_major && l->dev_minor == st->stx_dev_minor)
+        if (l->ino == st->inode && l->dev_major == st->dev_major && l->dev_minor == st->dev_minor)
             return (const char *)o->link_names.data + l->name;
         at = l->next;
     }
@@ -407,9 +401,9 @@ static const char *first_name(struct out *o, const struct lb_statx *st, bool *fa
         return NULL;
     }
     struct link *l = (struct link *)o->links.data + count;
-    l->ino = st->stx_ino;
-    l->dev_major = st->stx_dev_major;
-    l->dev_minor = st->stx_dev_minor;
+    l->ino = st->inode;
+    l->dev_major = st->dev_major;
+    l->dev_minor = st->dev_minor;
     l->name = (uint32_t)o->link_names.used;
     l->next = *head;
     *head = (uint32_t)count + 1;
@@ -420,18 +414,18 @@ static const char *first_name(struct out *o, const struct lb_statx *st, bool *fa
 }
 
 /* A regular file: its header, with its attributes before it, and its bytes. */
-static int write_regular(struct out *o, int32_t dirfd, const char *name, const struct lb_statx *seen, struct entry *e) {
+static int write_regular(struct out *o, int32_t dirfd, const char *name, const lc_file_info *seen, struct entry *e) {
     lc_sysret fd = lc_kernel_open_file_at(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
     if (fd < 0)
         return fail(o, "cannot be opened");
-    struct lb_statx st;
+    lc_file_info st;
     bool opaque;
     int rc = -1;
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE | LB_STATX_INO | LB_STATX_SIZE, &st) < 0 ||
-        (st.stx_mode & LB_S_IFMT) != LB_S_IFREG || st.stx_ino != seen->stx_ino) {
+    if (lc_file_stat_fd((int32_t)fd, &st).error ||
+        st.type != LC_DT_REG || st.inode != seen->inode) {
         rc = fail(o, "changed while it was read");
     } else if (take_attributes(o, (int32_t)fd, &opaque) == 0) {
-        e->size = st.stx_size;
+        e->size = st.size;
         rc = put_header(o, e);
         for (uint64_t left = e->size; rc == 0 && left; ) {
             size_t want = left < COPY_BUFFER ? (size_t)left : COPY_BUFFER;
@@ -452,15 +446,15 @@ static int write_regular(struct out *o, int32_t dirfd, const char *name, const s
 
 /* A directory: its header, the mark of an overlay's opaque one, and what is
  * in it. */
-static int write_subdir(struct out *o, int32_t dirfd, const char *name, const struct lb_statx *seen, struct entry *e) {
+static int write_subdir(struct out *o, int32_t dirfd, const char *name, const lc_file_info *seen, struct entry *e) {
     lc_sysret fd = lc_kernel_open_file_at(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
     if (fd < 0)
         return fail(o, "cannot be opened");
-    struct lb_statx st;
+    lc_file_info st;
     bool opaque;
     int rc = -1;
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE | LB_STATX_INO, &st) < 0 ||
-        (st.stx_mode & LB_S_IFMT) != LB_S_IFDIR || st.stx_ino != seen->stx_ino) {
+    if (lc_file_stat_fd((int32_t)fd, &st).error ||
+        st.type != LC_DT_DIR || st.inode != seen->inode) {
         rc = fail(o, "changed while it was read");
     } else if (o->len + sizeof(OPAQUE_MARK) + 1 > TAR_PATH_MAX) {
         rc = fail(o, "has a name too long for an archive");
@@ -502,39 +496,37 @@ static int write_entry_as(struct out *o, int32_t dirfd, const char *name, const 
     lc_bytes_copy(o->path + o->len, as, name_len + 1);
     o->len += name_len;
 
-    struct lb_statx st;
-    if (lb_sys_statx(dirfd, name, AT_SYMLINK_NOFOLLOW,
-                     LB_STATX_TYPE | LB_STATX_MODE | LB_STATX_NLINK | LB_STATX_UID | LB_STATX_GID |
-                     LB_STATX_MTIME | LB_STATX_INO | LB_STATX_SIZE, &st) < 0)
+    lc_file_info st;
+    if (lc_file_stat_at(dirfd, name, AT_SYMLINK_NOFOLLOW, &st).error)
         return fail(o, "cannot be looked at");
     if (!o->w->plain && starts_with(as, WHITEOUT_PREFIX))
         return fail(o, "has a name that begins with .wh., which in an image marks what a layer removes");
 
-    struct entry e = { .mode = st.stx_mode & (o->w->no_setid ? 01777u : 07777u), .mtime = st.stx_mtime_sec };
+    struct entry e = { .mode = st.mode & (o->w->no_setid ? 01777u : 07777u), .mtime = st.modified.seconds };
     /* What an overlay marks a file of its base as taken out with, the device
      * 0:0, is made by the kernel as whoever mounted the overlay, which is
      * host root and nobody of the container's range: its mark is root's in
      * the image, whoever the device belongs to. */
-    bool taken_out = o->w->overlay && (st.stx_mode & LB_S_IFMT) == LB_S_IFCHR && st.stx_rdev_major == 0 &&
-                     st.stx_rdev_minor == 0;
+    bool taken_out = o->w->overlay && st.type == LC_DT_CHR && st.rdev_major == 0 &&
+                     st.rdev_minor == 0;
     if (!taken_out && !o->w->owners_root &&
-        (!shifted_id(st.stx_uid, o->w->uid_start, &e.uid) || !shifted_id(st.stx_gid, o->w->gid_start, &e.gid)))
+        (!shifted_id(st.uid, o->w->uid_start, &e.uid) || !shifted_id(st.gid, o->w->gid_start, &e.gid)))
         return fail(o, "belongs to an id outside the container's range");
 
-    switch (st.stx_mode & LB_S_IFMT) {
-    case LB_S_IFREG: {
+    switch (st.type) {
+    case LC_DT_REG: {
         bool failed = false;
         e.type = '0';
-        if (st.stx_nlink > 1 && (e.link = first_name(o, &st, &failed)) != NULL)
+        if (st.links > 1 && (e.link = first_name(o, &st, &failed)) != NULL)
             e.type = '1';
         if (failed)
             return fail(o, "there is no memory for the files with several names");
         return e.type == '1' ? put_header(o, &e) : write_regular(o, dirfd, name, &st, &e);
     }
-    case LB_S_IFDIR:
+    case LC_DT_DIR:
         e.type = '5';
         return write_subdir(o, dirfd, name, &st, &e);
-    case LB_S_IFLNK: {
+    case LC_DT_LNK: {
         lc_sysret n = lc_kernel_readlinkat(dirfd, name, o->target, TAR_PATH_MAX);
         if (n <= 0)
             return fail(o, "is a link that cannot be read");
@@ -546,7 +538,7 @@ static int write_entry_as(struct out *o, int32_t dirfd, const char *name, const 
         e.link = o->target;
         return put_header(o, &e);
     }
-    case LB_S_IFCHR:
+    case LC_DT_CHR:
         if (taken_out) {
             /* taken out of the base: .wh.<name>, in the place of the name */
             size_t dir_len = o->len - name_len;
@@ -557,15 +549,15 @@ static int write_entry_as(struct out *o, int32_t dirfd, const char *name, const 
             return put_header(o, &e);
         }
         [[fallthrough]];
-    case LB_S_IFBLK:
-        e.type = (st.stx_mode & LB_S_IFMT) == LB_S_IFCHR ? '3' : '4';
-        e.dev_major = st.stx_rdev_major;
-        e.dev_minor = st.stx_rdev_minor;
+    case LC_DT_BLK:
+        e.type = st.type == LC_DT_CHR ? '3' : '4';
+        e.dev_major = st.rdev_major;
+        e.dev_minor = st.rdev_minor;
         return put_header(o, &e);
-    case LB_S_IFIFO:
+    case LC_DT_FIFO:
         e.type = '6';
         return put_header(o, &e);
-    case LB_S_IFSOCK:
+    case LC_DT_SOCK:
         /* of a process that is gone with the container's last stop */
         o->w->sockets++;
         return 0;
@@ -578,21 +570,12 @@ static int write_entry(struct out *o, int32_t dirfd, const char *name) {
     return write_entry_as(o, dirfd, name, name);
 }
 
-/* the heap of a heapsort: names by their bytes */
-static void sift(uint32_t *order, size_t root, size_t end, const char *names) {
-    for (;;) {
-        size_t child = 2 * root + 1;
-        if (child >= end)
-            return;
-        if (child + 1 < end && text_compare(names + order[child], names + order[child + 1]) < 0)
-            child++;
-        if (text_compare(names + order[root], names + order[child]) >= 0)
-            return;
-        uint32_t held = order[root];
-        order[root] = order[child];
-        order[child] = held;
-        root = child;
-    }
+/* names by their bytes, for lc_sort: the offsets of two names in context.
+ * The names of one directory are never the same, so the order is the same
+ * whatever order lc_sort, which is not stable, met them in. */
+static int32_t name_order(const void *a, const void *b, void *context) {
+    const char *names = context;
+    return text_compare(names + *(const uint32_t *)a, names + *(const uint32_t *)b);
 }
 
 /* What is in a directory, whose name, with its slash, is in path: its
@@ -622,14 +605,7 @@ static int write_dir(struct out *o, int32_t dirfd) {
             sorted[i] = (uint32_t)at;
             at += lc_string_length(text + at) + 1;
         }
-        for (size_t i = count / 2; i-- > 0; )
-            sift(sorted, i, count, text);
-        for (size_t end = count; end-- > 1; ) {
-            uint32_t held = sorted[0];
-            sorted[0] = sorted[end];
-            sorted[end] = held;
-            sift(sorted, 0, end, text);
-        }
+        lc_sort(sorted, count, sizeof(uint32_t), name_order, (void *)(uintptr_t)text);
         for (size_t i = 0; i < count && rc == 0; i++) {
             rc = write_entry(o, dirfd, text + sorted[i]);
             /* the directory's own name again, for the next entry or a failure's */
@@ -807,7 +783,7 @@ struct outcome {
     uint32_t failure;                   /* a read_failure */
     uint32_t at_len;
     uint64_t entries, devices, attributes_left, bytes;
-    uint8_t  digest[SHA256_BYTES];
+    uint8_t  digest[LC_SHA256_BYTES];
     char     at[TAR_PATH_MAX];
 };
 
@@ -846,7 +822,7 @@ struct in {
     uint8_t     *buffer;                /* COPY_BUFFER bytes of the archive */
     size_t       have, at;              /* how many are in it, and how many of those are taken */
     bool         ended;
-    sha256_ctx   hash;
+    lc_sha256_context   hash;
     uint64_t     bytes, entries, devices, attributes_left;
     uint8_t     *listing;               /* LIST_BUFFER bytes: the entries of a directory */
 
@@ -979,7 +955,7 @@ static int more(struct in *in) {
         in->ended = true;
         return 0;
     }
-    sha256_update(&in->hash, in->buffer, (size_t)n);
+    lc_sha256_add(&in->hash, in->buffer, (size_t)n);
     in->bytes += (uint64_t)n;
     return 1;
 }
@@ -1280,8 +1256,8 @@ static int give_attributes(struct in *in, int32_t fd) {
             return lose(in, READ_RECORDS);
         if (record_attribute(&rec, name) != 1)
             continue;
-        lc_sysret rc = lb_sys_fsetxattr(fd, name, rec.value, rec.value_len);
-        if (rc == -LB_EOPNOTSUPP)
+        lc_sysret rc = lc_kernel_fsetxattr(fd, name, rec.value, rec.value_len, 0);
+        if (rc == -LC_ERR_OPNOTSUPP)
             in->attributes_left++;
         else if (rc < 0)
             return lose(in, READ_ATTRIBUTE);
@@ -1377,27 +1353,27 @@ static enum mark mark_of(char *name, size_t *len, bool is_file) {
 static int enter(const char *name, int32_t flags) {
     lc_sysret fd = lc_kernel_open_file_at(AT_FDCWD, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | flags, 0);
     if (fd < 0)
-        return fd == -LB_ENOENT || fd == -LB_ENOTDIR || fd == -LB_ELOOP ? 1 : -1;
-    lc_sysret rc = lb_sys_fchdir((int32_t)fd);
+        return fd == -LC_ERR_NOENT || fd == -LC_ERR_NOTDIR || fd == -LC_ERR_LOOP ? 1 : -1;
+    lc_sysret rc = lc_kernel_fchdir((int32_t)fd);
     lc_kernel_close_file((int32_t)fd);
     return rc < 0 ? -1 : 0;
 }
 
 static bool is_directory(const char *name) {
-    struct lb_statx st;
-    return lb_sys_statx(AT_FDCWD, name, AT_SYMLINK_NOFOLLOW, LB_STATX_TYPE, &st) == 0 &&
-           (st.stx_mode & LB_S_IFMT) == LB_S_IFDIR;
+    lc_file_info st;
+    return !lc_file_stat_at(AT_FDCWD, name, AT_SYMLINK_NOFOLLOW, &st).error &&
+           st.type == LC_DT_DIR;
 }
 
 /* an empty directory or anything that is none, in the directory the process
  * stands in: 0 when it is gone, 1 for a directory that has something in it */
 static int remove_one(const char *name) {
     lc_sysret rc = lc_kernel_unlinkat(AT_FDCWD, name, 0);
-    if (rc == -LB_EISDIR)
+    if (rc == -LC_ERR_ISDIR)
         rc = lc_kernel_unlinkat(AT_FDCWD, name, AT_REMOVEDIR);
-    if (rc == 0 || rc == -LB_ENOENT)
+    if (rc == 0 || rc == -LC_ERR_NOENT)
         return 0;
-    return rc == -LB_ENOTEMPTY || rc == -LB_EEXIST ? 1 : -1;
+    return rc == -LC_ERR_NOTEMPTY || rc == -LC_ERR_EXIST ? 1 : -1;
 }
 
 /*
@@ -1512,15 +1488,15 @@ static int enter_parent(char *path, const char **base) {
 /* Takes away what is at a name from the root, whatever it is. */
 static int take_away(struct in *in, char *path) {
     lc_sysret rc = lc_kernel_unlinkat(AT_FDCWD, path, 0);
-    if (rc == -LB_EISDIR)
+    if (rc == -LC_ERR_ISDIR)
         rc = lc_kernel_unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
-    if (rc == 0 || rc == -LB_ENOENT)
+    if (rc == 0 || rc == -LC_ERR_NOENT)
         return 0;
-    if (rc != -LB_ENOTEMPTY && rc != -LB_EEXIST)
+    if (rc != -LC_ERR_NOTEMPTY && rc != -LC_ERR_EXIST)
         return -1;
     const char *base;
     int result = enter_parent(path, &base) == 0 ? remove_here(in, base) : -1;
-    if (lb_sys_fchdir(in->root) < 0)
+    if (lc_kernel_fchdir(in->root) < 0)
         result = -1;
     return result;
 }
@@ -1538,7 +1514,7 @@ static int whiteout_in_tree(struct in *in) {
             rc = enter(base, O_NOFOLLOW) == 0 ? clear_lower(in) : -1;
         }
     }
-    if (lb_sys_fchdir(in->root) < 0)
+    if (lc_kernel_fchdir(in->root) < 0)
         rc = -1;
     /* with no directory for the name to be in, there is nothing to take out */
     return rc < 0 ? lose(in, READ_TAKE_OUT) : 0;
@@ -1552,7 +1528,7 @@ static int opaque_in_tree(struct in *in) {
         in->walk_len = copy_text(in->walk, in->name);
         rc = clear_lower(in);
     }
-    if (lb_sys_fchdir(in->root) < 0)
+    if (lc_kernel_fchdir(in->root) < 0)
         rc = -1;
     return rc < 0 ? lose(in, READ_TAKE_OUT) : 0;
 }
@@ -1579,8 +1555,8 @@ static int entry_ids(struct in *in, const struct head *h, uint32_t *uid, uint32_
  * no name, of what a descriptor is open on. The time of its last reading is
  * left as it is. */
 static lc_sysret set_time(int32_t dirfd, const char *name, int64_t sec, uint32_t nsec) {
-    const lc_timespec times[2] = { { 0, LB_UTIME_OMIT }, { sec, nsec } };
-    return lb_sys_utimensat(dirfd, name, times, name ? AT_SYMLINK_NOFOLLOW : 0);
+    const lc_timespec times[2] = { { 0, UTIME_OMIT }, { sec, nsec } };
+    return lc_kernel_utimensat(dirfd, name, times, name ? AT_SYMLINK_NOFOLLOW : 0);
 }
 
 /* The directories a name goes through, made where they are missing, as the
@@ -1602,17 +1578,17 @@ static lc_sysret make_once(const struct in *in, char kind, uint32_t mode) {
     switch (kind) {
     case '0':
         return lc_kernel_open_file_at(AT_FDCWD, in->name,
-                                      O_WRONLY | O_CREAT | LB_O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                                      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     case '1':
-        return lb_sys_linkat(AT_FDCWD, in->link, AT_FDCWD, in->name, 0);
+        return lc_kernel_linkat(AT_FDCWD, in->link, AT_FDCWD, in->name, 0);
     case '2':
         return lc_kernel_symlinkat(in->link, AT_FDCWD, in->name);
     case '5':
         return lc_kernel_mkdirat(AT_FDCWD, in->name, 0700);
     case '6':
-        return lc_kernel_mknodat(AT_FDCWD, in->name, (int32_t)(LB_S_IFIFO | mode), 0);
+        return lc_kernel_mknodat(AT_FDCWD, in->name, (int32_t)(S_IFIFO | mode), 0);
     default:
-        return lc_kernel_mknodat(AT_FDCWD, in->name, (int32_t)(LB_S_IFCHR | mode), 0);
+        return lc_kernel_mknodat(AT_FDCWD, in->name, (int32_t)(S_IFCHR | mode), 0);
     }
 }
 
@@ -1625,11 +1601,11 @@ static lc_sysret make_once(const struct in *in, char kind, uint32_t mode) {
  */
 static lc_sysret make(struct in *in, char kind, uint32_t mode) {
     lc_sysret rc = make_once(in, kind, mode);
-    if (rc == -LB_ENOENT) {
+    if (rc == -LC_ERR_NOENT) {
         make_parents(in, in->name);
         rc = make_once(in, kind, mode);
     }
-    if (rc == -LB_EEXIST) {
+    if (rc == -LC_ERR_EXIST) {
         if (kind == '5' && is_directory(in->name))
             return 0;
         if (take_away(in, in->name) != 0)
@@ -1643,11 +1619,11 @@ static lc_sysret make(struct in *in, char kind, uint32_t mode) {
  * in the one order in which none undoes another: a new owner takes a file's
  * capabilities and its set-id bits away. */
 static int finish(struct in *in, int32_t fd, const struct head *h, uint32_t uid, uint32_t gid) {
-    if (lc_kernel_fchownat(fd, "", uid, gid, LB_AT_EMPTY_PATH) < 0)
+    if (lc_kernel_fchownat(fd, "", uid, gid, AT_EMPTY_PATH) < 0)
         return lose(in, READ_OWNER);
     if (in->ahead.attributes && give_attributes(in, fd) != 0)
         return -1;
-    if (lb_sys_fchmod(fd, h->mode) < 0)
+    if (lc_kernel_fchmod(fd, h->mode) < 0)
         return lose(in, READ_MODE);
     return 0;
 }
@@ -1707,11 +1683,11 @@ static int make_other(struct in *in, char kind, const struct head *h, uint32_t u
 static int make_second_name(struct in *in) {
     size_t len;
     bool slash;
-    struct lb_statx st;
+    lc_file_info st;
     if (clean_name(in, in->link, &len, &slash, READ_LINK_ABSOLUTE, READ_LINK_DOTDOT) != 0)
         return -1;
-    if (!len || lb_sys_statx(AT_FDCWD, in->link, AT_SYMLINK_NOFOLLOW, LB_STATX_TYPE, &st) < 0 ||
-        (st.stx_mode & LB_S_IFMT) == LB_S_IFDIR)
+    if (!len || lc_file_stat_at(AT_FDCWD, in->link, AT_SYMLINK_NOFOLLOW, &st).error ||
+        st.type == LC_DT_DIR)
         return lose(in, READ_LINK);
     return make(in, '1', 0) < 0 ? -1 : 0;
 }
@@ -1725,7 +1701,7 @@ static int opaque_in_upper(struct in *in) {
     if (!in->name_len)
         return lose(in, READ_OPAQUE);
     lc_sysret fd = lc_kernel_open_file_at(AT_FDCWD, in->name, flags, 0);
-    if (fd == -LB_ENOENT) {
+    if (fd == -LC_ERR_NOENT) {
         /* the mark came before its directory, or the archive has none for it */
         make_parents(in, in->name);
         if (lc_kernel_mkdirat(AT_FDCWD, in->name, 0755) == 0)
@@ -1736,7 +1712,7 @@ static int opaque_in_upper(struct in *in) {
     if (fd < 0)
         return lose(in, READ_OPAQUE);
     const char *attribute = in->r->into == TAR_INTO_UPPER ? "trusted.overlay.opaque" : "user.overlay.opaque";
-    lc_sysret rc = lb_sys_fsetxattr((int32_t)fd, attribute, "y", 1);
+    lc_sysret rc = lc_kernel_fsetxattr((int32_t)fd, attribute, "y", 1, 0);
     lc_kernel_close_file((int32_t)fd);
     return rc < 0 ? lose(in, READ_OPAQUE) : 0;
 }
@@ -1957,28 +1933,12 @@ static int unpack(struct in *in) {
  * have little more than the directory it fills. 0, or -1.
  */
 static int confine(int32_t source, int32_t root, int32_t say) {
-    int32_t keep[3] = { source, root, say };
-    for (int i = 0; i < 3; i++)
-        for (int j = i + 1; j < 3; j++)
-            if (keep[j] < keep[i]) {
-                int32_t t = keep[i];
-                keep[i] = keep[j];
-                keep[j] = t;
-            }
-    if (keep[0] < 0 || keep[0] == keep[1] || keep[1] == keep[2])
-        return -1;
-    uint32_t from = 0;
-    for (int i = 0; i < 3; i++) {
-        if ((uint32_t)keep[i] > from && lb_sys_close_range(from, (uint32_t)keep[i] - 1, 0) < 0)
-            return -1;
-        from = (uint32_t)keep[i] + 1;
-    }
-    if (lb_sys_close_range(from, ~0U, 0) < 0)
+    if (close_all_fds_but(source, root, say) != 0)
         return -1;
     static struct lb_sock_filter filter[LB_SECCOMP_UNPACK_PROG_LEN];
     struct lb_sock_fprog prog = { .len = (uint16_t)lb_seccomp_build_unpack(filter), .filter = filter };
-    if (prog.len != LB_SECCOMP_UNPACK_PROG_LEN || lc_kernel_prctl(LB_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
-        lc_kernel_prctl(LB_PR_SET_SECCOMP, LB_SECCOMP_MODE_FILTER, (uint64_t)&prog, 0, 0) < 0)
+    if (prog.len != LB_SECCOMP_UNPACK_PROG_LEN || lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
+        lc_kernel_prctl(PR_SET_SECCOMP, LB_SECCOMP_MODE_FILTER, (uint64_t)&prog, 0, 0) < 0)
         return -1;
     return 0;
 }
@@ -1989,12 +1949,12 @@ static _Noreturn void unpack_and_end(tar_reader *r, int32_t dirfd, int32_t say) 
     static struct in in;
     static struct outcome out;
     in.r = r;
-    sha256_init(&in.hash);
+    lc_sha256_start(&in.hash);
 
     lc_result_ptr buffer = lc_allocate_pages(COPY_PAGES);
     lc_result_ptr listing = lc_allocate_pages(LIST_PAGES);
     lc_sysret root = -1;
-    if (lb_sys_fchdir(dirfd) < 0 || lb_sys_chroot(".") < 0 ||
+    if (lc_kernel_fchdir(dirfd) < 0 || lc_kernel_chroot(".") < 0 ||
         (root = lc_kernel_open_file_at(AT_FDCWD, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)) < 0) {
         (void)lose(&in, READ_NO_ROOT);
     } else if (lc_ptr_is_err(buffer) || lc_ptr_is_err(listing)) {
@@ -2004,7 +1964,7 @@ static _Noreturn void unpack_and_end(tar_reader *r, int32_t dirfd, int32_t say) 
         in.buffer = buffer.value;
         in.listing = listing.value;
         /* a mode is the archive's, with nothing taken from it */
-        (void)lb_sys_umask(0);
+        (void)lc_kernel_umask(0);
         if (confine(r->source_fd, (int32_t)root, say) != 0)
             (void)lose(&in, READ_CONFINE);
         else
@@ -2016,7 +1976,7 @@ static _Noreturn void unpack_and_end(tar_reader *r, int32_t dirfd, int32_t say) 
     out.devices = in.devices;
     out.attributes_left = in.attributes_left;
     out.bytes = in.bytes;
-    sha256_final(&in.hash, out.digest);
+    lc_sha256_finish(&in.hash, out.digest);
     out.at_len = (uint32_t)lc_string_length(in.name);
     lc_bytes_copy(out.at, in.name, out.at_len);
     lc_kernel_exit(lc_kernel_write_all(say, &out, sizeof(out)) == (lc_sysret)sizeof(out) ? 0 : 1);
@@ -2024,7 +1984,7 @@ static _Noreturn void unpack_and_end(tar_reader *r, int32_t dirfd, int32_t say) 
 
 int tar_read_tree(tar_reader *r, int32_t dirfd) {
     static struct outcome out;
-    int32_t pipe[2], status = 0;
+    int32_t pipe[2];
     r->entries = r->devices = r->attributes_left = r->bytes = 0;
     r->failure = NULL;
     r->failed_at[0] = '\0';
@@ -2043,24 +2003,17 @@ int tar_read_tree(tar_reader *r, int32_t dirfd) {
     lc_kernel_close_file(pipe[1]);
     lc_sysret got = pid < 0 ? -1 : lc_kernel_read_all(pipe[0], &out, sizeof(out));
     lc_kernel_close_file(pipe[0]);
-    while (pid > 0) {
-        lc_sysret waited = lc_kernel_wait_for_child((int32_t)pid, &status, 0);
-        if (waited == pid)
-            break;
-        if (waited != -LB_EINTR) {
-            status = -1;
-            break;
-        }
-    }
+    lc_wait_status status;
+    bool waited = pid > 0 && wait_child((int32_t)pid, &status) == 0;
 
     /* ended by its filter: a call the reader does not make */
-    if (pid > 0 && status != -1 && (status & 0x7f) == LB_SIGSYS) {
+    if (waited && status.state == LC_CHILD_KILLED && status.signal == LC_SIGSYS) {
         r->failure = read_failures[READ_CALL];
         return -1;
     }
     /* what came back is not taken on trust */
-    if (got != (lc_sysret)sizeof(out) || status != 0 || out.failure >= READ_FAILURES ||
-        out.at_len >= TAR_PATH_MAX) {
+    if (got != (lc_sysret)sizeof(out) || !waited || lc_wait_status_exit_code(&status) != 0 ||
+        out.failure >= READ_FAILURES || out.at_len >= TAR_PATH_MAX) {
         r->failure = read_failures[READ_PROCESS];
         return -1;
     }

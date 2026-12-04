@@ -12,12 +12,14 @@
  * lb_seccomp_build() and lb_seccomp_build_allow() turn the rows for the
  * target architecture into the program lightbox installs.
  *
- * Two more are for what lightbox runs on bytes from elsewhere (ROADMAP
- * I.12): the process that unpacks an archive, which may make the calls of
- * LB_SECCOMP_UNPACK and nothing else, and the host's gzip that unpacks a
- * compressed layer, which may make those of LB_SECCOMP_GZIP and is answered
- * ENOSYS for any other. lb_seccomp_build_unpack() and lb_seccomp_build_gzip()
- * write them.
+ * Two more are for processes of lightbox's own that are held tighter than a
+ * container: the process that unpacks an archive (ROADMAP I.12), which may
+ * make the calls of LB_SECCOMP_UNPACK and nothing else, and the relay of a
+ * box's published ports (N.1), which may make those of LB_SECCOMP_RELAY.
+ * lb_seccomp_build_unpack() and lb_seccomp_build_relay() write them. The
+ * inflater that unpacks a compressed layer (L.3) needs no program: it is in
+ * seccomp's strict mode, LB_SECCOMP_MODE_STRICT, in which the kernel allows
+ * read, write, exit and rt_sigreturn, and nothing else.
  *
  * Nothing here is taken on trust:
  *   tests/sys_check.c       compares every number and constant below with the
@@ -56,6 +58,7 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
 
 /* ─── Kernel constants ──────────────────────────────────────────────────── */
 
+#define LB_SECCOMP_MODE_STRICT       1
 #define LB_SECCOMP_MODE_FILTER       2
 
 #define LB_SECCOMP_RET_KILL_PROCESS  0x80000000U
@@ -95,11 +98,9 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
 #define LB_SECCOMP_NR_CLONE_AARCH64  220
 
 #define LB_SC_EPERM                  1
-#define LB_SC_ENOTTY                 25
 #define LB_SC_ENOSYS                 38
 
 #define LB_SECCOMP_PROT_EXEC         4U
-#define LB_SECCOMP_TCGETS            0x5401U
 #define LB_SECCOMP_NR_MMAP_X86_64    9
 #define LB_SECCOMP_NR_MMAP_AARCH64   222
 #define LB_SECCOMP_NR_EXECVE_X86_64  59
@@ -112,6 +113,24 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
 #define LB_SECCOMP_NR_SOCKET_AARCH64      198
 #define LB_SECCOMP_NR_SOCKETPAIR_X86_64   53
 #define LB_SECCOMP_NR_SOCKETPAIR_AARCH64  199
+#define LB_SECCOMP_NR_SETSOCKOPT_X86_64   54
+#define LB_SECCOMP_NR_SETSOCKOPT_AARCH64  208
+
+/*
+ * The socket options that let a socket send from an address that is not
+ * its own, the same on both targets: IP_FREEBIND of SOL_IP and
+ * IPV6_FREEBIND of SOL_IPV6. In both profiles, setsockopt of either answers
+ * EPERM (ROADMAP N.3). With either, IPv6 takes any source address that a
+ * socket gives with IPV6_PKTINFO, or binds to, though the box has no
+ * capability: the rules of --net outside, which know a box by its source
+ * address, would not know it. IPv4 refuses a source that is not the
+ * host's own without IP_TRANSPARENT, which needs CAP_NET_ADMIN; a box has
+ * no use for either option.
+ */
+#define LB_SECCOMP_SOL_IP            0
+#define LB_SECCOMP_IP_FREEBIND       15
+#define LB_SECCOMP_SOL_IPV6          41
+#define LB_SECCOMP_IPV6_FREEBIND     78
 
 /* AF_UNIX, AF_INET, AF_INET6 and AF_NETLINK, the same on both targets */
 #define LB_SECCOMP_AF_UNIX           1
@@ -621,73 +640,6 @@ struct lb_sock_fprog {
 #define LB_SECCOMP_RELAY_SOCKET_TYPE (1U | 04000U | 02000000U)
 
 /*
- * The host's gzip that unpacks a compressed layer (ROADMAP I.12), as nobody,
- * with no capability and a network of its own: what a program of a C
- * library's needs to start, to read its standard input and to write its
- * standard output, seen by tracing GNU gzip 1.14 with glibc, and a little
- * room for other libraries' ways. Every other call is answered ENOSYS, as a
- * kernel without it would. Beside these: execve only of the path lightbox
- * gave it, by the address of that path in lightbox's own memory, so that
- * once gzip runs no second program can be started; and ioctl only to ask
- * whether a descriptor is a terminal, which keeps the command's terminal,
- * its standard error, from being written into with TIOCSTI.
- *
- *   X(name, number on x86_64, number on aarch64)
- */
-#define LB_SECCOMP_GZIP(X) \
-    X(brk,                      12,  214) \
-    X(clock_gettime,           228,  113) \
-    X(close,                     3,   57) \
-    X(exit,                     60,   93) \
-    X(exit_group,              231,   94) \
-    X(faccessat,               269,   48) \
-    X(faccessat2,              439,  439) \
-    X(fadvise64,               221,  223) \
-    X(fcntl,                    72,   25) \
-    X(fstat,                     5,   80) \
-    X(futex,                   202,   98) \
-    X(getegid,                 108,  177) \
-    X(geteuid,                 107,  175) \
-    X(getgid,                  104,  176) \
-    X(getpid,                   39,  172) \
-    X(getrandom,               318,  278) \
-    X(gettid,                  186,  178) \
-    X(getuid,                  102,  174) \
-    X(lseek,                     8,   62) \
-    X(madvise,                  28,  233) \
-    X(mmap,                      9,  222) \
-    X(mprotect,                 10,  226) \
-    X(mremap,                   25,  216) \
-    X(munmap,                   11,  215) \
-    X(newfstatat,              262,   79) \
-    X(openat,                  257,   56) \
-    X(pread64,                  17,   67) \
-    X(prlimit64,               302,  261) \
-    X(read,                      0,   63) \
-    X(readlinkat,              267,   78) \
-    X(readv,                    19,   65) \
-    X(rseq,                    334,  293) \
-    X(rt_sigaction,             13,  134) \
-    X(rt_sigprocmask,           14,  135) \
-    X(rt_sigreturn,             15,  139) \
-    X(set_robust_list,         273,   99) \
-    X(set_tid_address,         218,   96) \
-    X(sigaltstack,             131,  132) \
-    X(statx,                   332,  291) \
-    X(uname,                    63,  160) \
-    X(write,                     1,   64) \
-    X(writev,                   20,   66)
-
-/* and those of x86_64 alone:  X(name, number on x86_64) */
-#define LB_SECCOMP_GZIP_X86_64(X) \
-    X(access,                   21) \
-    X(arch_prctl,              158) \
-    X(lstat,                     6) \
-    X(open,                      2) \
-    X(readlink,                 89) \
-    X(stat,                      4)
-
-/*
  * In both profiles, socket and socketpair are allowed for the families agents
  * use, and answer any other with EAFNOSUPPORT, as a kernel without that family
  * would. AF_UNIX, AF_INET, AF_INET6 and AF_NETLINK, which C libraries use to
@@ -725,6 +677,7 @@ struct lb_seccomp_mode {
 #  define LB_SECCOMP_NR_CLONE     LB_SECCOMP_NR_CLONE_X86_64
 #  define LB_SECCOMP_NR_SOCKET    LB_SECCOMP_NR_SOCKET_X86_64
 #  define LB_SECCOMP_NR_SOCKETPAIR LB_SECCOMP_NR_SOCKETPAIR_X86_64
+#  define LB_SECCOMP_NR_SETSOCKOPT LB_SECCOMP_NR_SETSOCKOPT_X86_64
 #  define LB_SECCOMP_PROG_HEAD    6
 #  define LB_SC_ROW(name, x86_64, aarch64, err)  { x86_64, err },
 #  define LB_SC_ROW_X86_64(name, nr, err)        { nr, err },
@@ -742,6 +695,7 @@ struct lb_seccomp_mode {
 #  define LB_SECCOMP_NR_CLONE     LB_SECCOMP_NR_CLONE_AARCH64
 #  define LB_SECCOMP_NR_SOCKET    LB_SECCOMP_NR_SOCKET_AARCH64
 #  define LB_SECCOMP_NR_SOCKETPAIR LB_SECCOMP_NR_SOCKETPAIR_AARCH64
+#  define LB_SECCOMP_NR_SETSOCKOPT LB_SECCOMP_NR_SETSOCKOPT_AARCH64
 #  define LB_SECCOMP_PROG_HEAD    4
 #  define LB_SC_ROW(name, x86_64, aarch64, err)  { aarch64, err },
 #  define LB_SC_ROW_X86_64(name, nr, err)
@@ -778,11 +732,6 @@ static const uint32_t LB_SECCOMP_RELAY_TABLE[] = {
     LB_SECCOMP_RELAY(LB_SC_ALLOW_ROW)
 };
 
-static const uint32_t LB_SECCOMP_GZIP_TABLE[] = {
-    LB_SECCOMP_GZIP(LB_SC_ALLOW_ROW)
-    LB_SECCOMP_GZIP_X86_64(LB_SC_ALLOW_ROW_X86_64)
-};
-
 #define LB_SC_FAMILY(af) af,
 static const uint32_t LB_SECCOMP_SOCKET_FAMILY_TABLE[] = { LB_SECCOMP_SOCKET_FAMILIES(LB_SC_FAMILY) };
 static const uint32_t LB_SECCOMP_SOCKETPAIR_FAMILY_TABLE[] = { LB_SECCOMP_SOCKETPAIR_FAMILIES(LB_SC_FAMILY) };
@@ -800,15 +749,15 @@ static const uint32_t LB_SECCOMP_SOCKETPAIR_FAMILY_TABLE[] = { LB_SECCOMP_SOCKET
 #define LB_SECCOMP_ALLOW_TABLE_LEN (sizeof(LB_SECCOMP_ALLOW_TABLE) / sizeof(LB_SECCOMP_ALLOW_TABLE[0]))
 #define LB_SECCOMP_UNPACK_TABLE_LEN (sizeof(LB_SECCOMP_UNPACK_TABLE) / sizeof(LB_SECCOMP_UNPACK_TABLE[0]))
 #define LB_SECCOMP_RELAY_TABLE_LEN (sizeof(LB_SECCOMP_RELAY_TABLE) / sizeof(LB_SECCOMP_RELAY_TABLE[0]))
-#define LB_SECCOMP_GZIP_TABLE_LEN (sizeof(LB_SECCOMP_GZIP_TABLE) / sizeof(LB_SECCOMP_GZIP_TABLE[0]))
 #define LB_SECCOMP_SOCKET_FAMILY_LEN \
     (sizeof(LB_SECCOMP_SOCKET_FAMILY_TABLE) / sizeof(LB_SECCOMP_SOCKET_FAMILY_TABLE[0]))
 #define LB_SECCOMP_SOCKETPAIR_FAMILY_LEN \
     (sizeof(LB_SECCOMP_SOCKETPAIR_FAMILY_TABLE) / sizeof(LB_SECCOMP_SOCKETPAIR_FAMILY_TABLE[0]))
 
-/* four and one per family for socket and for socketpair, in both */
+/* four and one per family for socket and for socketpair, and ten for
+ * setsockopt, in both */
 #define LB_SECCOMP_SOCKET_PROG_LEN \
-    (4 + LB_SECCOMP_SOCKET_FAMILY_LEN + 4 + LB_SECCOMP_SOCKETPAIR_FAMILY_LEN)
+    (4 + LB_SECCOMP_SOCKET_FAMILY_LEN + 4 + LB_SECCOMP_SOCKETPAIR_FAMILY_LEN + 10)
 
 /* Instructions in the deny-list: the head, two per row, those of the mode
  * rows and of socket and socketpair, four for clone and the final allow.
@@ -828,12 +777,10 @@ static const uint32_t LB_SECCOMP_SOCKETPAIR_FAMILY_TABLE[] = { LB_SECCOMP_SOCKET
     (LB_SECCOMP_ALLOW_PROG_LEN > LB_SECCOMP_PROG_LEN ? LB_SECCOMP_ALLOW_PROG_LEN : LB_SECCOMP_PROG_LEN)
 
 /* The one of the process that unpacks: the head, two per call, five for mmap
- * and the final kill. That of gzip: the head, two per call, seven for execve,
- * five for ioctl and the final ENOSYS. */
+ * and the final kill. */
 #define LB_SECCOMP_UNPACK_PROG_LEN (LB_SECCOMP_PROG_HEAD + 2 * LB_SECCOMP_UNPACK_TABLE_LEN + 5 + 1)
 /* That of the relay: the head, two per call, six for socket and the final kill. */
 #define LB_SECCOMP_RELAY_PROG_LEN (LB_SECCOMP_PROG_HEAD + 2 * LB_SECCOMP_RELAY_TABLE_LEN + 6 + 1)
-#define LB_SECCOMP_GZIP_PROG_LEN   (LB_SECCOMP_PROG_HEAD + 2 * LB_SECCOMP_GZIP_TABLE_LEN + 7 + 5 + 1)
 
 _Static_assert(LB_SECCOMP_PROG_LEN <= 4096, "the kernel accepts at most 4096 BPF instructions");
 _Static_assert(LB_SECCOMP_ALLOW_PROG_LEN <= 4096, "the kernel accepts at most 4096 BPF instructions");
@@ -905,6 +852,20 @@ static inline size_t lb_seccomp_program(struct lb_sock_filter *prog, int allow) 
         LB_STMT(LB_BPF_RET_K, LB_SECCOMP_RET_ERRNO | LB_SC_EAFNOSUPPORT);
         LB_STMT(LB_BPF_RET_K, LB_SECCOMP_RET_ALLOW);
     }
+
+    /* setsockopt: EPERM for IP_FREEBIND of SOL_IP and IPV6_FREEBIND of
+     * SOL_IPV6, the level its second argument and the option its third;
+     * any other is allowed, as both profiles allow the call */
+    LB_JUMP(LB_BPF_JEQ_K, LB_SECCOMP_NR_SETSOCKOPT, 0, 9);
+    LB_STMT(LB_BPF_LD_W_ABS, LB_SECCOMP_DATA_ARG_LO(1));
+    LB_JUMP(LB_BPF_JEQ_K, LB_SECCOMP_SOL_IPV6, 0, 2);
+    LB_STMT(LB_BPF_LD_W_ABS, LB_SECCOMP_DATA_ARG_LO(2));
+    LB_JUMP(LB_BPF_JEQ_K, LB_SECCOMP_IPV6_FREEBIND, 3, 4);
+    LB_JUMP(LB_BPF_JEQ_K, LB_SECCOMP_SOL_IP, 0, 3);
+    LB_STMT(LB_BPF_LD_W_ABS, LB_SECCOMP_DATA_ARG_LO(2));
+    LB_JUMP(LB_BPF_JEQ_K, LB_SECCOMP_IP_FREEBIND, 0, 1);
+    LB_STMT(LB_BPF_RET_K, LB_SECCOMP_RET_ERRNO | LB_SC_EPERM);
+    LB_STMT(LB_BPF_RET_K, LB_SECCOMP_RET_ALLOW);
 
     if (!allow) {
         /* clone may create processes and threads but not namespaces, which
@@ -1001,33 +962,6 @@ static inline size_t lb_seccomp_build_relay(struct lb_sock_filter *prog) {
     prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 1, LB_SECCOMP_RELAY_SOCKET_TYPE };
     prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_ALLOW };
     prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_KILL_PROCESS };
-    return n;
-}
-
-/* The program of the host's gzip, into prog, which holds
- * LB_SECCOMP_GZIP_PROG_LEN instructions: path is the address of the path
- * execve is to be given, which is the one execve it may make. */
-static inline size_t lb_seccomp_build_gzip(struct lb_sock_filter *prog, uint64_t path) {
-    size_t n = lb_seccomp_head(prog);
-    for (size_t i = 0; i < LB_SECCOMP_GZIP_TABLE_LEN; i++) {
-        prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 1, LB_SECCOMP_GZIP_TABLE[i] };
-        prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_ALLOW };
-    }
-    /* execve of that path, both halves of its address, or EPERM */
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 6, LB_SECCOMP_NR_EXECVE };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_LD_W_ABS, 0, 0, LB_SECCOMP_DATA_ARG_LO(0) };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 3, (uint32_t)path };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_LD_W_ABS, 0, 0, LB_SECCOMP_DATA_ARG_LO(0) + 4 };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 1, (uint32_t)(path >> 32) };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_ALLOW };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_ERRNO | LB_SC_EPERM };
-    /* ioctl to ask whether it is a terminal, which its request says, or ENOTTY */
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 4, LB_SECCOMP_NR_IOCTL };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_LD_W_ABS, 0, 0, LB_SECCOMP_DATA_ARG_LO(1) };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 1, LB_SECCOMP_TCGETS };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_ALLOW };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_ERRNO | LB_SC_ENOTTY };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_ERRNO | LB_SC_ENOSYS };
     return n;
 }
 

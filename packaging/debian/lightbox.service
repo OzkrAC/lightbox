@@ -1,0 +1,24 @@
+# lightbox boot (ROADMAP M.2): the containers of --restart always that ran
+# and that no stop stopped, started once at boot. The package installs this
+# unit and does not enable it: a container that starts at boot is the
+# administrator's to ask for, with
+#
+#   sudo systemctl enable lightbox.service
+#
+# start makes lightbox's host network itself. The unit is active once boot
+# has begun, so that a container whose /init.sh is slow holds no other unit
+# back; boot's own status, and which container it could not start, are in
+# its journal.
+[Unit]
+Description=Start lightbox containers of --restart always
+Documentation=man:lightbox(8)
+Wants=network-online.target
+After=network-online.target local-fs.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/lightbox boot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

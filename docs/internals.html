@@ -32,6 +32,7 @@ lightbox is one statically linked binary with no daemon behind it. Every command
                                              ├─ sh /init.sh     the hook
                                              ├─ nginx           what it started
                                              └─ …
+ console.log ◀── lightbox-mon ◀─────────── a pipe: the output of each of them
  lightbox exec web ps
    └─ lightbox  (the worker)
         │ joins the namespaces, forks
@@ -42,13 +43,13 @@ lightbox is one statically linked binary with no daemon behind it. Every command
 | Process | Where it is | What it does |
 |---|---|---|
 | `start` | The host, as root | The checks and the lock, the host's network, the cgroup with its limits and its device program, the pair of interfaces, the maps and the idmapped mounts of a user namespace, the records, the firewall rules |
-| Init | PID 1 of the container, in all of its namespaces | The mounts, `/dev`, the change of root, the masks of `/proc`, the address and the route, the sandbox, the hook, reaping, the lifetime of `--ttl`, the shutdown |
+| Init | PID 1 of the container, in all of its namespaces | The mounts, `/dev`, the change of root, the masks of `/proc`, the neighbours, the addresses and the routes, the sandbox, the hook, reaping, the lifetime of `--ttl`, the shutdown; and the log, if its monitor is gone |
 | `exec` | The host, as root | The cgroup of the exec, the two lines of the audit log, `--timeout`, the modes of your terminal, the exit status |
 | The worker of an `exec` | The container's namespaces, but for the PID namespace, which only its children are in | Who the command runs as, its terminal or pipes, carrying bytes and signals, the time limit once more |
 | The command | The container | Takes on the sandbox and its user, then executes |
-| The monitor, `lightbox-mon` | The host, as root, in the cgroup `lightbox.monitors` | Clones init and is its parent; once `start` is done, waits for it, clears the container away within a second of its end, and ends it from the host past its `--ttl` ([The monitor](#monitor)) |
+| The monitor, `lightbox-mon` | The host, as root, in the cgroup `lightbox.monitors` | Clones init and is its parent; writes the container's log from a pipe, stamped and capped; once `start` is done, waits for init, clears the container away within a second of its end, starts it again where `--restart` says so, and ends it from the host past its `--ttl` ([The monitor](#monitor)) |
 | The relay of `-p` | The container's network namespace, and the cgroup `lightbox.relay` below the container's, as nobody | Takes each connection of the host's published ports, and copies it to the container's port on the container's loopback |
-| The side of a `cp` in the container | The container's cgroup, cgroup, user and mount namespaces, and its root | Writes the archive of what is copied out, or settles where a copy in goes and unpacks it ([cp](#cp)) |
+| The side of a `cp` in the container | The container's cgroup, cgroup, user and mount namespaces, and its root; for a container that does not run, a mount namespace of its own with the container's root mounted | Writes the archive of what is copied out, or settles where a copy in goes and unpacks it ([cp](#cp)) |
 
 `start` does from the host what only the host can do, and init does the rest from inside, where every path means what it means in the container. The two talk over two pipes, and each takes the other's pipe closing as the other being gone. Once the hook has ended, `start` returns, and init goes on with its monitor.
 
@@ -78,20 +79,20 @@ A step that fails removes the whole directory again and ends `create` with what 
 `start` is where most of the work is. For several names it does one container after the other, each in a process of its own, so that what ends the command for one ends it for that one only. For each:
 
 1. **Root, and the lock.** `start` says that it must be run as root before it touches anything, and takes the container's lock, which it holds to its end.
-2. **Whether there is something to start.** A container with the mark `.creating` is refused, and so is one that runs. On a host whose `cgroup_root` is a directory of its own, cgroup v2 is mounted there where a reboot took the mount `setup` made, as `setup` does, under the store's lock; and the monitors' cgroup, `lightbox.monitors` in `cgroup_base`, is made where it is not there. What an earlier run left that [ended without a stop](#ended) is cleared away now.
+2. **Whether there is something to start.** A container with the mark `.creating` is refused, and so is one that runs. One whose monitor waits to start it again has the wait ended first, as `stop` ends it ([The monitor](#monitor)). On a host whose `cgroup_root` is a directory of its own, cgroup v2 is mounted there where a reboot took the mount `setup` made, as `setup` does, under the store's lock; and the monitors' cgroup, `lightbox.monitors` in `cgroup_base`, is made where it is not there. What an earlier run left that [ended without a stop](#ended) is cleared away now.
 3. **The configuration, read once.** `.conf` is read here for the whole start. Init gets it with the memory it is cloned with, and reads no file for it.
-4. **The host's network.** Unless the container has `--net none`, `start` looks for the bridge, in `/proc/net/dev`; for forwarding, in `/proc/sys`, unless `ip_forward = false` or `firewall = false`; and for lightbox's firewall rules, unless `firewall = false`, with `iptables -C` for each of its two jumps or with one `nft list chains`. If they are not all there, as after a reboot, it takes the store's lock, makes them as `setup` does, says so, and puts back the rules of the other containers that run.
+4. **The host's network.** Unless the container has `--net none`, `start` looks for the bridge, in `/proc/net/dev`; for forwarding, in `/proc/sys`, unless `ip_forward = false` or `firewall = false`; and for lightbox's firewall rules, unless `firewall = false`, with `iptables -C` for each of its two jumps, and with `ipv6 = true` `ip6tables -C` for each of its own two, or with one `nft list chains`, in which the table `ip6 lightbox` is looked for too. If they are not all there, as after a reboot, it takes the store's lock, makes them as `setup` does, says so, and puts back the rules of the other containers that run.
 5. **What the configuration needs of the host.** The container's address has to be one of `subnet` as it is set now. `--net outside`, `--net proxy` and links need `firewall = true`, and links with iptables need `br_netfilter`, as [Networking](networking.html#links) explains. The tool that puts rules in has to be there, and so has the snapshot of a container that overlays one. Each of these ends the start before anything is set up.
 6. **Signals held back.** From here on SIGINT, SIGTERM and SIGHUP do not end `start` where it stands, which would leave an interface, a cgroup and perhaps an init behind. They are read from a descriptor, and `start` then undoes what it did. The state `starting` goes on record.
 7. **A port left from before.** The host's end of the container's interface has a name made from the container's, `vb-` and twelve hex digits. One of that name which carries lightbox's alias for this container is removed. One which does not is somebody else's: it is left alone, and the start ends.
-8. **The log and the exit record.** `console.log` is opened to append, never through a link, and `<run_dir>/<name>/exit` is made empty: init will write its exit status there as the last thing it does.
+8. **The log, the exit record and the sealed copy.** `console.log` is opened twice to append, never through a link: write-only for init, and read-write for the monitor, which writes it. `<run_dir>/<name>/exit` is made empty: init will write its exit status there as the last thing it does. A container with a `--restart` gets a copy of the binary in memory, sealed as `exec`'s is, for its monitor to start it again from ([The monitor](#monitor)); where the kernel refuses to execute memfds, `start` says so, and the container runs without restarts.
 9. **With `--userns`, what only host root can make.** `start` gives itself a mount namespace of its own. In it the snapshot, or the copy, is replaced by an idmapped mount of itself with the container's range of ids, and the overlay is mounted on that. Each volume's source is cloned as a mount and idmapped to its owner; one that is host root's is cloned as it is. Init inherits all of it, and nothing changes on the host.
-10. **The monitor, and the clone.** `start` forks the container's [monitor](#monitor), which goes into `lightbox.monitors` and clones init with `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWUTS`, `CLONE_NEWIPC` and `CLONE_NEWNET`, and with `CLONE_NEWUSER` for `--userns`, on a stack of 1 MiB of its own, and tells `start` init's PID. Init closes what it inherited and waits for a byte. Then the host's ports of `-p` are taken, as root, so that neither init nor its monitor holds one; one that is in use ends the start before anything of the image has run.
-11. **Around the waiting init.** While init waits it is certainly there, so everything that names its PID or its network namespace has something to name. `start` writes its `uid_map` and `gid_map`, makes its [cgroup](#cgroups) with the limits and the device program and moves it in, switches IPv6 off in its network namespace, makes the pair of interfaces, with the container's end made in the container's namespace as `eth0`, gives the host's end lightbox's alias as it joins the bridge, isolates that port unless the container has links, and sets init's OOM score.
+10. **The monitor, and the clone.** `start` forks the container's [monitor](#monitor), which goes into `lightbox.monitors`, makes the pipe that the container's output goes into, which holds 1 MiB, and one that it alone writes to, and clones init with `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWUTS`, `CLONE_NEWIPC` and `CLONE_NEWNET`, and with `CLONE_NEWUSER` for `--userns`, on a stack of 1 MiB of its own, and tells `start` init's PID. Init closes what it inherited and waits for a byte. Then the host's ports of `-p` are taken, as root, so that neither init nor its monitor holds one; one that is in use ends the start before anything of the image has run.
+11. **Around the waiting init.** While init waits it is certainly there, so everything that names its PID or its network namespace has something to name. `start` writes its `uid_map` and `gid_map`, makes its [cgroup](#cgroups) with the limits and the device program and moves it in, and in its network namespace refuses IPv4's redirects and switches IPv6 off, or for a container of `--ipv6` sets IPv6 up with nothing of its own to learn ([Networking](networking.html#ipv6-box)). It makes the pair of interfaces, the container's end made in the container's namespace as `eth0`, each with lightbox's MAC address, gives the host's end lightbox's alias as it joins the bridge, isolates that port unless the container has links, and pins it: the container's MAC address a static and sticky entry on it, learning and flooding of unknown addresses off, and locked from Linux 5.18. The host gets permanent neighbour entries of the container's addresses at its MAC address ([Networking](networking.html#pinned)). Then `start` sets init's OOM score.
 12. **The first byte.** Init builds the container, as [the next section](#init) describes, and reports that it is built. `start` waits 30 seconds for that; init mounts and pivots and runs nothing, so only something stuck takes that long.
 13. **On record.** `pid_start` and then `pid` are written, so a PID is never on record without the start time that tells it from a later process with the same number. The firewall rules of the container's links and of its `--net` go in with one `iptables-restore --noflush` or one `nft -f -`, after their record is written, so that a command killed in between leaves a record of what there may be to take out. With `-p`, the relay is forked into `lightbox.relay` below the container's cgroup, before the hook, and `start` waits for it to say that it is confined.
-14. **The second byte.** Init runs `/init.sh`, and reports how it ended. `start` waits for that as long as `-t` or `start_timeout` says, 30 seconds unless set. A hook that is still running then is left running, and `start` says so and returns. With 0 it does not wait at all.
-15. **`running`.** The state goes on record, `start` closes the monitor's pipe, from which the monitor waits for init, and prints the PID of init on the host, the container's address and the ports it publishes.
+14. **The second byte.** Init runs `/init.sh`, and reports how it ended. `start` waits for that as long as `-t` or `start_timeout` says, 30 seconds unless set. A hook that is still running then is left running, and `start` says so and returns. With 0 it does not wait at all. Then it asks the monitor to write what is in the container's pipe, and waits up to 2 seconds for that, so that what the hook said is in the log when `start` says how it ended.
+15. **`running`.** The state goes on record, and for a container of `--restart always` the mark `.boot` in its directory, for [boot](#boot). `start` closes the monitor's pipe, from which the monitor waits for init, and prints the PID of init on the host, the container's address and the ports it publishes.
 
 ### The two pipes {#start-pipes}
 
@@ -117,9 +118,10 @@ Init is the clone, and from its first instruction it is PID 1 of a new PID names
 ### Before it builds {#init-begin}
 
 - **Its signals are blocked,** SIGHUP, SIGINT, SIGQUIT, SIGTERM and SIGCHLD, to be read from a signalfd later. The kernel drops a signal sent to a namespace's init that init neither blocks nor handles, and one that arrives while the container is being built has to be acted on afterwards. SIGPIPE is blocked too, so that writing to a `start` that is gone is an error to act on and nothing else.
+- **Every signal's action is its default,** but SIGKILL's and SIGSTOP's, which no process can change. An ignored signal is the one action that outlives `execve`, and whoever ran `start` may have ignored some, as `nohup` ignores SIGHUP: the container's programs begin as they would on a host of their own. Since 0.12.
 - **It is not dumpable.** Init holds descriptors of files on the host, its log and its exit record. It is nobody's to trace, or to look into under `/proc`, but the host's root.
 - **It leaves the session of `start`.** The terminal `start` was typed on is not init's: Ctrl-C there signals the command and not the container.
-- **It closes what it inherited:** every descriptor but its ends of the two pipes, what becomes its standard streams, the exit record and the volumes that `start` took for it. The locks `start` holds are among what it closes.
+- **It closes what it inherited:** every descriptor but its ends of the two pipes, what becomes its standard streams, the exit record, its descriptor of the log, both ends of the pipe the container's output goes into, the end it reads of the one only its monitor writes to, and the volumes that `start` took for it. The locks `start` holds are among what it closes.
 
 Then it waits for the first byte.
 
@@ -137,7 +139,7 @@ Each step that fails ends init with the reason on the standard error of `start`,
 8. `/dev/pts`, `/dev/shm`, the links in `/dev`, `/tmp` and `/run` follow, and then the volumes, on top of all of it, each looked up with the container's root as the root.
 9. Unless the container is privileged, the parts of `/proc` and `/sys` that show or change the host are masked or made read-only ([Security](security.html#proc) lists them). A mask that cannot be made ends the start.
 10. With `--read-only`, the root is remounted read-only.
-11. Loopback is brought up, and then `eth0`, which gets the container's address and the default route through the gateway, with requests init makes itself from inside the namespace. From the pivot to the hook nothing of the image is run: its tools are not needed, and are not trusted with what init may do.
+11. Loopback is brought up. The permanent neighbour entries of the gateway, and of each container it is linked to that had an address, go in before `eth0` is up; then `eth0` gets the container's address and the default route through the gateway, and with `--ipv6` its IPv6 address and route as well, with requests init makes itself from inside the namespace. From the pivot to the hook nothing of the image is run: its tools are not needed, and are not trusted with what init may do.
 
 {.ref}
 | Mounted at | What | With |
@@ -164,15 +166,16 @@ A lifetime, `--ttl`, counts from this moment, on the clock of the time since boo
 
 ### The hook, and what init does for the rest of its life {#init-loop}
 
-Init makes its signalfd, puts `/dev/null` on its standard input and the container's log on its output and error, reports that the container is built, and waits for the second byte. Without that byte no record names this container, and init exits without running anything.
+Init makes its signalfd, puts `/dev/null` on its standard input and the pipe to its monitor on its output and error, so that the hook and every service have a pipe and no file of the host's, reports that the container is built, and waits for the second byte. Without that byte no record names this container, and init exits without running anything.
 
-If the root has an `/init.sh`, init runs it as a child: `/bin/sh /init.sh`, with no signal blocked, with `PATH`, `HOME=/root` and `TERM=xterm` and nothing else of the environment `start` was given, and in a container of `--net proxy` with the variables that say where its proxy is. Init's own descriptors are close-on-exec and do not reach it. Without one, init reports at once what it would report for a hook that ended with 0.
+If the root has an `/init.sh`, init runs it as a child: `/bin/sh /init.sh`, with no signal blocked or ignored, with `PATH`, `HOME=/root` and `TERM=xterm` and nothing else of the environment `start` was given, and in a container of `--net proxy` with the variables that say where its proxy is. Init's own descriptors are close-on-exec and do not reach it. Without one, init reports at once what it would report for a hook that ended with 0.
 
-From then on init waits on its signalfd, and does three things:
+From then on init waits on its signalfd, and on the pipe only its monitor writes to, and does four things:
 
 - **It reaps.** Every process of the container whose parent has ended becomes init's child, and init waits for each that ends. The hook is one child among the others. Init has its signals in hand before the hook starts, so a hook that takes long, or never returns, leaves the container with someone to reap its processes and to hear a stop. When the hook ends, init reports its exit status to `start`. A status other than 0 ends init, and with it the container, whenever it comes; if `start` is no longer there to be told, init writes the status in the log.
 - **It keeps the lifetime.** With `--ttl` it waits no longer than the deadline. When that comes it writes `lightbox: the container's --ttl is over; it stops` in the log, shuts the container down as below, and ends with a status of its own, 2, that says so.
 - **It shuts down when asked.** SIGTERM, SIGINT, SIGHUP and SIGQUIT all ask for that, from `stop` or from anywhere else.
+- **It takes the log over when its monitor is gone.** That pipe then hangs up. Init puts the log on its own output and error, says on a line of its own that its monitor is gone and that it writes the log from then on without its cap, and writes the container's pipe into it, stamped, until it ends. The container never waits on a monitor that is not there.
 
 To shut down, init sends SIGTERM to every process of its PID namespace but itself, the services, what they started and the commands that `exec` put there, and SIGCONT with it, so that a stopped process gets to see the SIGTERM. It reaps, and asks the kernel whether anyone is left, every tenth of a second, as a command of an `exec` is not its child and ends without a SIGCHLD for init. When no one is left, or when the time is over, it returns. The time is `stop_timeout` as it was set when the container started, or the seconds that a `stop` sent along with its signal. Whatever is still there when init exits dies with it: the kernel kills a PID namespace whose init ends.
 
@@ -207,7 +210,7 @@ Then it carries the bytes. Each direction is read only when nothing of it waits 
 
 ### The command {#exec-command}
 
-The child of the worker is the first of the three that is a process of the container. It unblocks its signals, becomes the leader of a session of its own, takes the pseudo-terminal as its controlling terminal if it got one, puts its three streams in place and closes everything else that was open in whoever ran lightbox. Unless the container is privileged it takes on the sandbox, in the order init does. Then it takes on its identity, the groups first, while there is the right to, with the host groups of the container's devices that its gid map has beside its own; puts together its environment, `PATH`, `HOME`, `TERM`, `USER` and `LOGNAME` for a uid that has a name, and `LD_LIBRARY_PATH` where `--gpu` gave NVIDIA's libraries, with what `--env` adds or replaces; changes to its directory; and executes the command, found as a shell finds it. [Commands](commands.html#exec-environment) has the details, and the statuses 126 and 127 for a command that cannot be run or is not there.
+The child of the worker is the first of the three that is a process of the container. It puts every signal's action back to its default, as init does, and unblocks its signals, becomes the leader of a session of its own, takes the pseudo-terminal as its controlling terminal if it got one, puts its three streams in place and closes everything else that was open in whoever ran lightbox. Unless the container is privileged it takes on the sandbox, in the order init does. Then it takes on its identity, the groups first, while there is the right to, with the host groups of the container's devices that its gid map has beside its own; puts together its environment, `PATH`, `HOME`, `TERM`, `USER` and `LOGNAME` for a uid that has a name, and `LD_LIBRARY_PATH` where `--gpu` gave NVIDIA's libraries, with what `--env` adds or replaces; changes to its directory; and executes the command, found as a shell finds it. [Commands](commands.html#exec-environment) has the details, and the statuses 126 and 127 for a command that cannot be run or is not there.
 
 ### The time limit {#exec-timeout}
 
@@ -230,22 +233,30 @@ Without a time limit, what a command left running in the background goes on in t
 
 `cp` is a process on the host and one in the container, with a tar archive between them over a pipe. The one in the container joins it as the worker of an `exec` does, so that nothing of the container's is looked up on the host.
 
-1. **The checks.** One of the two paths is `<name>:<absolute path>`, the caller is root, and the container runs. A copy out settles first where it goes on the host; a copy in, that its source is there.
+1. **The checks.** One of the two paths is `<name>:<absolute path>`, and the caller is root. A container that does not run is copied as [below](#cp-stopped). A copy out settles first where it goes on the host; a copy in, that its source is there.
 2. **A cgroup and the audit log,** as an `exec` has them, with `cp` for its `via`.
 3. **The side in the container** is forked. It is made not dumpable, closes the host's directories it held, joins the exec's cgroup, the container's cgroup namespace, its user namespace as its root and its mount namespace, and takes the container's root as its own.
 4. **In:** it settles where the copy goes, into the destination where it is a directory and otherwise as the destination, and says which to the process on the host. That one writes the archive of the source, with every owner 0 unless `-a` keeps them, and no setuid or setgid bit, and the side in the container unpacks it. **Out:** the side in the container writes the archive, and the process on the host unpacks it into the directory it settled, every entry that directory's owner's.
 5. **The unpacking** is a process of its own whose root is the directory it unpacks into, under the seccomp filter of an import ([export and import](#images)). A link is made as a link and never followed, one in the way of the copy is taken away first, and no device is made.
 6. **At the end,** the side that failed first says why and the other says nothing, the exec's cgroup is ended with all it holds, and the second line of the audit log is written.
 
+### A container that does not run {#cp-stopped}
+
+Since 0.12, `cp` copies into and out of a container that does not run, with its root mounted as `start` mounts it.
+
+- **Its lock, for the whole copy,** so that no `start` mounts the root meanwhile: a `start`, `stop` or `rm` of it waits, and so does a monitor that waits to start it again. With the lock, `cp` looks once more that the container does not run. One that `create` did not finish is refused, as `start` refuses it, and one that overlays a snapshot needs the snapshot.
+- **The root.** The side in the container closes every descriptor but its pipes, the lock among them, and in a mount namespace of its own mounts the container's root as `start` does: the overlay of its snapshot and its own files, `nodev` and `nosuid`, or its copy, idmapped to the container's range first with `--userns`, after which it joins a user namespace of that range as its root. It takes the root as its own, and the copy goes on as above. The mounts go with the namespace when the copy ends. Nothing of the container runs, and no cgroup is made: the two lines of the audit log are written all the same.
+- **What is refused:** a path at or under what `start` mounts over the root, where the copy would reach the container's own files that the mount hides while it runs: a volume's mount point, and init's own `/dev`, `/proc`, `/sys`, `/tmp` and `/run`, and `/var/tmp` with `--read-only`. It is looked at twice, by the path's words before anything, and in the root by the files themselves, links followed where the copy follows them, so that a link of the container's to a volume is refused too, and nothing is made or read first. A volume is copied with its directory on the host. A container of `--read-only` takes no copy in, and gives copies out.
+
 ## stop {#stop}
 
-1. **Root, the lock, and whether it runs.** A container that does not run is not stopped, but what it left if it [ended without a stop](#ended) is cleared away on the way.
+1. **Root, the lock, and whether it runs.** A container that does not run is not stopped, but what it left if it [ended without a stop](#ended) is cleared away on the way. One whose monitor waits to start it again has the wait ended, through a pidfd of the monitor, and is recorded as it ended: `stop` says so, and succeeds.
 2. **A pidfd for init.** It is taken before `stop` looks once more whether the record is init's. From there on it names that process and no other, whatever becomes of the number, and it reads as ready when init has ended.
 3. **`stopping`** goes on record.
 4. **The signal that carries the time.** `stop` sends init a SIGTERM through the pidfd, with the seconds the container may take as the signal's value: `-t`, or `stop_timeout`, 10 unless set. Init passes SIGTERM on to everything in the container and exits when all of it has ended or the time is over, as [above](#init-loop).
-5. **The wait.** `stop` waits on the pidfd, so it returns as soon as the container has ended. It gives init its seconds and two more. Only if init is still there after that is it killed, which the kernel follows by killing everything in its PID namespace.
+5. **The wait.** `stop` waits on the pidfd, so it returns as soon as the container has ended. It gives init its seconds and two more. Only if init is still there after that is it killed, which the kernel follows by killing everything in its PID namespace. Then it waits up to 2 seconds for the monitor to have written all the container wrote.
 6. **What is left on the host.** Everything still in the container's cgroup and in the cgroups of its execs is ended, with `cgroup.kill` or by killing what they list, and `stop` waits up to five seconds for the kernel to say that the cgroup is empty. Then the cgroups are removed, the execs' first. The firewall rules that the record of them names are taken out, and so is the host's end of the interface, if the kernel has not removed it with the container's network namespace already.
-7. **No record, so stopped.** The runtime records and their directory are removed. A container without them is `stopped`.
+7. **No record, so stopped.** The runtime records and their directory are removed, and so is the mark `.boot`. A container without them is `stopped`.
 
 If something could not be removed, `stop` says what, says that the container is stopped all the same, and exits with 1.
 
@@ -255,14 +266,14 @@ The other commands that end or change a container are built from these parts:
 | Command | What it does |
 |---|---|
 | `restart` | Stops the container if it runs, in a process of its own and with `-t` as `stop` has it, and starts it as `start` does, with `start_timeout` |
-| `rm` | Refuses a container that runs. Clears away what one that ended without a stop left, takes out the firewall rules its records name, and is not done while those are there. Removes its cgroup, its directory, with `rm -rf`, and its runtime records. `rm -f` first stops one that runs, with no time to end by itself |
+| `rm` | Refuses a container that runs. Ends the wait of a monitor that would start it again. Clears away what one that ended without a stop left, takes out the firewall rules its records name, and is not done while those are there. Removes its cgroup, its directory, with `rm -rf`, and its runtime records. `rm -f` first stops one that runs, with no time to end by itself |
 | `reset` | For a container that overlays a snapshot: stops it if it runs, takes its lock, and tries, as `create` does, whether an overlay mounts here before it takes anything away. Then it writes the mark `.creating`, replaces `rootfs/`, `.work` and `.merged` by empty ones, writes the files of `/etc` through the overlay again, from `.ip` and `.resolv`, and removes the mark. Cut short, it leaves the container half made, and a `reset` again makes it whole |
 | `update` | Takes the lock, writes the new limits into `.conf` first, and then, if the container runs, into `memory.max`, `pids.max` and `cpu.max` of its cgroup. A limit that the running container does not take is said, and holds from its next start |
 | `add-vol`, `rm-vol` | Take the lock and rewrite `.conf`. A container that runs has the change from its next start |
 
 ## export and import {#images}
 
-Neither starts anything, and neither runs a tool of the host's but the one named below.
+Neither starts anything. Since 0.12 neither runs the host's `gzip`: a compressed layer is unpacked by lightbox's own code.
 
 **`export`** holds the container's lock to its end, so that no `start` comes between its files and their image, and refuses one that runs. It writes each layer by walking the tree by descriptors, never by a path it put together, with the entries of a directory in the order of their names' bytes, into a file of a name of its own in `blobs/sha256/`, hashing what it writes; when the layer is whole and on the disk the file is given its digest's name. The configuration and the manifest follow, then `oci-layout`, and `index.json` last: a directory without it is no image. A failure takes away what this export wrote. Into the directory of an export before, the image there is read first as `import` reads one, the snapshot's layer is left where it is, and `index.json` is put in place by a rename, after which the blobs only the old image named are taken away.
 
@@ -270,14 +281,16 @@ Neither starts anything, and neither runs a tool of the host's but the one named
 
 ```text
  lightbox import                     the command, as root
-   ├─ gzip -dc                       for a compressed layer: nobody, no capability, a network of its own,
-   │    stdin: the blob              its own seccomp filter; it writes to a pipe
-   │    stdout: a pipe ─┐
+   ├─ lightbox                       the inflater, for a compressed layer: the blob, the pipe it
+   │    reads: the blob              writes the archive into and one it answers on, and nothing
+   │    writes: a pipe ─┐            else, in seccomp's strict mode
    └─ lightbox ◀────────┘            the process that unpacks: its root the directory it fills,
         answers on a pipe            three descriptors, the filter of the reader's calls
 ```
 
-The process that unpacks is a fork of the command. It changes its root to the directory it fills, takes its pages, closes every descriptor but the source's, its root's and the pipe it answers on, sets `no_new_privs` and installs `LB_SECCOMP_UNPACK`, which ends it at a call that is not there. Then it reads the archive to its end, hashing every byte, makes each entry in place of what is at its name, and sends back what it made, what it left out, the digest, or what ended it and at which entry. The command holds that digest to the one the configuration names, and holds nothing that came back on trust: a process that ended in another way is a failure. A compressed layer whose snapshot is here is still read through `gzip` and hashed, with nothing written.
+The process that unpacks is a fork of the command. It changes its root to the directory it fills, takes its pages, closes every descriptor but the source's, its root's and the pipe it answers on, sets `no_new_privs` and installs `LB_SECCOMP_UNPACK`, which ends it at a call that is not there. Then it reads the archive to its end, hashing every byte, makes each entry in place of what is at its name, and sends back what it made, what it left out, the digest, or what ended it and at which entry. The command holds that digest to the one the configuration names, and holds nothing that came back on trust: a process that ended in another way is a failure.
+
+The inflater is a fork of the command as well, in the place of the host's `gzip` before 0.12. It closes every descriptor but the layer's blob and its two pipes, and puts itself in seccomp's strict mode, in which the kernel lets it `read`, `write`, `exit` and return from a signal, and kills it at any other call. Then lightc's decoder, whose state and buffers are static, turns the blob into the archive. It says on its second pipe how that went: where a stream is not gzip, or is wrong, at which offset of the blob, and a blob that ends before its stream. So a fault of the decoder's that a layer could reach has the blob to read and two pipes to write into, and nothing else. A compressed layer whose snapshot is here is still read through the inflater and hashed, with nothing written.
 
 ## States {#states}
 
@@ -293,7 +306,8 @@ The process that unpacks is a fork of the command. It changes its root to the di
 | `stopping` | A `stop` has asked its init to end. Seen for a moment at most: while init is there the container shows as `running`, and once it is gone as `exited`, until `stop` has removed the records | `stop` finishes |
 | `exited` | Its init is on record and gone, and nothing has cleared up yet; or it ended by itself with status 0, as it does when a signal from anywhere asks it to stop, and a later command recorded that | `start` or `rm`; `stop` clears away what it left and changes no more |
 | `expired` | Its `--ttl` ended it: init said so in its exit record | The same |
-| `failed` | Its start failed, was interrupted, or its hook failed while `start` waited; or its init was killed, or ended with another status than 0 or 2, and a later command recorded that | `start` or `rm` |
+| `failed` | Its start failed, was interrupted, or its hook failed while `start` waited; or its init was killed, or ended with another status than 0 or 2, and a later command recorded that; or its monitor gave up starting it again | `start` or `rm` |
+| `restarting` | It ended by itself, and its `--restart` says it starts again: its monitor waits, and then starts it. Where that monitor is gone, killed or ended by a shutdown, the container shows the state it ended in | The monitor's start goes on to `running`, or the monitor gives up with `failed`; `stop`, `start`, `restart`, `rm` and `reset` end the wait |
 
 ```text
         create               start                         stop
@@ -302,21 +316,36 @@ The process that unpacks is a fork of the command. It changes its root to the di
     │ cut short                          │ fails     │ init ends by itself, its --ttl
     ▼                                    ▼           ▼ ends it, or it is killed
  creating                             failed      exited, expired or failed
+
+ running ──────────────────────▶ restarting ──────────────────────▶ starting
+          ends by itself, and           its monitor waits, then
+          its --restart says so         starts it
 ```
 
 A query never changes what is on record, and for a reason: a caller who is not root, or a host that hides other users' processes, cannot tell a process that is gone from one it may not look at. Only "no such process" counts as gone. [Troubleshooting](troubleshooting.html#states) says what to do about each state.
 
 ## The monitor {#monitor}
 
-Every container that runs has a monitor, a process of the host's named `lightbox-mon` that `start` forks, since 0.11. It is init's parent, so the kernel tells it how init ended, however it ended.
+Every container that runs has a monitor, a process of the host's named `lightbox-mon` that `start` forks, since 0.11. It is init's parent, so the kernel tells it how init ended, however it ended. Since 0.12 it also writes the container's log, and starts the container again where its `--restart` says so.
 
 1. **Out of the caller's cgroup.** It goes into `lightbox.monitors` in `cgroup_base` before it clones init. In the cgroup of what ran `start`, a login session or a service, it would be ended with it: by logind at a logout where it ends a user's processes, or by the service's stop. The cgroup is outside the containers' limits, and `setup --teardown` takes it away.
-2. **Init, its child.** It clones init and tells `start` its PID. It closes everything of `start`'s but the container's log and a pipe from `start`, has `/dev/null` as its standard streams, leads a session of its own, and is not dumpable.
+2. **Init, its child.** It clones init and tells `start` its PID. It closes everything of `start`'s but the container's log, a pipe from `start` and the sealed copy of a container with a `--restart`, has `/dev/null` as its standard streams, leads a session of its own, and is not dumpable. With `--userns` it goes back into the mount namespace `start` was run in, out of the one `start` made the container's root in, and every monitor goes to `/`: it holds neither those mounts nor the directory `start` was typed in.
 3. **Not before `start` is done.** While `start` holds that pipe, init is not reaped, so a PID that `start` acts on stays init's. When `start` closes it, the monitor waits for init.
-4. **The lifetime, from the host.** With `--ttl`, it holds a deadline of the lifetime, the grace and 3 s more, counted from when `start` was done. Where init has not ended the container by then, as an init that something stopped would not, the monitor kills it through its pidfd, writes `lightbox: the container was still running past its --ttl and its grace; its monitor ended it` in its log, and the container is `expired`.
-5. **Init's end.** It writes a line in the container's log for a signal that ended init, `lightbox: the container's init was killed by signal 9; its monitor clears away what it left`, and clears the container away, as the next section says, with the container's lock. It takes the lock only while the record still names its init, by PID and start time: a `stop` clears away all of it itself, and the monitor then finds nothing to do, and takes no lock.
+4. **The log.** Every process of the container writes its output into the pipe, and the monitor writes it into `console.log`, with the time before each line: RFC 3339 in UTC to the millisecond, 25 bytes with the space after it, from the moment the line's first byte came. lightbox's own lines, init's and the monitor's, go the same way. Where a write would take `console.log` past half of the container's `--log-size`, or of `log_size`, it copies the file to `console.log.1`, in the place of the one before, and empties `console.log` in place. It holds the log locked until it has written all the container wrote, once init has ended; `stop`, and `logs` of a container that does not run, wait up to 2 seconds for that. A container that writes faster than the monitor waits once the pipe's 1 MiB is full.
+5. **The lifetime, from the host.** With `--ttl`, it holds a deadline of the lifetime, the grace and 3 s more, counted from when `start` was done. Where init has not ended the container by then, as an init that something stopped would not, the monitor kills it through its pidfd, writes `lightbox: the container was still running past its --ttl and its grace; its monitor ended it` in its log, and the container is `expired`.
+6. **Init's end.** It writes a line in the container's log for a signal that ended init, `lightbox: the container's init was killed by signal 9; its monitor clears away what it left`, and clears the container away, as the next section says, with the container's lock. It takes the lock only while the record still names its init, by PID and start time: a `stop` clears away all of it itself, and the monitor then finds nothing to do, and takes no lock.
 
-A monitor that is killed leaves its container running. Nothing is then there to clear up when the container ends, until a command does.
+7. **A restart.** Where the container's `--restart` says so, the monitor records it `restarting`, with the records `monitor` and `restarts`, says in the log why, after how long and which restart in a row, and waits: 1 second before the first restart in a row, twice as long before each next, 60 seconds at most; a container that ran for 60 seconds counts from the first again. Then it runs `start <name>` from the sealed copy, with the `--config` and the environment of the start before, made absolute where they were relative, and what that start says goes into the log. The start makes a new monitor, and the old one ends. A start that fails is waited for and tried again, until `on-failure` has no tries left: the container is then `failed`, and the log says so. An end by `--ttl` is never restarted, nor one that `stop` asked for.
+
+The sealed copy is a copy of the binary in memory that `start` made, sealed against writing, as `exec` runs from one ([exec](#exec-caller)), and that the monitor alone holds, about 450 KB for as long as the container runs: what runs as root at a restart, with nobody running a command, is what root ran at the start, whatever has become of the file since. An upgrade of lightbox reaches the container at its next start by hand, or at boot.
+
+A `stop`, `start`, `restart`, `rm` or `reset` of a container that is `restarting` ends the wait, under the container's lock, by SIGTERM through a pidfd of the monitor that the record names, and `setup --teardown` refuses while a monitor waits. A start that a monitor runs goes on only while the record still names that monitor; one that a command took over meanwhile is said, and left.
+
+A monitor that is killed leaves its container running. Init then takes the log over, without its cap, as [above](#init-loop). Nothing is there to clear up when the container ends, or to start it again, until a command does.
+
+### At boot {#boot}
+
+`run_dir` is on a tmpfs, so a reboot leaves every container stopped, and no monitor to start one again. A `start` of a container of `--restart always` makes an empty file in its directory, `.boot`, once the container runs, and `stop`, and the end of its `--ttl`, take it away. `lightbox boot` starts every container of `always` with the mark that does not run, one after the other, each as `start` starts it, so that the first makes the host's network again; it says which, and goes on past one that fails. [Getting started](guide.html#boot) has the systemd unit and the runit service that run it, which no package enables.
 
 ## A container that ended without a stop {#ended}
 
@@ -344,15 +373,18 @@ A lock is an `flock` on a directory, held on a descriptor that stays open until 
 | `start`, `stop`, `update`, `add-vol`, `rm-vol`, `rm` | The container's lock |
 | `restart`, `reset` | The container's lock, after the stop, which takes it in a process of its own |
 | `run` | What its four steps take, each in its own process |
+| `boot` | What `start` takes, for each container it starts |
+| `cp` | Of a container that does not run, its lock, for the whole copy; of one that runs, none |
+| A monitor | The container's lock, to clear the container away, to record a restart, and again for each start it runs |
 | `setup`, `reload`, `base add`, `base rm` | The store's lock |
 | `start`, when it has to make the host's network again | The store's lock as well, for as long as that takes |
 | `setup --teardown` | The store's lock, and each container's without waiting: one that a command is working on, or that runs, ends it |
 | `ls`, `inspect` | Each container's lock shared, and only if it is free |
-| `exec`, `logs`, `doctor`, `base ls` | None |
+| `exec`, `logs`, `doctor`, `base ls` | None. `logs` of a container that does not run waits up to 2 seconds for its monitor's lock on the log |
 
 A command that has to wait says so first, `Waiting for another lightbox command to finish with container '<name>'...`, or `... with the container store...`, and then waits for as long as it takes. `ls` and `inspect` never wait: where a command holds the lock they read what is there. A command that got a lock looks whether the directory it locked is still the one at that path, as an `rm` may have removed the container while it waited.
 
-`setup`, `reload`, `start`, `stop`, `restart`, `reset`, `update`, `exec` and `run` check that they run as root before they touch anything, and so do `create --userns` and `create --profile agent`. The message is `Error: lightbox <command> must be run as root`.
+`setup`, `reload`, `boot`, `start`, `stop`, `restart`, `reset`, `update`, `exec`, `run` and `cp` check that they run as root before they touch anything, and so do `create --userns` and `create --profile agent`. The message is `Error: lightbox <command> must be run as root`.
 
 ## Runtime records {#records}
 
@@ -363,10 +395,12 @@ A command that has to wait says so first, `Waiting for another lightbox command 
 |---|---|---|
 | `pid` | The PID of init, on the host | Finding init: for `exec` to enter by, for `stop` to signal |
 | `pid_start` | The start time of that process, field 22 of `/proc/<pid>/stat` | Telling init from a later process with the same PID. It is written before `pid`, so a PID is never on record without it |
-| `state` | `starting`, `running`, `stopping`, `exited`, `expired` or `failed` | What a command was doing, or how the last run ended |
+| `state` | `starting`, `running`, `stopping`, `exited`, `expired`, `failed` or `restarting` | What a command was doing, or how the last run ended |
 | `exit` | The exit status init wrote as the last thing it did; empty until then | Telling a container that was asked to stop from one whose lifetime ended and from one that failed or was killed |
 | `firewall` | The chain, or the set elements, of the container's link rules | Taking out exactly what was put in, whatever `.conf` says by then and whether it can be read |
 | `egress` | The same for the rules of `--net outside` and `--net proxy` | The same |
+| `monitor` | While the container is `restarting`: the PID and the start time of the monitor that waits, and how the container ended | Ending the wait, through a pidfd of that process and no other; and the state to show where that monitor is gone |
+| `restarts` | The restarts in a row | The back-off, and the tries of `on-failure`: the start a monitor runs reads it, and its new monitor holds it |
 
 `<run_dir>/.forwarding` is not a container's: `setup` writes it when it turned IPv4 forwarding on, for `setup --teardown` to say so.
 
@@ -411,65 +445,65 @@ Whether a cgroup is empty is read from `cgroup.events`, the kernel's own account
 
 ## Tools and system calls {#tools}
 
-lightbox runs a handful of host tools and no others. Each is looked for at fixed paths, `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin` for the firewall's, with `iptables-nft` and `iptables-nft-restore` taken where the plain names are missing, and `/bin` and `/usr/bin` for the other two. Each runs with an environment of its own, `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and nothing of the caller's.
+lightbox runs a handful of host tools and no others. Each is looked for at fixed paths, `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin` for the firewall's, with the names of `iptables-nft` taken where the plain names are missing, and `/bin` and `/usr/bin` for the other two. Each runs with an environment of its own, `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and nothing of the caller's.
 
 {.ref}
 | Tool | Run by | For |
 |---|---|---|
 | `iptables` | `setup`, `reload`, `setup --teardown`, `doctor`, and every `start` of a container with a network | Looking whether lightbox's chains and jumps are there, and with nftables as the backend, whether a chain of iptables' drops what is forwarded; removing chains piece by piece where a transaction did not |
 | `iptables-restore` | `setup`, `reload`, and a `start`, `stop` or `rm` of a container with links or with `--net outside` or `--net proxy` | Putting rules in and taking them out, a transaction at a time: once for a start |
-| `nft` | The same commands, with `firewall_backend = nftables` | The same, in lightbox's two tables: one `nft list chains` to look, one `nft -f -` to change |
+| `ip6tables`, `ip6tables-restore` | The same commands, with `ipv6 = true` | The same for IPv6, in lightbox's chains of ip6tables' `filter` and `nat` tables |
+| `nft` | The same commands, with `firewall_backend = nftables` | The same, in lightbox's tables, `ip lightbox` and `bridge lightbox`, and `ip6 lightbox` with `ipv6 = true`: one `nft list chains` to look, one `nft -f -` to change |
 | `cp` | `create`, `base add` | A snapshot of a base, or a container's copy of it: `cp -a --reflink=auto`, then `cp -a` |
 | `rm` | `rm`, `reset`, `base rm`, and `create` | `rm -rf` of a container's directory, of its layers, of a snapshot, of the four directories of `create`'s trial, and of what a `create` that failed had made |
-| `gzip` | `import` and `base import`, of an image with a compressed layer | `gzip -dc`, with the blob as its standard input and a pipe as its output, as nobody, with no capability, in a network of its own and under a seccomp filter of its own calls, which lets it `execve` that one path ([Security](security.html#import)) |
 
-Whether a tool could be executed at all is learned through a close-on-exec pipe: a successful `execve` closes it, and a failed one is followed by its errno. Everything else is system calls of lightbox's own: namespaces, mounts, cgroups, the bridge and the interfaces over rtnetlink, the user namespace maps, the seccomp and device programs, signals and terminals. Since 0.7 it runs neither `ip` nor `nsenter`. Nothing from an image is run before its `/init.sh`, and a tar archive is read and written by lightbox's own code, never by a `tar` of the host's.
+Whether a tool could be executed at all is learned through a close-on-exec pipe: a successful `execve` closes it, and a failed one is followed by its errno. Everything else is system calls of lightbox's own: namespaces, mounts, cgroups, the bridge and the interfaces over rtnetlink, the user namespace maps, the seccomp and device programs, signals and terminals. Since 0.7 it runs neither `ip` nor `nsenter`, and since 0.12 no `gzip`. Nothing from an image is run before its `/init.sh`, and a tar archive is read and written by lightbox's own code, never by a `tar` of the host's.
 
 ### Private system calls {#syscalls}
 
-lightc wraps the system calls a freestanding program usually needs. lightbox makes some that it does not wrap yet, and `lightbox_sys.h` is the only place in lightbox that may hold a raw system call number: `fcntl`, `flock`, `fsync`, `fchdir`, `chroot`, `getuid`, `geteuid`, `capget`, `capset`, `statfs`, `statx`, `faccessat`, `renameat`, `ppoll`, `getrandom`, `memfd_create`, `execveat`, `bpf`, `pidfd_open`, `pidfd_send_signal`, `open_tree`, `move_mount`, `mount_setattr`, `openat2`, `close_range`, for the relay of published ports `accept4` with flags, `getsockopt` and `getsockname`, and for images `fchmod`, `fgetxattr`, `flistxattr`, `fsetxattr`, `linkat`, `umask` and `utimensat`, each with its number for x86_64 and for aarch64, beside the kernel constants and structure layouts they take.
+lightc wraps the system calls lightbox makes, and gives the constants and the structures they take, since 0.12 all but three calls. `lightbox_sys.h` is the only place in lightbox that may make a call by its number: `faccessat` without flags, for kernels before Linux 5.8, which have no `faccessat2`; `ftruncate`, with which a monitor empties `console.log` in place; each with its number for x86_64 and for aarch64; and `exit` of one thread, by lightc's number, with which the inflater ends, as seccomp's strict mode does not allow the `exit_group` that ends a process. Before 0.12 it held 35 calls of its own.
 
-A wrong number does not fail to build; it calls another system call. So `make check-sys` compiles `tests/sys_check.c` and `tests/sys_check_net.c`, which compare every number, constant and layout of `lightbox_sys.h`, every number in the seccomp tables and every constant of the device program with the kernel's own headers, with the native compiler and with each cross compiler that is installed. Nothing is linked or run: a value that differs is a compile error. An entry is deleted when lightc ships the wrapper for it.
+A wrong number does not fail to build; it calls another system call. So `make check-sys` compiles `tests/sys_check.c` and `tests/sys_check_net.c`, which compare the numbers of `lightbox_sys.h`, every number in the seccomp tables and every constant of the device program with the kernel's own headers, with the native compiler and with each cross compiler that is installed. Nothing is linked or run: a value that differs is a compile error. And `tests/sys_lightc.sh` fails where lightc comes to have what `lightbox_sys.h` still holds, by lightc's index of its API: an entry is deleted when lightc ships it.
 
 ## The source tree {#source}
 
 {.ref}
 | File | What is in it |
 |---|---|
-| `lightbox.c` | `main` and the usage; `create`, `start`, `stop`, `restart`, `reset`, `update`, `rm`, `add-vol`, `rm-vol`, `exec`, `run` and `cp`; a container's init and its monitor; cgroups; capabilities and the masks of `/proc`; the sealed copy; the relay of an exec's streams |
+| `lightbox.c` | `main` and the usage; `create`, `start`, `stop`, `restart`, `reset`, `update`, `rm`, `add-vol`, `rm-vol`, `exec`, `run`, `cp` and `boot`; a container's init and its monitor, with its restarts; cgroups; capabilities and the masks of `/proc`; the sealed copy; the relay of an exec's streams |
 | `lightbox.h` | The release that `--version` prints, and every limit, structure and declaration the files share |
 | `lightbox_container.c` | A container's `.conf`: its one reader and its one writer, and the rules for what a limit, a volume, a device, a port and a `--net` may be, which options, settings and the file are all held to |
 | `lightbox_config.c` | `lightbox.conf`: where it is read from, its settings and their built-in values |
 | `lightbox_state.c` | Where a container's files are, the runtime records, the probe that says whether its init is there, the locks and the listing of containers |
 | `lightbox_base.c` | Base snapshots and the `base` command, and the look through an upper directory for what an overlay left |
-| `lightbox_image.c` | `export`, the reading of an image for `import` and `base import`, the unpacking of its layers, and generations |
+| `lightbox_image.c` | `export`, the reading of an image for `import` and `base import`, the inflater and the unpacking of its layers, and generations |
 | `lightbox_tar.c` | The tar writer, which writes one tree one way, or one entry under another name for `cp`, and the reader, which unpacks in a process of its own that is held to what unpacking needs |
 | `lightbox_relay.c` | The relay of a container's published ports: the host's sockets that listen, its confinement, and the copying |
 | `lightbox_gpu.c` | The host's GPUs of `--gpu`, and NVIDIA's libraries of the loaded module's version |
 | `lightbox_json.c` | A strict JSON reader for manifests, indexes and configurations, which refuses a name that is there twice |
-| `lightbox_sha256.c` | SHA-256, as FIPS 180-4 writes it, taking its input in pieces |
 | `lightbox_net.c` | Addresses, the firewall with either backend, `setup`, `reload`, the teardown, and what a start puts in for a container |
-| `lightbox_netlink.c` | rtnetlink: the bridge, the interface pair, addresses and routes, one request at a time |
+| `lightbox_netlink.c` | rtnetlink: the bridge, the interface pair and their MAC addresses, a port's pinning, addresses and routes of both families, and permanent neighbours, one request at a time |
+| `lightbox_log.c` | A container's log: the stamps, the rotation, and the reading of `logs` with `--since` and `--timestamps` |
 | `lightbox_userns.c` | Ranges of ids from `/etc/subuid` and `/etc/subgid`, the maps of a user namespace, and idmapped mounts |
 | `lightbox_audit.c` | The audit log: its lines, as JSON in ASCII, and the filter of `logs --audit` |
 | `lightbox_meta.c` | `ls`, `inspect`, `logs` and `doctor` |
 | `lightbox_util.c` | Text that must arrive whole, numbers and durations, files written in one step, running a tool, `mount`, and the loading of the device program |
-| `lightbox_seccomp.h` | The two seccomp profiles as tables, and the functions that turn them into the program for an architecture; and the filters of the process that unpacks a layer, of the host's `gzip` and of the relay of published ports |
+| `lightbox_seccomp.h` | The two seccomp profiles as tables, and the functions that turn them into the program for an architecture; and the filters of the process that unpacks a layer and of the relay of published ports |
 | `lightbox_devices.h` | The devices of a container's `/dev` as one table, and the cgroup device program made from it |
-| `lightbox_sys.h` | The private system call numbers, constants and wrappers |
+| `lightbox_sys.h` | The three system calls that lightc does not make, with their numbers and wrappers |
 | `lightbox.conf.example` | Every setting with its built-in value, which `make install` puts in `/etc/lightbox` |
 | `lightbox.8` | The manual page, which `make install` puts in `man8` |
 | `contrib/proxy/` | A Squid configuration for containers of `--net proxy` |
 | `tests/`, `bench/` | The suites below, and the timing script |
-| `packaging/` | What builds the `.deb` and the `.xbps`, and writes the notes of a release |
+| `packaging/` | What builds the `.deb`, with its package of debugging symbols, and the `.xbps`, the systemd unit and the runit service of `boot`, and what writes the notes of a release |
 | `docs/` | These pages |
-| `lightc/` | lightc, pinned as a git submodule |
+| `lightc/` | lightc, pinned as a git submodule, at its release 0.2.1 |
 
 Two rules run through the code. No text is ever cut to fit: a path, a name or a value that is too long is refused where it is read, with the option or the setting named, as the first part of it would be the name of something else. And what a container could have written is handled as that: its `.conf` is in a directory of root's alone, outside its root; its account files are read only by a process whose root is the container's; and `create` and `reset` write into its root only by names looked up inside it.
 
 ### The build {#build}
 
-lightbox is C23, compiled freestanding and linked statically against lightc and nothing else, with lightc's linker script and without a C library, an interpreter or a dynamic section. `make` builds it for the target of `CC`, x86_64 or aarch64, and strips it.
+lightbox is C23, compiled freestanding and linked statically against lightc and nothing else, as a static PIE, with lightc's linker script and without a C library, an interpreter or a shared library. `make` builds it for the target of `CC`, x86_64 or aarch64, and strips it.
 
 {.ref}
 | Flags | Why |
@@ -477,12 +511,15 @@ lightbox is C23, compiled freestanding and linked statically against lightc and 
 | `-std=c23`, or `-std=c2x` for GCC 13 | The language |
 | `-O2 -DNDEBUG -Wall -Wextra -Wpedantic` | Optimised, with the usual warnings |
 | `-ffreestanding -nostdlib -nostartfiles -nodefaultlibs` | No C library: `_start`, the system calls and the string functions are lightc's |
-| `-static -no-pie`, `-T lightc.ld` | One static executable, laid out by lightc's linker script, which also marks the stack as not executable |
+| `-fPIE`, `-static-pie -Wl,-e,_start_pie`, `-T lightc-pie.ld` | One static executable that the kernel loads at an address of its choosing, another at every start, and that lightc's `_start_pie` relocates before anything else runs; laid out by lightc's linker script, which also marks the stack as not executable. Since 0.12 |
+| `-fstack-protector-strong` | A canary before the return address of every function with an array or a local whose address is taken, checked as the function returns. lightc's start-up takes it from the random bytes the kernel hands every program, before `main`. Since 0.12 |
 | `-fstack-clash-protection`, `-ftrivial-auto-var-init=zero`, and on x86_64 `-fcf-protection=full` | Hardening that needs no runtime support, each where the compiler has it |
-| `-fno-stack-protector` | The stack protector needs a canary that lightc does not set up yet |
+| `-Wl,--build-id=sha1` | A build ID, which says which build a binary is, and under which `lightbox-dbgsym` files its symbols |
+| `-Wl,--gc-sections` | Only the sections reached from the entry: lightc puts each function and each variable in a section of its own, and asks for it of every program |
+| `-fno-lto` | No link-time optimisation, which no suite has run |
 | `-mno-outline-atomics`, on aarch64 | No calls into a runtime library for atomic operations |
 
-`CFLAGS` and `LDFLAGS`, on make's command line or in the environment, are added to these, which is how a distribution's package build hands over its flags. What lightbox needs comes after them and holds whatever they say: a freestanding, static program, without a stack protector and without link-time optimisation. The `lightc/` submodule is built as lightc builds itself, whatever flags `make` was given. `make STRIP=true` leaves the symbols in, for a package build that strips by its own means.
+`CFLAGS` and `LDFLAGS`, on make's command line or in the environment, are added to these, which is how a distribution's package build hands over its flags. What lightbox needs comes after them and holds whatever they say: a freestanding static PIE, with the stack protector and without link-time optimisation. Every object depends on the `Makefile`, which holds its flags, so that a change of them builds every object again. The `lightc/` submodule is built as lightc builds itself, whatever flags `make` was given. `make STRIP=true` leaves the symbols in, for a package build that strips by its own means.
 
 `make dist` makes `lightbox-<version>.tar.gz`: every file that is committed, with lightc's at the pinned commit in their place, so that the archive builds with `make` and no network. The same commit gives the same archive, byte for byte.
 
@@ -495,14 +532,15 @@ lightbox is C23, compiled freestanding and linked statically against lightc and 
 {.ref}
 | Target | What it does | What it needs |
 |---|---|---|
-| `make check-sys` | Compiles the two files that compare lightbox's private numbers, constants and layouts with the kernel's headers, for both architectures where their compilers are installed | Kernel headers; a cross compiler for the other architecture, if it is to be checked too |
+| `make check-sys` | Compiles the two files that compare lightbox's private numbers and the seccomp tables' with the kernel's headers, for both architectures where their compilers are installed; and runs `tests/sys_lightc.sh`, which fails where `lightbox_sys.h` holds what lightc has | Kernel headers; a cross compiler for the other architecture, if it is to be checked too |
 | `make analyze` | Compiles every source file with `-fanalyzer` and a strict set of warnings, each of them an error | A GCC with `-fanalyzer`. The gate is kept clean for GCC 14, as an analyzer's findings change from release to release |
 | `make test-unit` | Runs lightbox's own helpers from the command line. The harness is `lightbox.c` itself with another `main`, so it runs the code lightbox runs and not a copy: the one that starts programs; the ones that mount, make directories and bring up loopback, in a user namespace of their own; both sides of a start, with a real init in a PID namespace; and the device program, interpreted | For some cases, unprivileged user namespaces, and a range of ids of your own in `/etc/subuid` and `/etc/subgid`; a case that lacks what it needs is skipped |
 | `make test-validation` | Runs the built binary as an ordinary user, with `HOME` and every directory it is configured to use inside one temporary directory: options and their values, the configuration, refusals, and what `ls`, `inspect` and `doctor` print | Nothing; it starts no container |
 | `make test-seccomp` | Installs each of the two real profiles and probes them: every system call of the deny table, every call that sets a file's mode, `socket` of families it takes and does not, and for the allow-list a call it does not name. Runs git, Python, Node.js and a C compiler under each, where the host has them. Interprets the program of each architecture for every system call number, whatever machine this is | Nothing; cases whose tool is missing are skipped |
-| `make test` | The three suites above | |
+| `make test-binary` | Reads the binary with `readelf`, which reads either architecture: a static PIE with no interpreter and no shared library, no segment both writable and executable, a build ID, and every object of lightbox's built with the stack protector | `readelf` |
+| `make test` | The four suites above | |
 | `make check` | `check-sys`, `analyze` and `test` | |
-| `sudo make test-lifecycle` | Starts real containers: `setup`, `create`, `start`, `exec`, `run`, `stop`, `reset` and `rm`, volumes, limits, the init hook, the sandbox, user namespaces, the network between containers and what `--net` lets out, with iptables and with nftables | Root; a kernel with bridge, veth and cgroup v2; a statically linked busybox to make the containers' image from; iproute2's `ip` and util-linux's `nsenter`, which the suite looks with |
+| `sudo make test-lifecycle` | Starts real containers: `setup`, `create`, `start`, `exec`, `run`, `cp`, `stop`, `reset` and `rm`, restarts and `boot`, the log, volumes, limits, the init hook, the sandbox, user namespaces, the network between containers, a port pinned to its container, and what `--net` lets out, with iptables and with nftables, over IPv4 and IPv6 | Root; a kernel with bridge, veth and cgroup v2; a statically linked busybox to make the containers' image from; iproute2's `ip` and `bridge` and util-linux's `nsenter`, which the suite looks with |
 | `sudo make bench` | Measures the wall time of `create`, `start`, `exec`, `stop` and `rm`, counts the processes one start makes, and times `create` from a base of 1 GB. It compares nothing: numbers are worth comparing only from the same kind of machine | What the lifecycle suite needs |
 
 The suites share one runner, `tests/lib.sh`. A case is a shell function that returns 0 to pass, 77 to skip, and anything else to fail, and its output is shown only when the result is not the expected one, or with `V=1`. A case can be marked as an expected failure instead: it states the right behaviour, and is expected to fail. The day it passes, the suite fails until the mark is taken off, so a fix cannot land without the suite recording it.
@@ -538,14 +576,14 @@ The suite does not use the host, and leaves nothing on it. It runs itself again 
 | Checks (x86_64 with GCC 13) | `ubuntu-24.04`, the GCC that Ubuntu installs | `make`, then `make check-sys test`: an analyzer's findings change from release to release, so the gate is not run with this one |
 | Checks (aarch64) | `ubuntu-24.04-arm`, GCC 14 | `make`, then `make check`, natively: an emulator would refuse to install a seccomp filter |
 | Lifecycle suite, six times on each of x86_64 and aarch64 | `ubuntu-24.04` and `ubuntu-24.04-arm` | `sudo make test-lifecycle` on the suite's own image as it is; with `LIGHTBOX_TEST_USERNS=overlay`; with `=copy`; with `LIGHTBOX_TEST_SECCOMP=deny`; and on the Alpine and the Debian image that `tests/fetch_image.sh` fetches, as a root filesystem and, with `--oci`, as its registry has it. The job on the suite's own image runs `sudo make bench` afterwards. `skopeo` is installed for the cases that carry an image to a registry of the suite's own, `tests/registry.py`, and back |
-| Cross-build for aarch64 | `ubuntu-24.04` | `make CC=aarch64-linux-gnu-gcc`, and a look that the result is a static aarch64 executable |
-| `.deb`, on each of x86_64 and aarch64 | `ubuntu-24.04` and `ubuntu-24.04-arm` | `packaging/build-deb.sh`; lintian, of which an error or a warning without an answer fails the job; an install with `apt` on the runner and in containers of Debian 12 and 13; the lifecycle suite with `/usr/bin/lightbox` of the package; a removal and a purge |
-| `.xbps`, on each of x86_64 and aarch64 | Void Linux's container image, on the same two runners | `packaging/build-xbps.sh`, an install with `xbps-install` from the directory the packages are in, a look at what was installed, and a removal |
+| Cross-build for aarch64 | `ubuntu-24.04` | `make CC=aarch64-linux-gnu-gcc`, a look that the result is a static PIE for aarch64, and the binary suite on it |
+| `.deb`, on each of x86_64 and aarch64 | `ubuntu-24.04` and `ubuntu-24.04-arm` | `packaging/build-deb.sh`; a look that `lightbox-dbgsym` holds the binary's symbols under its build ID; lintian, of which an error or a warning without an answer fails the job; an install with `apt` on the runner and in containers of Debian 12 and 13; `systemd-analyze verify` of the unit of `boot`, which is neither enabled nor active; the lifecycle suite with `/usr/bin/lightbox` of the package; a removal and a purge |
+| `.xbps`, on each of x86_64 and aarch64 | Void Linux's container image, on the same two runners | `packaging/build-xbps.sh`, an install with `xbps-install` from the directory the packages are in, a look at what was installed, the runit service of `boot` among it and not enabled, and a removal |
 | Source archive | `ubuntu-24.04` | `make dist` twice, with the two archives compared, and a build and a `make install` from where one was unpacked, which is no git checkout |
 
-The three kinds of package job are `.github/workflows/packages.yml`, which `ci.yml` calls. `.github/workflows/release.yml` calls it too, for a tag that is the version of `lightbox.h` with a `v` before it: it then writes `SHA256SUMS`, has GitHub record where each file was built, and makes a draft release with the files, which the maintainer publishes.
+The three kinds of package job are `.github/workflows/packages.yml`, which `ci.yml` calls. `.github/workflows/release.yml` calls it too, for a tag that is the version of `lightbox.h` with a `v` before it: it then writes `SHA256SUMS`, of the `.ddeb` of each architecture too, has GitHub record where each file was built, and makes a draft release with the files, which the maintainer publishes.
 
 Under GitHub Actions the runner writes annotations, which a run's summary page lists without opening a log: each suite's totals as a notice that names every case it skipped, each failed case as an error with the first and the last lines of its output, and for expected failures the last line each printed, so that a reader can see that it fails for the reason its name gives. The timing is a notice of its own. A job that fails prints the end of the kernel log.
 
 {.source}
-Source: `lightbox.c` for the commands and init; `lightbox_state.c` for records, states and locks; `lightbox_image.c`, `lightbox_tar.c` and `lightbox_json.c` for images; `lightbox_base.c`, `lightbox_container.c`, `lightbox_util.c`, `lightbox_net.c` and `lightbox_userns.c` for what they call; `lightbox_sys.h`; the `Makefile`; `tests/lib.sh` and the heads of the suites; `.github/workflows/ci.yml`, `packages.yml` and `release.yml`; `packaging/README.md`.
+Source: `lightbox.c` for the commands, init and the monitor; `lightbox_log.c` for the log; `lightbox_state.c` for records, states and locks; `lightbox_image.c`, `lightbox_tar.c` and `lightbox_json.c` for images; `lightbox_base.c`, `lightbox_container.c`, `lightbox_util.c`, `lightbox_net.c`, `lightbox_netlink.c` and `lightbox_userns.c` for what they call; `lightbox_sys.h` and `tests/sys_lightc.sh`; the `Makefile`; `tests/lib.sh` and the heads of the suites; `.github/workflows/ci.yml`, `packages.yml` and `release.yml`; `packaging/README.md`.

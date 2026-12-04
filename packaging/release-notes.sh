@@ -46,6 +46,12 @@ Debian and Ubuntu, on amd64 or arm64:
 sudo apt install ./lightbox_${deb}-1_amd64.deb
 \`\`\`
 
+The \`lightbox-dbgsym\` packages, one for each architecture, hold the binary's debugging symbols, filed under its build ID. lightbox does not need them; installed beside the package, they give a debugger the names of lightbox's functions and lines:
+
+\`\`\`sh
+sudo apt install ./lightbox-dbgsym_${deb}-1_amd64.ddeb
+\`\`\`
+
 Void Linux, with glibc or with musl, on x86_64 or aarch64, in the directory the package is in:
 
 \`\`\`sh

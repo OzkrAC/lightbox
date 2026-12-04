@@ -32,6 +32,8 @@ cgroup_base: /sys/fs/cgroup/lightbox
 bridge: br0
 subnet: 10.0.0.0/24
 gw: 10.0.0.1
+ipv6: false (no box has IPv6)
+subnet6: none
 firewall: true
 ip_forward: true
 ip_forward_no_drop: false
@@ -39,6 +41,7 @@ ip_masq: true
 firewall_backend: iptables
 bridge_accept_fwmark: none
 bridge_filtering: no (a container with --link will not start; it needs br_netfilter)
+bridge_port_locking: yes (a box's port takes in frames from its own MAC address alone)
 overlayfs: no (a new container is a copy of its base, not an overlay)
 userns_ranges: 0 (create --userns needs a line such as lightbox:2147483647:2147483648 in /etc/subuid and in /etc/subgid)
 host_network: not all there (missing: the bridge, forwarding; start makes it, as lightbox setup does)
@@ -67,8 +70,8 @@ overall: degraded
 How to read it:
 
 - **The first lines are the settings**, from `lightbox_dir` to `bridge_accept_fwmark`, as lightbox has them once it has read `lightbox.conf`. A setting that is not what you meant is seen here. What is wrong with the file itself is said before them, on standard error ([the configuration](#errors-conf)).
-- **Five lines tell and are not counted**: `bridge_filtering`, `forward_drops`, which is there with nftables only, `overlayfs`, `userns_ranges` and `host_network`. Each is about something that only some containers need, or that lightbox makes itself when it is missing.
-- **The rest are checks**, each `<name>: <what it found>`. What it found begins with `yes` or `ok` when the check passes, and with `no`, `missing` or `unusable` when it does not; `network` shows the network itself when it passes.
+- **Seven lines tell and are not counted**: `bridge_filtering`, `bridge_filtering6`, which is there with iptables and `ipv6 = true` only, `bridge_port_locking`, `forward_drops`, which is there with nftables only, `overlayfs`, `userns_ranges` and `host_network`. Each is about something that only some containers need, or that lightbox makes itself when it is missing.
+- **The rest are checks**, each `<name>: <what it found>`. What it found begins with `yes` or `ok` when the check passes, and with `no`, `missing` or `unusable` when it does not; `network` and `network6` show the network itself when they pass. With `ipv6 = true`, `network6`, `ipv6_ready` and, with iptables, `bin.ip6tables` and `bin.ip6tables-restore` are checked too.
 - **A check that fails is followed by a line that begins with `to fix:`**, which says what to do.
 - **`overall`** is `ok` when every check passed, and `degraded` when one or more did not. `doctor` exits with 0 for `ok` and with 1 for `degraded`, so a script can go by the status alone.
 - **An ordinary user is told less.** Only root can try whether the kernel loads the device program, look at lightbox's firewall rules for `host_network`, and, with nftables, list the chains that drop forwarded packets. `root` fails as well, so the overall is `degraded` whatever the host has.
@@ -88,7 +91,11 @@ These are not counted: none of them changes `overall` or the exit status.
 firewall: true
 bridge_accept_fwmark: none
 ```
-Two of the settings say more than their value. `firewall: false (lightbox makes no firewall rules)` is a host on which a container with links, with `--net outside` or with `--net proxy` is not started, since nothing would keep it to what it may reach, and on which lightbox leaves IPv4 forwarding to the host. `bridge_accept_fwmark` is `none`, or the mark, such as `0x10/0xf0`; with iptables it reads `0x10 (not used: with iptables, rules in LIGHTBOX-USER decide first)`. [The firewall's settings](networking.html#firewall-settings) explains both.
+```text
+ipv6: false (no box has IPv6)
+subnet6: none
+```
+Three of the settings say more than their value. `ipv6: false (no box has IPv6)` is a host whose bridge has no IPv6, and on which `create --ipv6` is refused; with `ipv6 = true` the line is `ipv6: true`, and `subnet6` shows the network, or `none` where it is not set ([IPv6](networking.html#ipv6)). `firewall: false (lightbox makes no firewall rules)` is a host on which a container with links, with `--net outside` or with `--net proxy` is not started, since nothing would keep it to what it may reach, and on which lightbox leaves IPv4 forwarding to the host. `bridge_accept_fwmark` is `none`, or the mark, such as `0x10/0xf0`; with iptables it reads `0x10 (not used: with iptables, rules in LIGHTBOX-USER decide first)`. [The firewall's settings](networking.html#firewall-settings) explains both.
 :::
 
 :::member{#check-bridge_filtering}
@@ -101,6 +108,26 @@ With iptables, whether traffic that the bridge switches from one container to an
   Before the first container with links: `modprobe br_netfilter && sysctl -w net.bridge.bridge-nf-call-iptables=1`, and the same at every boot. Or set `firewall_backend = nftables`, which needs no `br_netfilter`.
 - `not needed (firewall_backend = nftables filters at the bridge)`\
   Nothing.
+:::
+
+:::member{#check-bridge_filtering6}
+```text
+bridge_filtering6: yes
+```
+With iptables and `ipv6 = true` only. Whether what the bridge switches over IPv6 passes through ip6tables: `/proc/sys/net/bridge/bridge-nf-call-ip6tables` is 1. A container of `--ipv6` depends on it, and with `ipv6 = true` one with `--link` too, as their rules of IPv6 are ip6tables'.
+
+- `no (a box of --ipv6 or with --link will not start; it needs br_netfilter's bridge-nf-call-ip6tables)`\
+  `modprobe br_netfilter && sysctl -w net.bridge.bridge-nf-call-ip6tables=1`, and the same at every boot. Or set `firewall_backend = nftables`, which filters at the bridge itself.
+:::
+
+:::member{#check-bridge_port_locking}
+```text
+bridge_port_locking: yes (a box's port takes in frames from its own MAC address alone)
+```
+Whether this kernel locks a container's port of the bridge, which it does from Linux 5.18. Every container's port is pinned to its MAC address at its start, whatever the kernel ([A port pinned to its container](networking.html#pinned)); a lock also keeps the bridge from taking in a frame by the port from another address.
+
+- `no (Linux 5.18 locks a port; here a box's frames from another MAC address pass, and the bridge learns nothing from them)`\
+  Nothing has to be done. A container's frames from another address pass its port, and move none of the entries that keep the containers apart. A kernel of 5.18 or later locks the port too.
 :::
 
 :::member{#check-forward_drops}
@@ -206,6 +233,25 @@ network: 10.0.0.0/24
 The fix line is the same for all five: `set subnet to <address>/<8 to 30> and gw to an address in it in lightbox.conf`. Until it is done, every command that needs the network ends with the setting named, as in `Error: gw in lightbox.conf is not in the subnet: 10.0.1.1 (subnet = 10.0.0.0/24)`. See [`subnet`](configuration.html#conf-subnet) and [`gw`](configuration.html#conf-gw).
 :::
 
+:::member{#check-network6}
+```text
+network6: fd3a:91c2:7e05::/64
+ipv6_ready: yes (a box created with --ipv6 has an address of subnet6)
+```
+With `ipv6 = true` only. `network6` is `subnet6`, read as `setup`, `create` and `start` read it; `ipv6_ready` is whether a container of `--ipv6` can be given IPv6 here, as `create` and `start` ask.
+
+- `network6: unusable (subnet6 is not set)`, or another reason\
+  Set `subnet6` to a /64 of `fd00::/8` drawn at random, as the error of `create` offers one ([`subnet6`](configuration.html#conf-subnet6)).
+- `ipv6_ready: no (IPv6 forwarding is off, and lightbox does not turn it on)`\
+  `sysctl -w net.ipv6.conf.all.forwarding=1`, with rules of this host's against forwarding between its other interfaces, and `accept_ra` 2 on the interface whose IPv6 route comes from router advertisements, as such an interface takes none with forwarding on otherwise; or `ipv6 = false`.
+- `ipv6_ready: no (firewall_backend = iptables, and ip6tables is not installed)`\
+  Install iptables, which has ip6tables; or set `firewall_backend = nftables`, or `ipv6 = false`.
+- `ipv6_ready: no (firewall_backend = iptables, and what the bridge switches over IPv6 does not pass through ip6tables)`\
+  As for [`bridge_filtering6`](#check-bridge_filtering6).
+- `ipv6_ready: no (this kernel has no IPv6: built without it, or booted with ipv6.disable=1)`\
+  Boot a kernel with IPv6, or set `ipv6 = false`.
+:::
+
 :::member{#check-cgroup2}
 ```text
 cgroup2: yes (/sys/fs/cgroup)
@@ -297,10 +343,10 @@ bin.iptables-restore: ok (/usr/sbin/iptables-restore)
 bin.cp: ok (/bin/cp)
 bin.rm: ok (/bin/rm)
 ```
-The host tools lightbox runs. With `firewall_backend = nftables` the two of iptables are not looked for, and `bin.nft: ok (/usr/sbin/nft)` stands in their place. lightbox does not search `PATH`: it looks for each tool in `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin`, for `cp` and `rm` in `/bin` and `/usr/bin`, and takes the first that is there. The file has to be executable.
+The host tools lightbox runs. With `firewall_backend = nftables` the two of iptables are not looked for, and `bin.nft: ok (/usr/sbin/nft)` stands in their place; with iptables and `ipv6 = true`, `bin.ip6tables` and `bin.ip6tables-restore` follow them. lightbox runs no `gzip` since 0.12, and `doctor` does not look for one. lightbox does not search `PATH`: it looks for each tool in `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin`, for `cp` and `rm` in `/bin` and `/usr/bin`, and takes the first that is there. The file has to be executable.
 
-- `bin.iptables: missing (/usr/sbin/iptables)`, or `bin.iptables-restore`\
-  Install iptables.
+- `bin.iptables: missing (/usr/sbin/iptables)`, or `bin.iptables-restore`, `bin.ip6tables` or `bin.ip6tables-restore`\
+  Install iptables, which has ip6tables on most systems.
 - `bin.nft: missing (/usr/sbin/nft)`\
   Install nftables.
 - `bin.cp: missing (/bin/cp)`, or `bin.rm`\
@@ -468,6 +514,7 @@ lightbox has no daemon to hear of a reload by itself. Have whatever reloads the 
 | `expired` | Its `--ttl` ran out, and its init shut it down | `lightbox start <name>` for another lifetime, or `rm`. See [A lifetime](agents.html#ttl) |
 | `creating` | A `create` or a `reset` was cut short, and the container is half made. `start` refuses it | `lightbox rm <name>` and create it again. After a `reset` that was cut short, `lightbox reset <name>` makes it whole |
 | `starting` for long | A `start` is at work: it gives init 30 seconds to build the container, and then waits for `/init.sh`, 30 seconds unless `-t` or `start_timeout` says otherwise | If no `lightbox start` is running any more, it was killed there: the container's monitor clears it away once init has gone, and otherwise the next `start`, `stop` or `rm` of it does |
+| `restarting` | It ended by itself, and its `--restart` says it starts again: its monitor waits, 1 second before the first restart in a row and twice as long before each next, up to 60, and then starts it. `ls` shows it while the monitor waits | Nothing, or `lightbox logs <name>` for why it ended and which restart in a row this is. `stop` ends the wait, and so do `start`, `restart`, `rm` and `reset`. A container that `on-failure` gave up on is `failed`, and its log says so |
 | `stopping` for long | A `stop` is at work: it gives the container's processes 10 seconds to end, unless `-t` or `stop_timeout` says otherwise, and then kills them | The same: if no `lightbox stop` is running any more, the next command on the container clears up |
 
 A container that ended without a stop is cleared away by its monitor within a second, since 0.11, which writes in its log what ended it: `lightbox: the container's init was killed by signal 9; its monitor clears away what it left`. Where the monitor was killed, the container leaves its cgroup, the host's end of its interface and its firewall rules. `ls` and `inspect` only look, and change nothing. The next `start`, `stop` or `rm` of the container takes them away first, and says which of three things it found:
@@ -611,7 +658,7 @@ Error: container 'web' is not replaced: the container was started since generati
 ```text
 Error: lightbox start must be run as root
 ```
-`setup`, `start`, `stop`, `restart`, `reset`, `update`, `exec` and `run` say this before they touch anything, and `create` with `--userns` or `--profile agent`. Run them as root.
+`setup`, `reload`, `boot`, `start`, `stop`, `restart`, `reset`, `update`, `exec`, `run` and `cp` say this before they touch anything, and `create` with `--userns` or `--profile agent`. Run them as root.
 :::
 
 :::member
@@ -622,6 +669,29 @@ Error: container is not running: web
 Error: container is running (stop it first): web
 ```
 The first is a name that `ls` does not have. The others say that the container is not in the state the command needs: `start` takes one that is not running, `stop` and `exec` one that is, and `rm` one that is not, unless it is given `-f`. `exec` exits with 125 for it. A container that is `exited`, `failed` or `expired` [is not running](#states).
+:::
+
+:::member
+```text
+Container 'web' stopped: it was waiting to be started again
+Error: container 'web' is waiting to be started again; stop it
+```
+The first is `stop` of a container that is `restarting`: it ends the monitor's wait, and the container stays stopped, across a reboot too. The second is `setup --teardown`, which takes away the cgroup of the monitors, and refuses while one waits.
+:::
+
+:::member
+```text
+Warning: this start of the container is not followed by a restart: lightbox cannot make the
+sealed copy of itself a restart runs from (errno 13); lightbox doctor says why
+```
+A container with a `--restart` is started again from a copy of the binary in memory, and the kernel refuses to execute one where `vm.memfd_noexec` is 2. The container runs, and is not started again when it ends. [`exec_sealing`](#check-exec_sealing) says the same; `sysctl -w vm.memfd_noexec=0`, or 1, lets a start make the copy.
+:::
+
+:::member
+```text
+Error: log_size in lightbox.conf cannot be used, and the container has no --log-size of its own
+```
+`start` of a container without a `--log-size` of its own, while [`log_size`](configuration.html#conf-log_size) is not a size it takes. Correct the setting.
 :::
 
 :::member
@@ -775,10 +845,21 @@ A `run` that was killed outright left its box, and the next `run` removes it. Th
 
 :::member
 ```text
-Error: cp copies into and out of a running box, and this one is not running: web
 Error: cp copies between the host and a box: one of the two is <box>:<path>
 ```
-`cp` copies between the host and a container that runs, and names the container's side as `<name>:<absolute path>`; `web:tmp/file`, with no `/` after the colon, is a path of the host's: [cp](commands.html#cp).
+`cp` names the container's side as `<name>:<absolute path>`; `web:tmp/file`, with no `/` after the colon, is a path of the host's: [cp](commands.html#cp).
+:::
+
+:::member
+```text
+Error: the box does not run, and cp would reach /data, where its volume /srv/data is mounted while it runs:
+copy into or out of that directory on the host, or start the box
+Error: the box does not run, and cp would reach /tmp, where lightbox mounts a filesystem of the box's own while it
+runs: start the box to copy there
+Error: the box's root is read-only (--read-only), as start mounts it: cp copies out of it, and not into it: web
+Error: the box was started while cp waited for it; run cp again to copy as it runs: web
+```
+A container that does not run is copied with its root mounted as `start` mounts it, and without its volumes and what init mounts, `/dev`, `/proc`, `/sys`, `/tmp` and `/run`, which hide the files beneath them while it runs. A volume is a directory of the host's: copy there. The last is a container that a `start` started while `cp` waited for its lock: run `cp` again.
 :::
 
 :::member
@@ -805,7 +886,19 @@ A key that is misspelt, or that a newer lightbox knows and this one does not, an
 Warning: default_mem in lightbox.conf is not <number>[K|M|G|T] or max: lots; a container that needs it will be refused
 Error: default_mem: this setting of lightbox.conf cannot be used, and no option gave the container that limit
 ```
-A `default_*` or an `agent_*` setting that is not a value its option would take. Every command warns, and only the `create` that would have needed the setting stops: no container gets a limit that nobody chose. Correct the setting, or give the limit as an option.
+A `default_*` or an `agent_*` setting that is not a value its option would take. Every command warns, and only the `create` that would have needed the setting stops: no container gets a limit that nobody chose. Correct the setting, or give the limit as an option. `log_size` is warned about the same way, `Warning: log_size in lightbox.conf is not a size of 1M or more, such as 16M, or max: lots; a container that needs it will be refused`, and stops the `start` of a container without a `--log-size` of its own.
+:::
+
+:::member
+```text
+Error: ipv6 = true in lightbox.conf, and subnet6 is not set.
+It is the /64 of fd00::/8 that boxes of --ipv6 and the bridge are on, its 40 bits
+after fd drawn at random once for this host. One drawn just now:
+  subnet6 = fd3a:91c2:7e05::/64
+Error: --ipv6 cannot be given here: IPv6 forwarding is off, and lightbox does not turn it on. With it on, this host
+…
+```
+The first is every command that needs the network, on a host with `ipv6 = true` and no usable `subnet6`: write the line it offers into `lightbox.conf`, which is drawn anew each time. The second is `create --ipv6` where no container can be given IPv6, with why and what to do; `doctor` says the same as [`ipv6_ready`](#check-network6).
 :::
 
 :::member
@@ -837,7 +930,7 @@ A container's `.conf` begins with its version, and a file that a newer lightbox 
 Waiting for another lightbox command to finish with container 'web'...
 Waiting for another lightbox command to finish with the container store...
 ```
-Not an error. `start`, `stop`, `restart`, `reset`, `update`, `rm`, `add-vol` and `rm-vol` take a lock on the container they change, and `create` and `setup` one on the whole store, so that two commands do their work one after the other. The command goes on when the other is done. A wait that does not end is another lightbox command that hangs: look for it with `ps`. The lock is the process's and goes with it, however it ends, so nothing has to be cleared by hand.
+Not an error. `start`, `stop`, `restart`, `reset`, `update`, `rm`, `add-vol`, `rm-vol`, and `cp` of a container that does not run, take a lock on the container they change, and `create` and `setup` one on the whole store, so that two commands do their work one after the other. The command goes on when the other is done. A wait that does not end is another lightbox command that hangs: look for it with `ps`. The lock is the process's and goes with it, however it ends, so nothing has to be cleared by hand.
 :::
 
 :::member

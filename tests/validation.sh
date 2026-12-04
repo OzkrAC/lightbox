@@ -262,7 +262,8 @@ t_exec_failures_are_125() {
     expect_status 125 exec web --bogus
     expect_status 125 exec web --timeout
     expect_status 125 exec web --timeout 0 /bin/true
-    expect_status 125 exec web --timeout 1ms /bin/true
+    expect_status 125 exec web --timeout 0ms /bin/true
+    expect_status 125 exec web --timeout 05s /bin/true
     expect_status 125 exec web --timeout 366d /bin/true
     expect_status 125 exec web --workdir relative /bin/true
     expect_status 125 exec 'not a name' /bin/true
@@ -306,7 +307,10 @@ t_run_options() {
             msg=$(lb run "$opt" -- /bin/true 2>&1)
         fi
         rc=$?
-        [ "$msg" = "$root" ] && [ $rc -eq 125 ] || { echo "run $opt: $rc, $msg"; bad=1; }
+        # its box goes when its command ends, and is not started again (M.2)
+        want=$root
+        [ "$opt" != --restart ] || want='Error: run removes its box when its command ends, and takes no --restart'
+        [ "$msg" = "$want" ] && [ $rc -eq 125 ] || { echo "run $opt: $rc, $msg"; bad=1; }
     done <<EOF
 $(lb create --help | awk '$1 ~ /^--/ { print $1, (($2 ~ /^</ || $2 ~ /\|/) ? "value" : "flag") }')
 EOF
@@ -536,7 +540,8 @@ t_pids_must_be_a_count() {
 }
 t_cpu_must_be_cpus() {
     option_refused --cpu 1024 && option_refused --cpu 0 && option_refused --cpu 0.001 &&
-    option_refused --cpu .5 && option_refused --cpu 1. && option_refused --cpu 1e3 && option_refused --cpu abc
+    option_refused --cpu .5 && option_refused --cpu 1. && option_refused --cpu 1e3 && option_refused --cpu abc &&
+    option_refused --cpu 02 && option_refused --cpu 00.5
 }
 t_mem_must_be_a_size() {
     option_refused --mem not-a-size && option_refused --mem 0 && option_refused --mem 0100M &&
@@ -613,12 +618,13 @@ privileged=1'; do
 # takes neither an address nor --link. With firewall = false lightbox makes
 # no rules, and so no container of outside. Anything else is refused and
 # makes nothing, and a .conf of another net cannot be used.
-# --ttl (ROADMAP 8.8): a duration, stored as it was given and shown by
-# inspect; none without it. What is not a duration is refused, and leaves no
-# container.
+# --ttl (ROADMAP 8.8): a duration, as lightc's lc_parse_duration_ms reads
+# one, stored as it was given and shown by inspect; none without it. What is
+# not a duration is refused, and leaves no container.
 t_ttl_option() {
     local msg value
-    lb create a --ttl 1.5h && lb create b || return 1
+    lb create a --ttl 1.5h && lb create b && lb create c --ttl 500ms || return 1
+    conf_has c 'ttl=500ms' || { echo "a ttl in milliseconds is not stored as given"; return 1; }
     conf_has a 'ttl=1.5h' && ! grep -q '^ttl=' "$C/b/.conf" || { echo "the ttl is not stored as given"; return 1; }
     lb inspect a | grep -qx 'ttl: 1.5h' && lb inspect b | grep -qx 'ttl: -' || { echo "inspect does not show it"; return 1; }
     command -v python3 >/dev/null 2>&1 && {
@@ -626,7 +632,7 @@ t_ttl_option() {
         lb inspect b --json | python3 -I -c 'import json, sys; assert json.load(sys.stdin)[0]["ttl"] is None' ||
             { echo "inspect --json does not say it"; return 1; }
     }
-    for value in 0 0s 1ms 366d 2x -1 '' '2 s'; do
+    for value in 0 0s 0ms 05m 1.5ms 366d 2x -1 '' '2 s'; do
         msg=$(lb create e --ttl "$value" 2>&1) && { echo "--ttl '$value' was taken"; return 1; }
         [ "$msg" = "Error: --ttl takes a duration above 0 and up to 365d, such as 30m or 8h: $value" ] ||
             { echo "--ttl '$value': $msg"; return 1; }
@@ -635,6 +641,34 @@ t_ttl_option() {
     msg=$(lb create e --ttl 2>&1) && return 1
     echo "--ttl without a value: $msg"
     [ ! -e "$C/e" ]
+}
+
+# --restart (ROADMAP M.2): no, always, on-failure or on-failure:<n> of 1 to
+# 1000, stored as restart= where it is not no, on-failure as its 5 tries,
+# and shown by inspect. What is not one is refused, and leaves no container.
+t_restart_option() {
+    local msg value
+    lb create a --restart always && lb create b && lb create c --restart on-failure &&
+        lb create d --restart on-failure:3 && lb create f --restart no || return 1
+    conf_has a 'restart=always' && conf_has c 'restart=on-failure:5' && conf_has d 'restart=on-failure:3' ||
+        { echo "the policy is not stored"; return 1; }
+    ! grep -q '^restart=' "$C/b/.conf" "$C/f/.conf" || { echo "no is stored"; return 1; }
+    lb inspect a | grep -qx 'restart: always' && lb inspect b | grep -qx 'restart: no' &&
+        lb inspect d | grep -qx 'restart: on-failure:3' || { echo "inspect does not show it"; return 1; }
+    command -v python3 >/dev/null 2>&1 && {
+        lb inspect c --json | python3 -I -c 'import json, sys; assert json.load(sys.stdin)[0]["restart"] == "on-failure:5"' ||
+            { echo "inspect --json does not say it"; return 1; }
+    }
+    for value in '' yes No always: on-failure: on-failure:0 on-failure:01 on-failure:1001 on-failure:x unless-stopped; do
+        msg=$(lb create e --restart "$value" 2>&1) && { echo "--restart '$value' was taken"; return 1; }
+        [ "$msg" = "Error: --restart takes no, always, on-failure or on-failure:<n> of 1 to 1000: $value" ] ||
+            { echo "--restart '$value': $msg"; return 1; }
+        [ ! -e "$C/e" ] || { echo "--restart '$value' left a container"; return 1; }
+    done
+    echo 'restart=sometimes' >> "$C/b/.conf"
+    msg=$(lb inspect b 2>&1) && { echo "a .conf of restart=sometimes was used"; return 1; }
+    printf '%s\n' "$msg"
+    case $msg in *'restart is not no, always, on-failure or on-failure:<n> of 1 to 1000'*) ;; *) return 1 ;; esac
 }
 
 # create draws an id for each box (ROADMAP 8.9), which .conf keeps as id= and
@@ -671,7 +705,8 @@ t_profile_option() {
     local before msg opt setting key root='Error: lightbox create --profile agent must be run as root'
     before=$(kept_sum)
     for opt in '--privileged:--privileged' '--link db:--link' '--net nat:--net nat' \
-               '--seccomp deny:--seccomp deny' '--copy:--copy: its root is an overlay of its base'; do
+               '--seccomp deny:--seccomp deny' '--copy:--copy: its root is an overlay of its base' \
+               '--ipv6:--ipv6: an agent'"'"'s box has IPv4 alone'; do
         # shellcheck disable=SC2086     # the option and its value
         msg=$(lb create a --profile agent ${opt%%:*} 2>&1) && { echo "--profile agent took ${opt%%:*}"; return 1; }
         [ "$msg" = "Error: --profile agent refuses ${opt#*:}" ] || { echo "${opt%%:*}: $msg"; return 1; }
@@ -679,7 +714,7 @@ t_profile_option() {
         msg=$(lb create a ${opt%%:*} --profile agent 2>&1) && return 1
         [ "$msg" = "Error: --profile agent refuses ${opt#*:}" ] || { echo "${opt%%:*} first: $msg"; return 1; }
     done
-    echo "refused, each by its name: --privileged, --link, --net nat, --seccomp deny, --copy"
+    echo "refused, each by its name: --privileged, --link, --net nat, --seccomp deny, --copy, --ipv6"
     for opt in '' --read-only '--net none' '--net outside' '--net proxy:3128' '--seccomp allow' --userns \
                '--mem 512M --pids 64 --cpu 1 --ttl 1h' "--workspace $W/vol"; do
         # shellcheck disable=SC2086
@@ -795,6 +830,112 @@ firewall = false; create the container with --net nat or --net none' || { cp "$W
     echo 'net=internet' >> "$C/b/.conf"
     msg=$(lb inspect b 2>&1) && { echo "a .conf of net=internet was used"; return 1; }
     case $msg in *'net is not nat, outside, none or proxy:<port>'*) ;; *) echo "$msg"; return 1 ;; esac
+}
+
+# create --ipv6 (ROADMAP N.3): refused where IPv6 cannot be given, each time
+# saying why, and with nothing made; taken where it can, stored, and shown
+# by inspect with the address it has, the one that ends as its IPv4 one.
+# ipv6 = true asks for a subnet6 of every command that needs the network,
+# and offers one drawn at random.
+t_ipv6_option() {
+    expect_refused() { # what it says, create arguments...
+        local want=$1
+        shift
+        msg=$(lb create e "$@" 2>&1) && { echo "create e $* was taken"; return 1; }
+        [ "$msg" = "$want" ] || { echo "create e $*: $msg"; return 1; }
+        [ ! -e "$C/e" ] || { echo "create e $* left a container"; return 1; }
+    }
+    cp "$CONF" "$W/conf.good"
+    expect_refused 'Error: --ipv6 cannot be given here: lightbox.conf has ipv6 = false. ipv6 = true and subnet6 give the boxes of this host
+that ask for it IPv6, and setup makes the bridge the gateway of subnet6' --ipv6 || return 1
+    expect_refused 'Error: a container with --net none has no network for --ipv6' --net none --ipv6 || return 1
+    expect_refused 'Error: a container with --net proxy reaches its proxy over IPv4 and nothing else: no --ipv6' \
+        --net proxy:3128 --ipv6 || return 1
+    echo 'ipv6 = true' >> "$CONF"
+    msg=$(lb create e 2>&1) && { echo "ipv6 = true without subnet6 was taken"; return 1; }
+    printf '%s\n' "$msg" | head -n 1 | grep -qx 'Error: ipv6 = true in lightbox.conf, and subnet6 is not set.' &&
+        printf '%s\n' "$msg" | tail -n 1 | grep -qx '  subnet6 = fd[0-9a-f]\{2\}:[0-9a-f]\{1,4\}:[0-9a-f]\{1,4\}::/64' ||
+        { echo "without subnet6: $msg"; return 1; }
+    echo 'subnet6 = 2001:db8::/64' >> "$CONF"
+    msg=$(lb create e 2>&1) && { echo "a subnet6 of 2001:db8::/64 was taken"; return 1; }
+    printf '%s\n' "$msg" | head -n 1 | grep -qxF 'Error: ipv6 = true in lightbox.conf, and subnet6 is not in fd00::/8, the unique local addresses a host draws for itself: 2001:db8::/64.' ||
+        { echo "a subnet6 beyond fd00::/8: $msg"; return 1; }
+    [ ! -e "$C/e" ] || { echo "a refused box is there"; return 1; }
+    cp "$W/conf.good" "$CONF"
+    printf 'ipv6 = true\nsubnet6 = fd3a:91c2:7e05::/64\n' >> "$CONF"
+    # doctor: the settings and subnet6
+    shown=$(lb doctor 2>/dev/null | grep '^ipv6:\|^subnet6:\|^network6:' | paste -sd'|' -)
+    echo "doctor: $shown"
+    [ "$shown" = 'ipv6: true|subnet6: fd3a:91c2:7e05::/64|network6: fd3a:91c2:7e05::/64' ] || return 1
+    # under iptables, in a network namespace of the suite's own with IPv6
+    # forwarding on and, where the namespace has a switch of its own for it,
+    # bridged IPv6 not through ip6tables: a box of --ipv6 is refused, with
+    # or without links, as only ip6tables would keep a box with links from
+    # it, and doctor says why
+    if unshare -r --net true 2>/dev/null; then
+        in_ns() {
+            HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --net sh -c '
+                echo 1 > /proc/sys/net/ipv6/conf/all/forwarding || exit 1
+                f=/proc/sys/net/bridge/bridge-nf-call-ip6tables
+                [ ! -e $f ] || echo 0 2>/dev/null > $f
+                exec "$@"' _ "$LB" "$@"
+        }
+        shown=$(in_ns doctor 2>/dev/null | grep '^ipv6_ready:\|^bridge_filtering6:' | paste -sd'|' -)
+        echo "doctor, in a namespace: $shown"
+        msg=$(in_ns create e --ipv6 2>&1)
+        case $shown in
+        'bridge_filtering6: no (a box of --ipv6 or with --link will not start; it needs br_netfilter'"'"'s bridge-nf-call-ip6tables)|ipv6_ready: no (firewall_backend = iptables, and what the bridge switches over IPv6 does not pass through ip6tables)')
+            [ "$(printf '%s\n' "$msg" | head -n 1)" = 'Error: --ipv6 cannot be given here: firewall_backend = iptables in lightbox.conf, and on this host what the bridge' ] &&
+                printf '%s\n' "$msg" | grep -qx '  modprobe br_netfilter && sysctl -w net.bridge.bridge-nf-call-ip6tables=1' ||
+                { echo "with bridged IPv6 not through ip6tables: $msg"; return 1; } ;;
+        *'ipv6_ready: no (firewall_backend = iptables, and ip6tables is not installed)')
+            [ "$msg" = 'Error: --ipv6 cannot be given here: firewall_backend = iptables in lightbox.conf, and ip6tables, which makes the rules
+of IPv6 there, is not installed: it comes with iptables on most systems' ] || { echo "without ip6tables: $msg"; return 1; } ;;
+        'bridge_filtering6: yes|ipv6_ready: yes (a box created with --ipv6 has an address of subnet6)')
+            echo "bridged IPv6 passes through ip6tables here, and a namespace cannot turn it off: the refusal is not tried"
+            lb rm e >/dev/null 2>&1 ;;
+        *)
+            return 1 ;;
+        esac
+        [ ! -e "$C/e" ] || { echo "a refused box is there"; return 1; }
+    fi
+    shown=$(HOME="$W/home" LIGHTBOX_CONFIG=/dev/null "$LB" doctor 2>/dev/null | grep '^ipv6\|^subnet6\|^network6' | paste -sd'|' -)
+    [ "$shown" = 'ipv6: false (no box has IPv6)|subnet6: none' ] || { echo "doctor with ipv6 = false: $shown"; return 1; }
+    printf 'ipv6 = true\nsubnet6 = fd3a:91c2:7e05::1/64\n' > "$W/bad6.conf"
+    shown=$(HOME="$W/home" LIGHTBOX_CONFIG="$W/bad6.conf" "$LB" doctor 2>/dev/null | grep '^network6\|^ipv6_ready' | paste -sd'|' -)
+    [ "$shown" = 'network6: unusable (subnet6 has bits set past its 64th)' ] || { echo "doctor with a subnet6 of an address: $shown"; return 1; }
+    echo 'firewall_backend = nftables' >> "$CONF"
+    # forwarding as in a network namespace of the suite's own, where it is off
+    if unshare -r --net true 2>/dev/null; then
+        msg=$(HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --net "$LB" create e --ipv6 2>&1) &&
+            { echo "--ipv6 was taken with IPv6 forwarding off"; return 1; }
+        [ "$(printf '%s\n' "$msg" | head -n 1)" = 'Error: --ipv6 cannot be given here: IPv6 forwarding is off, and lightbox does not turn it on. With it on, this host' ] &&
+            printf '%s\n' "$msg" | grep -qx '  sysctl -w net.ipv6.conf.all.forwarding=1' ||
+            { echo "with forwarding off: $msg"; return 1; }
+        [ ! -e "$C/e" ] || { echo "a refused box is there"; return 1; }
+    fi
+    # with firewall = false lightbox has no rules to ask forwarding for
+    echo 'firewall = false' >> "$CONF"
+    lb create e --net nat --ipv6 >/dev/null && lb create f --net nat >/dev/null || return 1
+    conf_has e 'ipv6=1' && ! grep -q '^ipv6=' "$C/f/.conf" || { echo "ipv6=1 is not stored, or stored without --ipv6"; return 1; }
+    shown=$(lb inspect e | grep '^ip:\|^ipv6:\|^ip6:' | paste -sd'|' -)
+    echo "e: $shown"
+    [ "$shown" = 'ip: 10.0.0.2|ipv6: 1|ip6: fd3a:91c2:7e05::2' ] || return 1
+    shown=$(lb inspect f | grep '^ipv6:\|^ip6:' | paste -sd'|' -)
+    [ "$shown" = 'ipv6: 0|ip6: -' ] || { echo "f: $shown"; return 1; }
+    command -v python3 >/dev/null 2>&1 && {
+        lb inspect e --json | python3 -I -c 'import json, sys; c = json.load(sys.stdin)[0]; assert c["ipv6"] is True and c["ip6"] == "fd3a:91c2:7e05::2"' &&
+        lb inspect f --json | python3 -I -c 'import json, sys; c = json.load(sys.stdin)[0]; assert c["ipv6"] is False and c["ip6"] is None' ||
+            { echo "inspect --json does not say it"; return 1; }
+    }
+    echo 'ipv6=2' >> "$C/f/.conf"
+    msg=$(lb inspect f 2>&1) && { echo "a .conf of ipv6=2 was used"; return 1; }
+    case $msg in *'ipv6 is not 0 or 1'*) ;; *) echo "$msg"; return 1 ;; esac
+    # a .conf that create would not write: IPv6 for a box of --net none
+    lb create g --net none >/dev/null && echo 'ipv6=1' >> "$C/g/.conf" || return 1
+    msg=$(lb inspect g 2>&1) && { echo "a .conf of ipv6=1 and net=none was used"; return 1; }
+    case $msg in *'has ipv6=1 with a net of none or proxy, which have no IPv6'*) ;; *) echo "$msg"; return 1 ;; esac
+    cp "$W/conf.good" "$CONF"
 }
 
 # A whole disk of this host, as <major>:<minor>; with "partition", one of its
@@ -1014,14 +1155,22 @@ t_firewall_settings() {
 # firewall_backend and bridge_accept_fwmark, as Docker's firewall-backend and
 # bridge-accept-fwmark: iptables and no mark unless lightbox.conf says
 # otherwise. doctor looks for the firewall tools of the backend in use and not
-# the other's, and a value that is not one is said and not taken.
+# the other's, and a value that is not one is said and not taken. Under
+# either, it says whether a box's port is locked, which Linux 5.18 does
+# (ROADMAP N.4).
 t_firewall_backend_settings() {
-    shown() { printf '%s\n' "$report" | grep -E '^(Warning|that a packet|firewall_backend|bridge_accept_fwmark|bridge_filtering|forward_drops|bin\.(iptables|iptables-restore|nft))'; }
+    shown() { printf '%s\n' "$report" | grep -E '^(Warning|that a packet|firewall_backend|bridge_accept_fwmark|bridge_filtering|bridge_port_locking|forward_drops|bin\.(iptables|iptables-restore|nft))'; }
     has() { printf '%s\n' "$report" | grep -qx -- "$1"; }
     report=$(lb doctor 2>&1); shown
     has 'firewall_backend: iptables' && has 'bridge_accept_fwmark: none' &&
     printf '%s\n' "$report" | grep -q '^bin.iptables-restore: ' && ! printf '%s\n' "$report" | grep -q '^bin.nft: ' ||
         { echo "the built-in values are not Docker's, or doctor looks for nft"; return 1; }
+    major=$(uname -r | cut -d. -f1); minor=$(uname -r | cut -d. -f2 | grep -o '^[0-9]*')
+    if [ "$major" -gt 5 ] || { [ "$major" = 5 ] && [ "$minor" -ge 18 ]; }; then
+        has "bridge_port_locking: yes (a box's port takes in frames from its own MAC address alone)"
+    else
+        printf '%s\n' "$report" | grep -q '^bridge_port_locking: no (Linux 5.18 locks a port; '
+    fi || { echo "doctor does not say whether a box's port is locked"; return 1; }
     cp "$CONF" "$W/conf.good"
     printf 'firewall_backend = nftables\nbridge_accept_fwmark = 0x10/0xf0\n' >> "$CONF"
     report=$(lb doctor 2>&1); shown
@@ -1075,6 +1224,7 @@ t_default_settings_are_checked() {
     for setting in 'default_mem = 0100M:--pids 5 --cpu 1 --oom-score 0' \
                    'default_pids = 123456789:--mem 32M --cpu 1 --oom-score 0' \
                    'default_cpu = 1024:--mem 32M --pids 5 --oom-score 0' \
+                   'default_cpu = 02:--mem 32M --pids 5 --oom-score 0' \
                    'default_oom = 12abc:--mem 32M --pids 5 --cpu 1'; do
         printf '%s\n' "${setting%%:*}" >> "$CONF"
         key=${setting%% *}
@@ -1401,7 +1551,7 @@ t_root_is_asked_for_first() {
     chmod 755 "$W/data" "$C"
     before=$(kept_sum)
     bad=0
-    for words in setup 'setup --teardown' reload 'start web' 'stop web' 'exec web /bin/true' 'reset web'; do
+    for words in setup 'setup --teardown' reload boot 'start web' 'stop web' 'exec web /bin/true' 'reset web'; do
         # shellcheck disable=SC2086
         msg=$(lb $words 2>&1) && { echo "lightbox $words succeeded"; bad=1; }
         echo "lightbox $words: $msg"
@@ -1892,6 +2042,8 @@ t_surplus_arguments_are_errors() {
     expect 'Error: unexpected argument: extra' doctor extra
     expect 'Error: unexpected argument: all' reload all
     expect 'Error: unknown option: --all' reload --all
+    expect 'Error: unexpected argument: web' boot web
+    expect 'Error: unknown option: --all' boot --all
     expect 'Error: unknown option: --jsno' ls --jsno
     expect 'Error: unexpected argument: all' ls all
     expect 'Error: unexpected argument: /mnt' add-vol web /tmp:/srv /mnt
@@ -2307,7 +2459,11 @@ t_logs_audit() {
     out=$(HOME="$W/home" LIGHTBOX_CONFIG="$CONF" timeout 5 "$LB" logs --audit -f web | wc -l) && [ "$out" = 2 ] ||
         { echo "logs --audit -f of a stopped box did not end by itself"; return 1; }
     msg=$(lb logs --audit 2>&1) && return 1
-    [ "$msg" = 'Usage: lightbox logs <name> [-f] [--audit]' ] || { echo "without a name: $msg"; return 1; }
+    [ "$msg" = 'Usage: lightbox logs <name> [-f] [--since <time>] [--timestamps] [--audit]' ] ||
+        { echo "without a name: $msg"; return 1; }
+    msg=$(lb logs web --audit --since 1h 2>&1) && return 1
+    [ "$msg" = 'Error: --since and --timestamps are for a container'"'"'s log; the audit log has a time on each line' ] ||
+        { echo "--audit --since: $msg"; return 1; }
     msg=$(lb logs web --audit extra 2>&1) && return 1
     [ "$msg" = 'Error: unexpected argument: extra' ] || { echo "a word too many: $msg"; return 1; }
     refused lb logs --audit 'a@b' 2>/dev/null || return 1
@@ -2348,6 +2504,127 @@ t_logs_follows() {
     [ "$(cat "$W/followed")" = "first
 second
 last" ]
+}
+
+# logs (ROADMAP M.3) shows console.log.1 and then console.log, without the
+# stamps its monitor put before each line unless --timestamps is given; with
+# --since the lines from that time on, a line without a stamp being as old as
+# the line before it. A log of 0.11, which has none, is shown whole, and with
+# --since not at all. What --since is not is refused.
+t_logs_since_and_timestamps() {
+    local msg
+    lb create web 10.0.0.2 || return 1
+    printf '2020-06-01T21:00:00.000Z older\n2020-06-01T21:30:00.000Z older still\n' > "$C/web/console.log.1"
+    printf '2020-06-01T22:00:00.000Z on time\nwhat init said alone\n2020-06-01T22:00:01.500Z later\n' > "$C/web/console.log"
+    [ "$(lb logs web)" = 'older
+older still
+on time
+what init said alone
+later' ] || { lb logs web; echo "not the two files, without stamps"; return 1; }
+    [ "$(lb logs web --timestamps)" = "$(cat "$C/web/console.log.1" "$C/web/console.log")" ] ||
+        { lb logs web --timestamps; return 1; }
+    [ "$(lb logs web --since 2020-06-01T21:30:00Z)" = 'older still
+on time
+what init said alone
+later' ] || { lb logs web --since 2020-06-01T21:30:00Z; return 1; }
+    [ "$(lb logs web --since 2020-06-01T22:00:00.001Z --timestamps)" = '2020-06-01T22:00:01.500Z later' ] ||
+        { lb logs web --since 2020-06-01T22:00:00.001Z --timestamps; return 1; }
+    [ "$(lb logs --since 2020-06-01 web)" = "$(lb logs web)" ] || return 1
+    [ -z "$(lb logs web --since 1h)" ] || { echo "lines of 2020 within the last hour"; return 1; }
+    # a log of 0.11: no stamps, and no console.log.1
+    rm -f -- "$C/web/console.log.1"
+    printf 'a line of 0.11\n2026 is a year, not a stamp\n' > "$C/web/console.log"
+    [ "$(lb logs web)" = 'a line of 0.11
+2026 is a year, not a stamp' ] && [ "$(lb logs web --timestamps)" = "$(lb logs web)" ] ||
+        { lb logs web; echo "a log of 0.11 is not shown whole"; return 1; }
+    [ -z "$(lb logs web --since 2026-12-04)" ] || { echo "a log of 0.11 has lines since a time"; return 1; }
+    for value in '' yesterday 2026-12-04T22:00:00 2026-12-04T22:00:00+01:00 2026-02-30 12:00; do
+        msg=$(lb logs web --since "$value" 2>&1) && { echo "--since '$value' was taken"; return 1; }
+        [ "$msg" = "Error: --since takes a time in UTC, such as 2026-12-04T22:00:00Z or 2026-12-04, or a duration back from now, such as 10m: $value" ] ||
+            { echo "--since '$value': $msg"; return 1; }
+    done
+    msg=$(lb logs web --since 2>&1) && return 1
+    case $msg in 'Error: --since takes a time'*) ;; *) echo "--since alone: $msg"; return 1 ;; esac
+}
+
+# logs -f follows the log across its rotation (ROADMAP M.3): its monitor
+# copies console.log to console.log.1 and empties console.log, and what was
+# not read of it yet is read from console.log.1; each line is shown once.
+# An ordinary user's own process stands in for init, as above, and the
+# rotation is done by hand, as the monitor does it.
+t_logs_follows_a_rotation() {
+    [ "$(id -u)" -ne 0 ] || return 77
+    lb create web 10.0.0.2 || return 1
+    sleep 30 &
+    holder=$!
+    record web "$holder" "$(awk '{ printf "%s", $22 }' "/proc/$holder/stat")" running
+    lb inspect web | grep -qx 'running: yes' || { echo "the stand-in does not read as running"; kill "$holder"; return 77; }
+    printf '2026-12-04T22:00:00.000Z first\n' > "$C/web/console.log"
+    lb logs web -f > "$W/followed" 2>&1 &
+    follower=$!
+    sleep 0.5
+    printf '2026-12-04T22:00:01.000Z second\n' >> "$C/web/console.log"
+    cp "$C/web/console.log" "$C/web/console.log.1.new" && mv "$C/web/console.log.1.new" "$C/web/console.log.1"
+    : > "$C/web/console.log"
+    sleep 0.5
+    printf '2026-12-04T22:00:02.000Z third\n' >> "$C/web/console.log"
+    sleep 0.5
+    cp "$C/web/console.log" "$C/web/console.log.1.new" && mv "$C/web/console.log.1.new" "$C/web/console.log.1"
+    : > "$C/web/console.log"
+    printf '2026-12-04T22:00:03.000Z last\n' >> "$C/web/console.log"
+    sleep 0.5
+    kill "$holder"
+    wait "$holder" 2>/dev/null
+    i=0
+    while kill -0 "$follower" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    if kill -0 "$follower" 2>/dev/null; then
+        echo "logs -f did not end with the container"
+        kill "$follower"
+        return 1
+    fi
+    cat "$W/followed"
+    [ "$(cat "$W/followed")" = "first
+second
+third
+last" ]
+}
+
+# --log-size (ROADMAP M.3): a size of 1M or more, or max, stored as log_size=
+# where it is given; inspect shows the box's own, or lightbox.conf's, 16M
+# unless log_size says otherwise. What is not one is refused, and leaves no
+# container; a log_size in lightbox.conf that is not one is said, and no box
+# without its own may start.
+t_log_size_option() {
+    local msg value
+    lb create a --log-size 4M && lb create b && lb create c --log-size max || return 1
+    conf_has a 'log_size=4M' && conf_has c 'log_size=max' || { echo "the size is not stored"; return 1; }
+    ! grep -q '^log_size=' "$C/b/.conf" || { echo "a size that was not given is stored"; return 1; }
+    lb inspect a | grep -qx 'log_size: 4M' && lb inspect b | grep -qx 'log_size: 16M' &&
+        lb inspect c | grep -qx 'log_size: max' || { echo "inspect does not show it"; return 1; }
+    command -v python3 >/dev/null 2>&1 && {
+        lb inspect a --json | python3 -I -c 'import json, sys; assert json.load(sys.stdin)[0]["log_size"] == "4M"' ||
+            { echo "inspect --json does not say it"; return 1; }
+    }
+    printf 'log_size = 64M\n' >> "$CONF"
+    lb inspect b | grep -qx 'log_size: 64M' && lb inspect a | grep -qx 'log_size: 4M' ||
+        { echo "inspect does not show lightbox.conf's"; return 1; }
+    printf 'log_size = 512K\n' >> "$CONF"
+    msg=$(lb inspect b 2>&1)
+    printf '%s\n' "$msg"
+    case $msg in *'Warning: log_size in lightbox.conf is not a size of 1M or more, such as 16M, or max: 512K; a container that needs it will be refused'*) ;;
+        *) return 1 ;; esac
+    printf '%s\n' "$msg" | grep -qx 'log_size: -' || { echo "an unusable log_size is shown"; return 1; }
+    sed -i '$d' "$CONF"
+    for value in '' 0 512K 1023K 16X -1M MAX ' 16M'; do
+        msg=$(lb create e --log-size "$value" 2>&1) && { echo "--log-size '$value' was taken"; return 1; }
+        [ "$msg" = "Error: --log-size takes a size of 1M or more, such as 16M, or max: $value" ] ||
+            { echo "--log-size '$value': $msg"; return 1; }
+        [ ! -e "$C/e" ] || { echo "--log-size '$value' left a container"; return 1; }
+    done
+    echo 'log_size=1K' >> "$C/b/.conf"
+    msg=$(lb inspect b 2>&1) && { echo "a .conf of log_size=1K was used"; return 1; }
+    printf '%s\n' "$msg"
+    case $msg in *'log_size is not a size of 1M or more, such as 16M, or max'*) ;; *) return 1 ;; esac
 }
 
 # A command that is run with its standard streams closed must not take a file
@@ -2483,7 +2760,9 @@ check 'a timeout setting that cannot be read is a warning'  t_start_timeout_sett
 check 'stop checks its options before it does anything'     t_stop_options_are_checked
 check 'logs prints the log, and nothing where there is none' t_logs_prints_the_log
 check 'logs --audit prints the lines of one box, of one that is gone too, and never through a link' t_logs_audit
+check 'logs shows console.log.1 then console.log, without stamps unless asked, and --since from a time on' t_logs_since_and_timestamps
 check 'logs -f follows a running container and ends with it' t_logs_follows
+check 'logs -f follows the log across its rotation, and shows each line once' t_logs_follows_a_rotation
 check 'a command with its standard streams closed is harmless' t_closed_streams_are_harmless
 check 'create writes name servers, hostname and hosts'      t_create_writes_names
 check 'what create writes stays in the new root filesystem' t_create_writes_stay_in_the_rootfs
@@ -2525,7 +2804,10 @@ check 'two creates at once get two addresses'                 t_creates_at_once_
 check '--swap takes what --mem does and 0, and is none unless given' t_swap_option
 check '--seccomp takes allow or deny, allow is the default, and it is stored and shown' t_seccomp_option
 check '--net takes nat, outside, none or proxy:<port>, outside is the default, and it is stored and shown' t_net_option
+check 'create --ipv6: refused with its reason where IPv6 cannot be given, and inspect shows it' t_ipv6_option
 check '--ttl takes a duration, which is stored as given and shown'  t_ttl_option
+check '--restart takes no, always or on-failure[:<n>], stored and shown' t_restart_option
+check '--log-size takes a size of 1M or more or max, stored and shown, and lightbox.conf'"'"'s without it' t_log_size_option
 check 'create draws an id for each box, which is stored and shown'  t_box_id
 check '--profile agent refuses what would undo it by its name, and its agent_* settings are checked' t_profile_option
 check '--workspace is a volume at /workspace and the workdir, and what is not a directory is refused' t_workspace_option
@@ -2926,9 +3208,10 @@ t_import_refusals() {
 # the image's, where they are no more than lightbox.conf gives a new
 # container; what is more is said and not taken, and an option or the
 # settings give it. An image whose layer was compressed, as skopeo compresses one,
-# gives the same tree; one that unpacks to another layer than its
-# configuration names, or whose gzip stream is cut or has more after its end,
-# is refused, and nothing of a container or a snapshot is left. Layers of an
+# gives the same tree, with no gzip of the host's to run (L.3); one that
+# unpacks to another layer than its configuration names, or whose gzip stream
+# is cut or has more after its end, is refused, with what is wrong and where,
+# and nothing of a container or a snapshot is left. Layers of an
 # image become one tree with --copy: a mark takes out what it names, and a
 # device is not made. Where an overlay mounts in such a namespace the layer
 # is a snapshot, and a second import takes no second one.
@@ -2941,6 +3224,11 @@ t_import_round_trip() {
     HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --mount -- bash -c '
         W=$1 LB=$2 EDIT=$3 C=$1/data/containers
         fail() { echo "FAILED: $*"; exit 1; }
+        # no gzip of the host for lightbox to run, as it ran one before L.3
+        for g in /usr/bin/gzip /bin/gzip; do
+            [ ! -e "$g" ] || mount --bind /dev/null "$g" || fail "the host.s $g could not be covered"
+            ! "$g" -h > /dev/null 2>&1 || fail "the host.s $g is still there to run"
+        done
         # a tree but for what create writes in /etc: names, kinds, modes, owners, sizes, links and times
         listing() {
             (cd "$1" && find . -mindepth 1 ! -path ./etc ! -path ./etc/hostname ! -path ./etc/hosts ! -path ./etc/resolv.conf \
@@ -3037,7 +3325,8 @@ t_import_round_trip() {
         # same through a snapshot is the case of base import.
         had=$(snapshots)
         for pair in "gzip-other:is, as it was unpacked, not the layer its configuration names" \
-                    "gzip-cut:of the image" "gzip-more:gzip did not unpack layer 1 of the image to its end"; do
+                    "gzip-cut:layer 1 of the image cannot be unpacked: its blob ends at offset " \
+                    "gzip-more:layer 1 of the image cannot be unpacked: it is not gzip, or its gzip stream is wrong, at offset "; do
             change=${pair%%:*}
             cp -r "$W/image" "$W/$change" && python3 -I "$EDIT" "$W/$change" "$change" || fail "image_edit $change"
             said=$("$LB" import "$W/$change" broken --copy 2>&1) && fail "$change was imported"
@@ -3185,9 +3474,10 @@ t_registry() {
 # import reads it as import reads one, whole and before root is asked for,
 # and unpacks all its layers into one snapshot, which a second import of
 # those layers, compressed or not, finds. create --base makes a container of
-# the snapshot, by its id, and a copy of it where it is to be one. A layer
-# that unpacks to another than the configuration names, and a blob that is
-# not what it is named by, leave no snapshot. What names a base that is none
+# the snapshot, by its id, and a copy of it where it is to be one; a layer
+# that is compressed is unpacked, or held to its digest, with no gzip of the
+# host's to run (L.3). A layer that unpacks to another than the configuration
+# names, and a blob that is not what it is named by, leave no snapshot. What names a base that is none
 # is refused with what would take it.
 t_base_import() {
     need_python || return 77
@@ -3240,6 +3530,11 @@ with tarfile.open(sys.argv[1], "w", format=tarfile.PAX_FORMAT) as t:
     HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --mount -- bash -c '
         W=$1 LB=$2 EDIT=$3 C=$1/data/containers
         fail() { echo "FAILED: $*"; exit 1; }
+        # no gzip of the host for lightbox to run, as it ran one before L.3
+        for g in /usr/bin/gzip /bin/gzip; do
+            [ ! -e "$g" ] || mount --bind /dev/null "$g" || fail "the host.s $g could not be covered"
+            ! "$g" -h > /dev/null 2>&1 || fail "the host.s $g is still there to run"
+        done
         snapshots() { ls -A "$W/data/bases" 2>/dev/null | wc -l; }
         only_etc() { [ "$(cd "$C/$1/rootfs" && find . -type f | LC_ALL=C sort | paste -sd" ")" = "./etc/hostname ./etc/hosts ./etc/resolv.conf" ]; }
 

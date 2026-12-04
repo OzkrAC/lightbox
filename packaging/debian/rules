@@ -1,19 +1,22 @@
 #!/usr/bin/make -f
 #
-# lightbox is a static program without a C library. It cannot be a PIE yet,
-# has no stack protector, as lightc sets up no canary, and is not built with
-# link-time optimisation, which no suite has run. Its Makefile holds to that
-# whatever flags it is given; this line keeps dpkg from asking for what it
-# would not get.
-export DEB_BUILD_MAINT_OPTIONS = hardening=+all,-pie,-stackprotector optimize=-lto
+# lightbox is a static PIE without a C library, built with the stack
+# protector, and not with link-time optimisation, which no suite has run. Its
+# Makefile holds to that whatever flags it is given. dpkg's hardening is all
+# on: its stack protector is the one lightbox has, and its PIE adds nothing on
+# amd64 and arm64, where the compiler makes PIEs unasked. Turned off, it would
+# hand the link -no-pie, through dpkg's no-pie-link.specs, as the link names no
+# -fPIE, and gcc takes the last of -static-pie and -no-pie: lightbox would not
+# be a PIE.
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all optimize=-lto
 
 %:
 	dh $@
 
 # STRIP=true: the Makefile leaves the stripping to dh_strip, which
-# DEB_BUILD_OPTIONS=nostrip turns off. There is no lightbox-dbgsym: debhelper
-# files a binary's debugging symbols under its build ID, and lightc's linker
-# script leaves the binary without one.
+# DEB_BUILD_OPTIONS=nostrip turns off. dh_strip keeps the binary's debugging
+# symbols, of dpkg's -g, in lightbox-dbgsym, filed under the binary's build
+# ID, which the Makefile asks the linker for and lightc's linker script keeps.
 override_dh_auto_build:
 	dh_auto_build -- STRIP=true
 
@@ -33,6 +36,12 @@ override_dh_auto_install:
 # root filesystems hold setuid programs and secrets.
 execute_after_dh_fixperms:
 	chmod 0700 debian/lightbox/var/lib/lightbox debian/lightbox/var/lib/lightbox/containers
+
+# lightbox.service, which runs lightbox boot (ROADMAP M.2), is installed and
+# neither enabled nor started: a container that starts at boot is the
+# administrator's to ask for, by systemctl enable.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
 
 # CHANGELOG.md is the package's changelog.gz, the name Debian gives an
 # upstream changelog and lintian asks for. It is named here because Ubuntu's

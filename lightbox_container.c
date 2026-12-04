@@ -137,18 +137,18 @@ bool io_limit_ok(const char *text) {
 
 /* A count for pids.max, or "max". The same about a leading 0. */
 bool pids_limit_ok(const char *text) {
-    int64_t count;
-    return streq(text, "max") ||
-           (text[0] != '0' && parse_number(text, 1, PIDS_LIMIT_MAX, &count));
+    int count;
+    return streq(text, "max") || parse_int_in(text, 1, PIDS_LIMIT_MAX, &count);
 }
 
 /*
  * CPUs, whole or with one or two decimals: "2", "0.5", "1.25". The quota is
  * what cpu.max takes beside CPU_PERIOD_US; the smallest one the kernel
- * accepts is a hundredth of that period, which is 0.01.
+ * accepts is a hundredth of that period, which is 0.01. No zero in front of
+ * a digit, "02", as no number lightbox reads has one (ROADMAP L.2).
  */
 bool parse_cpu_limit(const char *text, int *quota_us) {
-    if (text[0] < '0' || text[0] > '9')
+    if (text[0] < '0' || text[0] > '9' || (text[0] == '0' && text[1] >= '0' && text[1] <= '9'))
         return false;
 
     int whole = 0, hundredths = 0;
@@ -205,9 +205,9 @@ bool parse_net_mode(const char *text, int *mode, int *proxy_port) {
         }
     }
     size_t head = sizeof(NET_PROXY_PREFIX) - 1;
-    int64_t port;
+    int port;
     if (!lc_string_starts_with(text, lc_string_length(text), NET_PROXY_PREFIX, head) ||
-        text[head] < '1' || text[head] > '9' || !parse_number(text + head, 1, 65535, &port))
+        !parse_int_in(text + head, 1, 65535, &port))
         return false;
     *mode = NET_PROXY;
     *proxy_port = (int)port;
@@ -223,6 +223,55 @@ void net_mode_text(char out[NET_MODE_TEXT_MAX], int mode, int proxy_port) {
     }
     const char *name = mode >= NET_NAT && mode <= NET_NONE ? NET_MODE_NAMES[mode] : "?";
     lc_bytes_copy(out, name, lc_string_length(name) + 1);
+}
+
+#define RESTART_ON_FAILURE_TEXT "on-failure"
+
+bool parse_restart_policy(const char *text, int *policy, int *tries) {
+    size_t head = sizeof(RESTART_ON_FAILURE_TEXT) - 1, length = lc_string_length(text);
+    *tries = 0;
+    if (streq(text, "no")) {
+        *policy = RESTART_NO;
+        return true;
+    }
+    if (streq(text, "always")) {
+        *policy = RESTART_ALWAYS;
+        return true;
+    }
+    if (!lc_string_starts_with(text, length, RESTART_ON_FAILURE_TEXT, head))
+        return false;
+    if (text[head] == '\0') {
+        *tries = RESTART_TRIES_DEFAULT;
+    } else if (text[head] != ':' || !parse_int_in(text + head + 1, 1, RESTART_TRIES_MAX, tries)) {
+        *tries = 0;
+        return false;
+    }
+    *policy = RESTART_ON_FAILURE;
+    return true;
+}
+
+void restart_policy_text(char out[RESTART_TEXT_MAX], int policy, int tries) {
+    if (policy == RESTART_ON_FAILURE && tries >= 1 && tries <= RESTART_TRIES_MAX) {
+        (void)LC_FORMAT(out, RESTART_TEXT_MAX, RESTART_ON_FAILURE_TEXT ":", tries);
+        return;
+    }
+    const char *name = policy == RESTART_ALWAYS ? "always" : policy == RESTART_NO ? "no" : "?";
+    lc_bytes_copy(out, name, lc_string_length(name) + 1);
+}
+
+int restart_backoff(const container_config *config, bool failed, bool expired, int64_t ran_ms,
+                    int *restarts, int64_t *wait_ms) {
+    if (expired || config->restart == RESTART_NO || (config->restart == RESTART_ON_FAILURE && !failed))
+        return -1;
+    if (*restarts < 0 || ran_ms >= RESTART_BACKOFF_MAX_MS)
+        *restarts = 0;
+    if (config->restart == RESTART_ON_FAILURE && *restarts >= config->restart_tries)
+        return -2;
+    int64_t wait = RESTART_BACKOFF_MS;
+    for (int i = 0; i < *restarts && wait < RESTART_BACKOFF_MAX_MS; i++)
+        wait *= 2;
+    *wait_ms = wait < RESTART_BACKOFF_MAX_MS ? wait : RESTART_BACKOFF_MAX_MS;
+    return 0;
 }
 
 /* "a,b,c": one to MAX_DNS IPv4 addresses, each in the form format_ipv4 writes */
@@ -257,44 +306,22 @@ static bool parse_dns_list(const char *text, container_config *config) {
 /* ─── Volumes ───────────────────────────────────────────────────────────── */
 
 /*
- * Bring an absolute path to one spelling: single slashes, no "." component,
- * no slash at the end. False for a path that is not absolute or that has a
- * ".." component: where that leads depends on what is in the directories
+ * Bring an absolute path to one spelling, in place, by lightc's
+ * lc_path_normalize: single slashes, no "." component, no slash at the end.
+ * False for a path that is not absolute or that has a ".." component, which
+ * lightc refuses: where that leads depends on what is in the directories
  * before it, and a volume's paths are to mean what they say.
  */
 static bool normalise_path(char *path) {
-    if (path[0] != '/')
-        return false;
-
-    size_t out = 0;
-    for (size_t in = 0; path[in]; ) {
-        while (path[in] == '/')
-            in++;
-        size_t len = 0;
-        while (path[in + len] && path[in + len] != '/')
-            len++;
-        if (len == 0)
-            break;
-        if (len == 2 && path[in] == '.' && path[in + 1] == '.')
-            return false;
-        if (!(len == 1 && path[in] == '.')) {
-            path[out++] = '/';
-            for (size_t i = 0; i < len; i++)
-                path[out++] = path[in + i];
-        }
-        in += len;
-    }
-    if (out == 0)
-        path[out++] = '/';
-    path[out] = '\0';
-    return true;
+    return path[0] == '/' && !lc_path_normalize(path, lc_string_length(path) + 1, path).error;
 }
 
-/* Is a normalised path this directory, or something inside it? */
+/* Is a normalised path this directory, or something inside it? By lightc's
+ * comparison of their components. Its error, which no two normalised paths
+ * give, counts as inside: each list here is of what is refused. */
 static bool path_is_under(const char *path, const char *dir) {
-    size_t len = lc_string_length(dir);
-    return lc_string_starts_with(path, lc_string_length(path), dir, len) &&
-           (path[len] == '\0' || path[len] == '/');
+    lc_result place = lc_path_is_under(path, dir);
+    return place.error || place.value != LC_PATH_NOT_UNDER;
 }
 
 /* Bring a destination to its one spelling. NULL, or why a volume cannot be there. */
@@ -311,7 +338,7 @@ static const char *destination_problem(char *dst) {
 }
 
 const char *parse_volume_destination(const char *text, char dst[MAX_PATH]) {
-    if (has_control_chars(text))
+    if (lc_string_has_control(text, lc_string_length(text)))
         return "a volume's paths may not contain control characters";
     for (const char *c = text; *c; c++) {
         if (*c == ':')
@@ -326,7 +353,7 @@ const char *parse_volume_spec(const char *spec, volume_spec *vol) {
     /* A volume is kept as one line of a file of lines. A path with a newline
      * in it would be more than one line, and the rest of it would be read as
      * settings of the container that nobody gave. */
-    if (has_control_chars(spec))
+    if (lc_string_has_control(spec, lc_string_length(spec)))
         return "a volume's paths may not contain control characters";
 
     const char *colon1 = NULL, *colon2 = NULL;
@@ -386,7 +413,7 @@ static bool device_path_taken(const char *path) {
 
 const char *parse_device_spec(const char *spec, device_spec *dev) {
     /* one line of a file of lines, as a volume is */
-    if (has_control_chars(spec))
+    if (lc_string_has_control(spec, lc_string_length(spec)))
         return "a device's paths may not contain control characters";
     const char *parts[4] = { spec, NULL, NULL, NULL };
     size_t nparts = 1;
@@ -428,13 +455,13 @@ const char *parse_device_spec(const char *spec, device_spec *dev) {
         lc_bytes_copy(dev->path, path, plen);
         dev->path[plen] = '\0';
     } else {
-        if (!path_is_under(dev->host, "/dev"))
+        if (lc_path_is_under(dev->host, "/dev").value == LC_PATH_NOT_UNDER)
             return "a device that is not under /dev on the host needs its path in the container: <host path>:/dev/<name>";
         lc_bytes_copy(dev->path, dev->host, hlen + 1);
     }
     if (!normalise_path(dev->path))
         return "the device's path in the container must be an absolute path without ..";
-    if (!path_is_under(dev->path, "/dev") || streq(dev->path, "/dev"))
+    if (lc_path_is_under(dev->path, "/dev").value != LC_PATH_BELOW_ROOT)
         return "a device's path in the container is under /dev";
     if (device_path_taken(dev->path))
         return "every container has that path of /dev already";
@@ -470,7 +497,7 @@ static bool port_number(const char *text, size_t len, uint16_t *out) {
 const char *parse_port_spec(const char *spec, port_spec *port) {
     static const char form[] = "a port is written [<address>:]<host port>:<box port>[/tcp]";
     *port = (port_spec){ .addr = LC_INADDR_LOOPBACK };
-    if (has_control_chars(spec))
+    if (lc_string_has_control(spec, lc_string_length(spec)))
         return form;
     size_t len = lc_string_length(spec);
     /* /tcp, which it is without it too */
@@ -605,14 +632,14 @@ static bool gpu_compute_node(uint32_t major, uint32_t minor) {
     return (uvm && major == uvm) || (kfd && major == kfd);
 }
 
-const char *device_refused(const char *host, const struct lb_statx *stx, bool agent) {
+const char *device_refused(const char *host, const lc_file_info *stx, bool agent) {
     static char why[MAX_PATH + 160];
     bool cut = false;
     const char *wrong = NULL;
-    uint32_t major = stx->stx_rdev_major, minor = stx->stx_rdev_minor;
-    if ((stx->stx_mode & LB_S_IFMT) == LB_S_IFBLK)
+    uint32_t major = stx->rdev_major, minor = stx->rdev_minor;
+    if (stx->type == LC_DT_BLK)
         wrong = " is a block device: no container is given one";
-    else if ((stx->stx_mode & LB_S_IFMT) != LB_S_IFCHR)
+    else if (stx->type != LC_DT_CHR)
         wrong = " is not a character device";
     for (size_t i = 0; i < sizeof(DEVICES_REFUSED) / sizeof(DEVICES_REFUSED[0]) && !wrong; i++)
         if (major == DEVICES_REFUSED[i].major && minor >= DEVICES_REFUSED[i].minor_first &&
@@ -641,10 +668,10 @@ const char *device_on_nodev(const char *host) {
     return why;
 }
 
-const char *device_userns_group(const char *host, const struct lb_statx *stx, bool ro, uint32_t *gid) {
+const char *device_userns_group(const char *host, const lc_file_info *stx, bool ro, uint32_t *gid) {
     static char why[MAX_PATH + 160];
     bool cut = false;
-    uint32_t want = ro ? 04u : 06u, other = stx->stx_mode & 07u, group = (stx->stx_mode >> 3) & 07u;
+    uint32_t want = ro ? 04u : 06u, other = stx->mode & 07u, group = (stx->mode >> 3) & 07u;
     *gid = 0;
     if ((other & want) == want)
         return NULL;                        /* anyone may: nothing to map */
@@ -652,11 +679,11 @@ const char *device_userns_group(const char *host, const struct lb_statx *stx, bo
     if ((group & want) != want)
         wrong = ro ? " is read by its owner alone, whom no container of --userns stands for"
                    : " is read and written by its owner alone, whom no container of --userns stands for";
-    else if (stx->stx_gid == 0)
+    else if (stx->gid == 0)
         wrong = " opens to its group, which is root's, gid 0, and that a container of --userns never holds: give the "
                 "node a group of its own";
     else {
-        *gid = stx->stx_gid;
+        *gid = stx->gid;
         return NULL;
     }
     str_append(why, str_append(why, 0, host, sizeof(why), &cut), wrong, sizeof(why), &cut);
@@ -666,18 +693,18 @@ const char *device_userns_group(const char *host, const struct lb_statx *stx, bo
 const char *device_check(const device_spec *dev, bool agent, uint32_t *major, uint32_t *minor) {
     static char why[MAX_PATH + 40];
     bool cut = false;
-    struct lb_statx stx;
-    lc_sysret rc = lb_sys_statx(AT_FDCWD, dev->host, 0, LB_STATX_TYPE, &stx);
+    lc_file_info stx;
+    lc_sysret rc = -lc_file_stat_at(AT_FDCWD, dev->host, 0, &stx).error;
     if (rc < 0) {
         str_append(why, str_append(why, 0, dev->host, sizeof(why), &cut),
-                   rc == -LB_ENOENT ? " is not there" : " cannot be looked at", sizeof(why), &cut);
+                   rc == -LC_ERR_NOENT ? " is not there" : " cannot be looked at", sizeof(why), &cut);
         return why;
     }
-    struct lb_statfs sfs;
-    if ((stx.stx_mode & LB_S_IFMT) == LB_S_IFCHR && lb_sys_statfs(dev->host, &sfs) == 0 && (sfs.f_flags & LB_ST_NODEV))
+    lc_statfs sfs;
+    if (stx.type == LC_DT_CHR && lc_kernel_statfs(dev->host, &sfs) == 0 && (sfs.flags & ST_NODEV))
         return device_on_nodev(dev->host);
-    *major = stx.stx_rdev_major;
-    *minor = stx.stx_rdev_minor;
+    *major = stx.rdev_major;
+    *minor = stx.rdev_minor;
     return device_refused(dev->host, &stx, agent);
 }
 
@@ -793,6 +820,7 @@ enum {
     KEY_UID_START = 1 << 7, KEY_IO = 1 << 8, KEY_SWAP = 1 << 9, KEY_BASE = 1 << 10,
     KEY_GID_START = 1 << 11, KEY_SECCOMP = 1 << 12, KEY_NET = 1 << 13, KEY_DNS = 1 << 14,
     KEY_TTL = 1 << 15, KEY_ID = 1 << 16, KEY_PROFILE = 1 << 17, KEY_WORKDIR = 1 << 18, KEY_GPU = 1 << 19,
+    KEY_RESTART = 1 << 20, KEY_LOG_SIZE = 1 << 21, KEY_IPV6 = 1 << 22,
 };
 
 static unsigned key_bit(const char *key) {
@@ -803,6 +831,7 @@ static unsigned key_bit(const char *key) {
         { "gid_start", KEY_GID_START }, { "seccomp", KEY_SECCOMP }, { "net", KEY_NET },
         { "dns", KEY_DNS }, { "ttl", KEY_TTL }, { "id", KEY_ID },
         { "profile", KEY_PROFILE }, { "workdir", KEY_WORKDIR }, { "gpu", KEY_GPU },
+        { "restart", KEY_RESTART }, { "log_size", KEY_LOG_SIZE }, { "ipv6", KEY_IPV6 },
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         if (streq(key, keys[i].name))
@@ -818,11 +847,33 @@ static bool parse_flag(const char *value, bool *out) {
     return true;
 }
 
+/* A ttl= that lightbox 0.11 and before wrote: --ttl was kept as it was
+ * typed, and took zeros in front of its number, as in 05m, which lightc's
+ * grammar refuses. Read without them, so that a box made then is still read;
+ * a new --ttl takes lightc's grammar alone. */
+static bool ttl_of_before(const char *value, int64_t *ms) {
+    size_t zeros = 0;
+    while (value[zeros] == '0' && value[zeros + 1] >= '0' && value[zeros + 1] <= '9')
+        zeros++;
+    return zeros > 0 && parse_duration_ms(value + zeros, ms);
+}
+
+/* A cpu= that lightbox 0.11 and before wrote: --cpu took zeros in front, as
+ * in 02, as it was typed. What is left without them, as a box made then is
+ * still read; or NULL. A new --cpu takes none. */
+static const char *cpu_of_before(const char *value) {
+    size_t zeros = 0;
+    int quota;
+    while (value[zeros] == '0' && value[zeros + 1] >= '0' && value[zeros + 1] <= '9')
+        zeros++;
+    return zeros > 0 && parse_cpu_limit(value + zeros, &quota) ? value + zeros : NULL;
+}
+
 /* One line that is not empty. NULL, or what is wrong with it. */
 static const char *config_line(container_config *config, char *line, unsigned *seen, bool first) {
     bool strict = config->version != 0;
 
-    if (has_control_chars(line))
+    if (lc_string_has_control(line, lc_string_length(line)))
         return "has a control character";
 
     char *eq = line;
@@ -902,7 +953,8 @@ static const char *config_line(container_config *config, char *line, unsigned *s
             return NULL;
         case KEY_CPU: {
             int quota;
-            if (!parse_cpu_limit(value, &quota) || !str_copy(config->cpu, value, sizeof(config->cpu)))
+            const char *before = parse_cpu_limit(value, &quota) ? value : cpu_of_before(value);
+            if (!before || !str_copy(config->cpu, before, sizeof(config->cpu)))
                 return "cpu is not a number of CPUs from 0.01 to " STRINGIFY(CPU_LIMIT_MAX);
             return NULL;
         }
@@ -918,6 +970,8 @@ static const char *config_line(container_config *config, char *line, unsigned *s
             return parse_flag(value, &config->userns) ? NULL : "userns is not 0 or 1";
         case KEY_GPU:
             return parse_flag(value, &config->gpu) ? NULL : "gpu is not 0 or 1";
+        case KEY_IPV6:
+            return parse_flag(value, &config->ipv6) ? NULL : "ipv6 is not 0 or 1";
         case KEY_BASE:
             return base_id_ok(value) && str_copy(config->base, value, sizeof(config->base))
                    ? NULL : "base is not the id of a base snapshot";
@@ -934,8 +988,17 @@ static const char *config_line(container_config *config, char *line, unsigned *s
         case KEY_DNS:
             return parse_dns_list(value, config) ? NULL : "dns is not a list of up to " STRINGIFY(MAX_DNS) " IPv4 addresses";
         case KEY_TTL:
-            return parse_duration_ms(value, &config->ttl_ms) && str_copy(config->ttl, value, sizeof(config->ttl))
+            return (parse_duration_ms(value, &config->ttl_ms) || ttl_of_before(value, &config->ttl_ms)) &&
+                   str_copy(config->ttl, value, sizeof(config->ttl))
                    ? NULL : "ttl is not a duration from 1 ms to 365 days, such as 30m or 8h";
+        case KEY_RESTART:
+            return parse_restart_policy(value, &config->restart, &config->restart_tries)
+                   ? NULL : "restart is not no, always, on-failure or on-failure:<n> of 1 to " STRINGIFY(RESTART_TRIES_MAX);
+        case KEY_LOG_SIZE: {
+            uint64_t bytes;
+            return parse_log_size(value, &bytes) && str_copy(config->log_size, value, sizeof(config->log_size))
+                   ? NULL : "log_size is not a size of " LOG_SIZE_MIN_TEXT " or more, such as 16M, or max";
+        }
         case KEY_ID:
             return box_id_ok(value) && str_copy(config->id, value, sizeof(config->id))
                    ? NULL : "id is not " STRINGIFY(BOX_ID_LEN) " lowercase hex digits";
@@ -990,6 +1053,10 @@ const char *container_config_parse(char *text, const char *path, container_confi
     } else {
         config->uid_start = config->gid_start = 0;
     }
+    /* as create refuses it: a box of --net proxy is held by rules of IPv4
+     * alone, and IPv6 would take it past them (ROADMAP N.3) */
+    if (config->ipv6 && (config->net == NET_NONE || config->net == NET_PROXY))
+        return config_problem(path, 0, "has ipv6=1 with a net of none or proxy, which have no IPv6", NULL);
 
     const char *unusable = container_config_fill_defaults(config);
     if (unusable)
@@ -1055,6 +1122,7 @@ static bool same_config(const container_config *a, const container_config *b) {
         a->uid_start != b->uid_start || a->gid_start != b->gid_start ||
         a->seccomp_allow != b->seccomp_allow || a->net != b->net || a->proxy_port != b->proxy_port ||
         a->ndns != b->ndns || !streq(a->ttl, b->ttl) || a->ttl_ms != b->ttl_ms || !streq(a->id, b->id) ||
+        a->restart != b->restart || a->restart_tries != b->restart_tries || !streq(a->log_size, b->log_size) ||
         a->profile != b->profile || !streq(a->workdir, b->workdir) || a->gpu != b->gpu ||
         a->nvols != b->nvols || a->ndevs != b->ndevs || a->nports != b->nports || a->nlinks != b->nlinks)
         return false;
@@ -1099,6 +1167,7 @@ const char *container_config_save(const char *name, const container_config *conf
     if (config->privileged) put_line(&out, "privileged", "1");
     if (config->read_only)  put_line(&out, "readonly", "1");
     if (config->gpu)        put_line(&out, "gpu", "1");
+    if (config->ipv6)       put_line(&out, "ipv6", "1");
     /* without the line, the deny-list: what create --seccomp deny makes, and
      * what every container had before 0.8 */
     if (config->seccomp_allow) put_line(&out, "seccomp", "allow");
@@ -1131,6 +1200,15 @@ const char *container_config_save(const char *name, const container_config *conf
         put_line(&out, "base", config->base);
     if (config->ttl[0])
         put_line(&out, "ttl", config->ttl);
+    /* without the line, none: what every container had before 0.12 */
+    if (config->restart != RESTART_NO) {
+        char policy[RESTART_TEXT_MAX];
+        restart_policy_text(policy, config->restart, config->restart_tries);
+        put_line(&out, "restart", policy);
+    }
+    /* without the line, lightbox.conf's log_size */
+    if (config->log_size[0])
+        put_line(&out, "log_size", config->log_size);
     if (config->id[0])
         put_line(&out, "id", config->id);
     if (config->profile == PROFILE_AGENT)
@@ -1182,7 +1260,7 @@ const char *container_config_save(const char *name, const container_config *conf
     if (container_config_parse(copy, path, &back) != NULL || !same_config(config, &back))
         return "the configuration has a value that would not be read back as it is";
 
-    if (write_file_atomic(path, text, MODE_PRIVATE_FILE) < 0)
+    if (write_text(path, text, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error)
         return "the configuration could not be written";
     return NULL;
 }

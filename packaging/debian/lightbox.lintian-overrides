@@ -1,6 +1,9 @@
-# lightbox links no C library. It is built on lightc, a freestanding runtime
-# of its own, and a static binary is what it is meant to be.
-lightbox: statically-linked-binary [usr/bin/lightbox]
+# lightbox is a static PIE: a program, of the ELF type DYN, as every PIE is,
+# so that the kernel can load it at an address of its choosing, and with no
+# shared library to name, as it links none: it is built on lightc, a
+# freestanding runtime of its own, without a C library. lintian takes a DYN
+# with nothing it needs for a shared library that was linked without its own.
+lightbox: shared-library-lacks-prerequisites [usr/bin/lightbox]
 
 # lightbox_dir and container_dir are root's alone, as "make install" makes
 # them: the root filesystems of containers hold setuid programs and secrets

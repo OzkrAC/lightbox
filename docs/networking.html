@@ -42,6 +42,8 @@ A container with a network has one interface, `eth0`, on a bridge of the host's.
 
 lightbox makes the bridge, the pairs and the ports with rtnetlink requests of its own, and a container's init gives `eth0` its address and its route from inside the container: nothing enters a container's namespace from the host, and neither `ip` nor `nsenter` is run. The firewall is the one part that tools make: `iptables` and `iptables-restore`, or `nft`.
 
+Each container's port is pinned to its MAC address, and the neighbours that the host and the container keep of each other are permanent, so that no container takes what is sent to another ([below](#pinned)). A container of `--ipv6`, on a host whose `lightbox.conf` has `ipv6 = true`, has an IPv6 address too, on the same bridge and under the same rules ([IPv6](#ipv6)).
+
 None of it is on disk. A reboot takes the bridge, the rules and forwarding with it, and the next `start` makes them again, as `setup` does ([After a reboot or a firewall's reload](#reload)).
 
 | What | Who decides | Where it is kept |
@@ -52,6 +54,7 @@ None of it is on disk. A reboot takes the bridge, the rules and forwarding with 
 | The containers it is linked to | `create --link` | Its `.conf`, and rules for as long as it runs |
 | The name servers it asks | `create --dns`, the `dns` setting, or the host's own | Its `/etc/resolv.conf`, and `.resolv` beside its `.conf` |
 | The host's ports that reach it | `create -p` | Its `.conf`, and a relay for as long as it runs |
+| Its IPv6 address | `create --ipv6`, from `subnet6` and its IPv4 address | Its `.conf` as `ipv6=1`, and rules for as long as it runs |
 
 What `create` decided stays: `update` changes limits and nothing of the network. A container that is to have another address, another `--net`, other links, other name servers or other ports is removed and created again.
 
@@ -77,9 +80,15 @@ Error: gw in lightbox.conf is the first or the last address of the subnet, which
 
 `doctor` does not end: it reports the same as its check `network`, with what to set.
 
-**Who makes it.** `setup` makes the bridge, gives it the address `gw` with the prefix of `subnet`, and brings it up. A `start` does the same when the bridge is not there, as after a reboot. An interface that already has the bridge's name is left exactly as it is, whatever its address, and `setup` says `Bridge br0 already exists, skipping`.
+**Who makes it.** `setup` makes the bridge, with a MAC address of lightbox's, `02:6c` and the four bytes of `gw`, gives it the address `gw` with the prefix of `subnet`, and brings it up. A `start` does the same when the bridge is not there, as after a reboot. An interface that already has the bridge's name is left as it is, whatever its address, and `setup` says `Bridge br0 already exists, skipping`; but for its MAC address, which `setup`, or the next `start`, makes lightbox's where it is another, once, under the lock of the store, and says so:
 
-**Changing the network.** So after a change of `subnet` or `gw` the bridge still has the address it was made with. Delete it while no container runs, and run `setup` again:
+```text
+The bridge br0 now has lightbox's MAC address, 02:6c:0a:00:00:01
+```
+
+The kernel keeps a bridge's MAC address that was set, where it would otherwise take the lowest of its ports' as they come and go. It forgets the bridge's neighbours when it is set, so the containers that run then find the gateway again within about a minute.
+
+**Changing the network.** So after a change of `subnet` or `gw` the bridge still has the address it was made with, and the MAC address of the new `gw`. Delete it while no container runs, and run `setup` again:
 
 ```sh
 ip link delete br0
@@ -144,8 +153,8 @@ A `start` makes one veth pair for its container, after the container's namespace
 {.ref}
 | End | Name | What it is |
 |---|---|---|
-| The container's | `eth0` | Made in the container's network namespace, so that no end of the pair is ever on the host under a name of the container's. Init brings it up, gives it the container's address with the prefix of `subnet`, and adds the default route through `gw` |
-| The host's | `vb-` and twelve hex digits | A port of the bridge, with the alias `lightbox:<name>` |
+| The container's | `eth0` | Made in the container's network namespace, so that no end of the pair is ever on the host under a name of the container's, with the MAC address `02:6c` and the four bytes of the container's address, `02:6c:0a:00:00:02` for `10.0.0.2`. Init brings it up, gives it the container's address with the prefix of `subnet`, and adds the default route through `gw` |
+| The host's | `vb-` and twelve hex digits | A port of the bridge, with the alias `lightbox:<name>`, pinned to the container's MAC address ([below](#pinned)) |
 
 The twelve digits are the top 48 bits of the 64-bit FNV-1a hash of the container's name. A name may have 30 characters and an interface name 15, so the name itself would not fit. The digits are the same for a name every time, and `inspect` shows the interface as `host_interface`, whether the container runs or not:
 
@@ -164,6 +173,27 @@ On the host, `ip link show vb-5ea0e1194872` shows the alias, which says whose th
 A container without links has an *isolated* port: the bridge passes nothing between two isolated ports, whatever the firewall does or fails to do. This is what keeps two containers without links apart on a host where nothing filters bridged traffic, and what still keeps them apart when the firewall's rules are gone. An isolated port does exchange frames with the bridge itself, which is the host and the gateway, and with a port that is not isolated.
 
 A container with [links](#links) has to exchange frames with the containers it is linked to, so its port is not isolated. Every port of the bridge can exchange frames with it, and the firewall is all that keeps it to the containers it is linked to.
+
+### A port pinned to its container {#pinned}
+
+What keeps containers apart at the bridge is the bridge's table of which MAC address is behind which port, and the neighbour entries that the host and each container keep of which MAC address an IP address is at. Each is learnt from the frames that come in, and a container that sends frames of its own making, as one of `--privileged --userns` can, would otherwise move another container's entries to itself, and take what is sent to that container. Since 0.12 every container's are pinned, at each start, before anything of the container runs, by rtnetlink and under either firewall backend:
+
+{.ref}
+| Where | What |
+|---|---|
+| The MAC addresses | lightbox's own: the bridge's is `02:6c` and the four bytes of `gw`, and a container's `eth0`'s is `02:6c` and its own address's. They are locally administered, of no maker's, and no two interfaces of the network have the same |
+| The container's port | Its MAC address is a static and sticky entry of the bridge's on it, which no frame moves; the port learns no other address, gets no frame for an address the bridge does not know, and from Linux 5.18 is locked, so that the bridge takes in no frame by it from another address |
+| The host | A permanent neighbour entry of the container's address at its MAC address, and of its IPv6 address with `--ipv6`. The stop takes them out, whatever addresses they were |
+| The container | Permanent neighbour entries, made by init before `eth0` is up, of the gateway's address at the bridge's MAC address, of its IPv6 address with `--ipv6`, and of each container it is linked to that had an address at its start. And IPv4's redirects refused, as IPv6's are |
+
+`doctor`'s setting `bridge_port_locking` says whether this kernel locks a port. On a kernel before Linux 5.18 a port is not locked: a container's frames from another address pass, and move nothing.
+
+What it costs:
+
+- **A container's MAC address is its own.** One that changes it, which only a container of `--privileged` can, or that bridges another interface onto `eth0`, is no longer reached, and what it sends from another address goes nowhere.
+- **The bridge's MAC address is lightbox's.** On a host that an earlier lightbox set up, the first `setup` or `start` sets it, once; the containers that run then find the gateway again within about a minute. An administrator who gives the bridge another MAC address cuts every container that runs off from the gateway, until a start gives it lightbox's again.
+- **An `ip neigh flush` of the bridge**, or the bridge set down, takes the host's permanent entries out, and each container's are back at its next start.
+- **A link made later.** A container created after one it is linked to started is not among that one's permanent neighbours until that one starts again; it is reached all the same, as a neighbour that is learnt.
 
 ### What lightbox removes, and what it leaves {#ownership}
 
@@ -248,6 +278,7 @@ The three documentation ranges, `192.0.2.0/24`, `198.51.100.0/24` and `203.0.113
 **What it does not cover.**
 
 - **The internet itself.** `outside` keeps a container away from the host and its networks. It does not keep what the container can read from being sent out. A container that is to send nothing gets [`none`](#net-none), and one that may reach a few names and no more gets [`proxy`](#net-proxy).
+- **IPv6.** A container of `--ipv6` is refused the same over IPv6: the host's every address, and the ranges of IPv6 that are no one's on the internet ([IPv6](#ipv6-reach)).
 - **A privileged container.** The rules hold a container by its address. A container that is not privileged has no capability with which to change it. One created with `--privileged` has every capability, so its `--net` binds it only for as long as it lets it ([Security](security.html#privileged)).
 - **The time the rules are gone.** A firewall's reload or flush takes the rules of running containers too. Until they are back, the host answers a container of `outside` as it answers one of `nat` ([After a reboot or a firewall's reload](#reload)).
 
@@ -554,10 +585,11 @@ What else there is to know of this backend:
 - **`br_netfilter` is for links only.** iptables sees what the host routes, and what the bridge switches between two of its ports only with `br_netfilter` ([What a link needs](#link-needs)). Containers without links are kept apart at the bridge, with or without it.
 - **What it needs of the kernel.** `iptables` and `iptables-restore`, with connection tracking, the `addrtype` match, the `REJECT` and `MASQUERADE` targets, and for links the `physdev` match.
 - **Rules from before 0.5.** lightbox 0.4 and earlier put its rules straight into `FORWARD` and `POSTROUTING`. `setup` takes those out and says how many went.
+- **IPv6.** With `ipv6 = true`, ip6tables has chains of the same names, filled with the same rules for `subnet6` ([IPv6](#ipv6-firewall)).
 
 ### With nftables {#nftables}
 
-`firewall_backend = nftables` puts the rules in two tables of lightbox's own instead, as Docker's nftables backend does. `setup` loads both in one transaction.
+`firewall_backend = nftables` puts the rules in two tables of lightbox's own instead, as Docker's nftables backend does, and with `ipv6 = true` in a third, `ip6 lightbox` ([IPv6](#ipv6-firewall)). `setup` loads them in one transaction.
 
 {.ref}
 | Table | Chain or set | What is in it |
@@ -572,10 +604,11 @@ What else there is to know of this backend:
 | `ip lightbox` | sets `proxied`, `proxy_to` | The address of each running container of `--net proxy`, and each with its gateway and port |
 | `ip lightbox` | set `refused` | The ranges that [`outside`](#net-outside) refuses |
 | `bridge lightbox` | chain `forward` | Between two ports of this bridge: nothing from or to a port in `sealed`, then the pairs in `links`, and nothing else |
+| `bridge lightbox` | chain `output` | What the host sends into this bridge: nothing from an address of `subnet` other than `gw`, and with `ipv6 = true` of `subnet6` other than the bridge's. Nothing of the host's is sent from such an address, and what the host routes from the bridge back into it, from a container to one it has no link to, is |
 | `bridge lightbox` | set `links` | A pair of ports for each way of each link of a running container |
 | `bridge lightbox` | set `sealed` | The port of each running container of `--net proxy` |
 
-The chains `forward`, `input` and `postrouting` are hooked at the priorities `filter`, `filter` and `srcnat`, with the policy accept, and the bridge table's `forward` at `filter`. `setup` flushes and fills the chains and the set `refused`. The other sets are declared and never flushed by it: their elements are the running containers'.
+The chains `forward`, `input` and `postrouting` are hooked at the priorities `filter`, `filter` and `srcnat`, with the policy accept, and the bridge table's `forward` and `output` at `filter`. `setup` flushes and fills the chains and the set `refused`. The other sets are declared and never flushed by it: their elements are the running containers'.
 
 :::details[What setup hands to nft, for the built-in bridge and subnet]
 ```text
@@ -641,6 +674,8 @@ add rule ip lightbox egress_proxy ip saddr . ip daddr . tcp dport @proxy_to retu
 add rule ip lightbox egress_proxy meta l4proto tcp reject with tcp reset
 add rule ip lightbox egress_proxy reject with icmp type admin-prohibited
 add rule ip lightbox postrouting ip saddr 10.0.0.0/24 oifname != "br0" masquerade
+add table ip6 lightbox
+delete table ip6 lightbox
 table bridge lightbox {
 	set links {
 		type ifname . ifname
@@ -651,8 +686,13 @@ table bridge lightbox {
 	chain forward {
 		type filter hook forward priority filter; policy accept;
 	}
+	chain output {
+		type filter hook output priority filter; policy accept;
+	}
 }
 flush chain bridge lightbox forward
+flush chain bridge lightbox output
+add rule bridge lightbox output meta obrname "br0" ether type ip ip saddr 10.0.0.0/24 ip saddr != 10.0.0.1 drop
 add rule bridge lightbox forward meta ibrname "br0" iifname @sealed drop
 add rule bridge lightbox forward meta ibrname "br0" oifname @sealed drop
 add rule bridge lightbox forward meta ibrname "br0" iifname . oifname @links accept
@@ -700,6 +740,7 @@ table ip mine {
 - **A flush of the whole ruleset** takes lightbox's tables with it, as a file `/etc/nftables.conf` that begins with `flush ruleset` does when it is loaded. See [After a reboot or a firewall's reload](#reload).
 - **Changing the backend.** `setup` with nftables takes out the chains lightbox made in iptables, but for `LIGHTBOX-USER` and the jump to it, which are the host's. `setup` with iptables takes the two tables away. Either then puts the rules of the running containers into the backend it made.
 - **What it needs of the kernel.** `nft`, and nf_tables with NAT, masquerading, connection tracking and the bridge family (`CONFIG_NF_TABLES_BRIDGE`).
+- **`ip6 lightbox` is there with `ipv6 = true` alone.** Otherwise `setup` takes it away, in the same transaction, which is the `add table` and `delete table` above.
 
 ### The settings {#firewall-settings}
 
@@ -754,10 +795,10 @@ Up to 0.8, `setup` with iptables turned forwarding on with `firewall = false` as
 
 `lightbox setup` makes the host's side of the network, and is run once, as root. It takes no argument but `--teardown`. In this order:
 
-1. **Looks before it changes anything.** With `firewall = true` the backend's tool has to be there. `subnet` and `gw` have to be one network. With nftables, `firewall = true` and `ip_forward = true`, forwarding has to be on. `cgroup_root` has to be a cgroup v2 hierarchy, or an empty directory, on which `setup` mounts one. Any of these ends `setup` with nothing made: no bridge, and no rule.
+1. **Looks before it changes anything.** With `firewall = true` the backend's tool has to be there. `subnet` and `gw` have to be one network. With nftables, `firewall = true` and `ip_forward = true`, forwarding has to be on. With `ipv6 = true`, `subnet6` has to be a /64 of `fd00::/8`, and IPv6 has to be possible for containers: in the kernel, with IPv6 forwarding on, with `ip6tables` under iptables, and there with what the bridge switches over IPv6 passing through ip6tables ([IPv6](#ipv6-host)). `cgroup_root` has to be a cgroup v2 hierarchy, or an empty directory, on which `setup` mounts one. Any of these ends `setup` with nothing made: no bridge, and no rule.
 2. **Makes `lightbox_dir`, `container_dir` and `run_dir`**, for root alone, and restricts ones that are there to mode 0700.
 3. **Takes the lock of the store**, so that one `setup` works at a time and no `create` decides on an address meanwhile.
-4. **Makes the bridge**, or leaves the one that is there ([The bridge](#bridge)).
+4. **Makes the bridge**, or leaves the one that is there but for its MAC address ([The bridge](#bridge)). With `ipv6 = true` it gives the bridge its address of `subnet6`, and takes no router advertisement on it; otherwise it turns IPv6 off on the bridge.
 5. **Makes the standing rules** of the backend ([The firewall](#firewall)), and takes out what lightbox made with the other one.
 6. **Turns IPv4 forwarding on**, with iptables and `firewall = true`, if it was off and `ip_forward` is true. The `FORWARD` policy becomes DROP first, unless `ip_forward_no_drop` is true. What it changed goes on record in `run_dir`, for `setup --teardown` to say. With `firewall = false` it leaves forwarding as it is, and [warns when it is off](#firewall-false).
 
@@ -843,7 +884,7 @@ lightbox has no daemon to hear of a reload by itself, as Docker's does of firewa
 
 `lightbox setup --teardown` takes lightbox off the host's network again, once no container runs. As root.
 
-It does nothing while a container runs or a lightbox command is at work on one, and names each:
+It does nothing while a container runs, waits to be started again, or has a lightbox command at work on it, and names each:
 
 ```text
 Error: container 'web' is running
@@ -852,7 +893,7 @@ Error: setup --teardown takes lightbox's host network away only when no containe
 
 Otherwise it first clears away what containers that ended without a stop have left, and then removes:
 
-- **lightbox's firewall rules, of both backends**: its chains in iptables with the jumps to them, and its two tables in nftables.
+- **lightbox's firewall rules, of both backends**: its chains in iptables and in ip6tables with the jumps to them, and its tables in nftables.
 - **`LIGHTBOX-USER` and its jump, when the chain has no rule.** With rules of the host's in it, it stays, and `--teardown` says so.
 - **The bridge.**
 - **`cgroup_base`**, the cgroup that `start` made for the containers, and never the hierarchy itself.
@@ -916,11 +957,211 @@ The last command prints `http://10.0.0.1:3128`. curl, wget, pip, npm and git rea
 
 ## IPv6 {#ipv6}
 
-IPv6 is off inside containers. A container gets an IPv4 address and IPv4 firewall rules. Left on, IPv6 would give its interface a link-local address by itself, and with it a way to its neighbours on the bridge that none of those rules covers.
+A container has IPv4 alone, unless it is created with `--ipv6` on a host whose `lightbox.conf` gives containers IPv6. Its IPv6 address is then of a unique local prefix of the host's own, and what it sends beyond the host is masqueraded behind the host's address, as its IPv4 is: nothing beyond the host reaches it, and nothing is asked of the network upstream. Since 0.12.
+
+### The host opts in {#ipv6-host}
+
+Two settings of `lightbox.conf`:
+
+{.ref}
+| Setting | Built-in | What it takes |
+|---|---|---|
+| [`ipv6`](configuration.html#conf-ipv6) | `false` | `true`: `setup` makes the bridge the gateway of `subnet6`, with the rules of IPv6, and `create --ipv6` is taken |
+| [`subnet6`](configuration.html#conf-subnet6) | none | A /64 of the unique local addresses, `fd00::/8`, drawn at random once for this host: `fd3a:91c2:7e05::/64`. With `ipv6 = true` and none, every command that needs the network says so, and offers one drawn just then |
+
+The bridge has the address of `subnet6` that ends as `gw` does, `fd3a:91c2:7e05::1` for `10.0.0.1`, and takes no router advertisement. With `ipv6 = false` it has no IPv6 at all, not even a link-local address: what a container sends there over IPv6 is taken in by nothing and routed nowhere.
+
+What else the host needs, which `setup` with `ipv6 = true` asks for before it makes anything, and `doctor` says in `ipv6_ready`:
+
+- **IPv6 forwarding on.** lightbox does not turn it on, with either backend. With it on the host forwards IPv6 between all its interfaces where its own rules do not say otherwise, and an interface takes router advertisements, and the default route they give, only with `accept_ra` 2. So turn it on with rules of the host's own, and set `accept_ra` 2 on the interface whose IPv6 route comes from router advertisements:
+
+```sh
+sysctl -w net.ipv6.conf.all.forwarding=1
+sysctl -w net.ipv6.conf.eth0.accept_ra=2
+```
+
+- **Under iptables, `ip6tables`**, and what the bridge switches over IPv6 passing through it. A container's isolated port keeps it from the other containers without links, and not from one with links, whose port is not isolated: only the firewall keeps that one to its links, and iptables sees what the bridge switches only through `br_netfilter`, IPv6 by a switch of its own. So under iptables every container of `--ipv6`, and with `ipv6 = true` every container with `--link`, needs it, and `start` refuses one without:
+
+```sh
+modprobe br_netfilter && sysctl -w net.bridge.bridge-nf-call-ip6tables=1
+```
+
+  nftables needs none of it: its bridge table sees what the bridge switches by itself.
+
+- **IPv6 in the kernel**, which one built without it, or booted with `ipv6.disable=1`, has not.
+
+### A container of `--ipv6` {#ipv6-box}
+
+```console
+# lightbox create web --ipv6
+Creating container 'web'...
+Container 'web' created (ip=10.0.0.2)
+# lightbox inspect web | grep -E '^(ip|ipv6|ip6):'
+ip: 10.0.0.2
+ipv6: 1
+ip6: fd3a:91c2:7e05::2
+```
+
+- **Its address** is `subnet6` and the host part of its IPv4 address, `10.0.0.124` as `::7c`, so that no second allocator is needed and the two never part. Init gives `eth0` that address, with no duplicate detection, and the default route through the bridge's, by rtnetlink.
+- **Nothing else sets its IPv6.** Before `eth0` is there, `start` sets in the container's namespace `accept_ra`, `autoconf`, `accept_redirects`, `router_solicitations`, `accept_dad` and `use_tempaddr` to 0: it takes no router advertisement, makes no address of its own, takes no redirect and asks for no router. A container that is not privileged cannot change them.
+- **With `--net outside` or `nat`.** `--net none` has no network for it, `--net proxy` reaches its proxy over IPv4 and nothing else, and `--profile agent` has IPv4 alone: each refuses `--ipv6`. `create` refuses it too where no container can be given IPv6, with why.
+- **IPv4's still.** Its name servers are IPv4's, as `--dns` takes no IPv6 address, and `-p` publishes over IPv4 alone: from beyond the host it is reached through `-p`, and not at its IPv6 address.
+- **Links** hold over IPv6 as over IPv4: two containers of `--ipv6` linked reach each other at their IPv6 addresses, and no other container reaches either.
+
+### What it reaches {#ipv6-reach}
+
+- **`--net nat`**: the host, the host's networks and the internet over IPv6 as over IPv4, masqueraded behind the host's address.
+- **`--net outside`**: the internet, and over IPv6 nothing of the host's, at any of its addresses, nor anycast or multicast, nor these ranges, answered at once as over IPv4:
+
+{.ref}
+| Range | What it is |
+|---|---|
+| `::/96` | The unspecified and loopback addresses, and the IPv4-compatible ones |
+| `::ffff:0:0/96` | IPv4-mapped addresses, by which IPv4's private ranges would be reached |
+| `64:ff9b::/96`, `64:ff9b:1::/48` | NAT64's prefixes, by which a translator reaches IPv4's addresses, its private ranges among them |
+| `100::/64` | The discard-only prefix |
+| `2001::/32` | Teredo |
+| `2001:2::/48` | The benchmarking range |
+| `2002::/16` | 6to4, which carries IPv4's addresses too |
+| `fc00::/7` | The unique local addresses, `subnet6` and the host's other networks among them |
+| `fe80::/10` | Link-local addresses |
+| `fec0::/10` | Site-local addresses, which are no longer given |
+| `ff00::/8` | Multicast |
+
+The documentation prefix, `2001:db8::/32`, is not on the list: no network routes it.
+
+- **From another address than its own.** What leaves the bridge from an address that is not of `subnet6` is dropped, and what reaches the host from one is dropped too, but for neighbour solicitations and advertisements: a container's link-local address, which the kernel gives its `eth0`, reaches nothing of the host's. Both seccomp profiles refuse `IP_FREEBIND` and `IPV6_FREEBIND`, with which a program could send from an address that is not its own without a capability ([Security](security.html#seccomp)).
+
+### The rules {#ipv6-firewall}
+
+The same rules as over IPv4, for `subnet6`. With nftables, a table `ip6 lightbox` beside `ip lightbox`, which `setup` loads in the same transaction, and a container of `--net outside` has its IPv6 address in the set `outside` there too, `element ip6 lightbox outside { fd3a:91c2:7e05::2 }`, until it stops. The bridge table's `output` chain gets a rule of `subnet6`:
+
+```text
+add rule bridge lightbox output meta obrname "br0" ether type ip6 ip6 saddr fd3a:91c2:7e05::/64 ip6 saddr != fd3a:91c2:7e05::1 drop
+```
+
+:::details[What setup hands to nft for IPv6, with subnet6 = fd3a:91c2:7e05::/64]
+```text
+table ip6 lightbox {
+	set outside {
+		type ipv6_addr
+	}
+	set refused {
+		type ipv6_addr
+		flags interval
+	}
+	chain egress {
+	}
+	chain egress_host {
+	}
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+	}
+	chain input {
+		type filter hook input priority filter; policy accept;
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+	}
+}
+flush chain ip6 lightbox egress
+flush chain ip6 lightbox egress_host
+flush chain ip6 lightbox forward
+flush chain ip6 lightbox input
+flush chain ip6 lightbox postrouting
+flush set ip6 lightbox refused
+add element ip6 lightbox refused { ::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001::/32, 2001:2::/48, 2002::/16, fc00::/7, fe80::/10, fec0::/10, ff00::/8 }
+add rule ip6 lightbox forward oifname "br0" ct state established,related accept
+add rule ip6 lightbox forward oifname "br0" iifname != "br0" drop
+add rule ip6 lightbox forward iifname "br0" oifname != "br0" ip6 saddr != fd3a:91c2:7e05::/64 drop
+add rule ip6 lightbox forward iifname "br0" oifname != "br0" ip6 saddr @outside jump egress
+add rule ip6 lightbox input iifname "br0" ip6 saddr != fd3a:91c2:7e05::/64 meta l4proto != ipv6-icmp drop
+add rule ip6 lightbox input iifname "br0" ip6 saddr != fd3a:91c2:7e05::/64 icmpv6 type != { nd-neighbor-solicit, nd-neighbor-advert } drop
+add rule ip6 lightbox input iifname "br0" ip6 saddr @outside jump egress_host
+add rule ip6 lightbox egress ct state established,related return
+add rule ip6 lightbox egress ip6 daddr @refused meta l4proto tcp reject with tcp reset
+add rule ip6 lightbox egress ip6 daddr @refused reject with icmpv6 type admin-prohibited
+add rule ip6 lightbox egress_host ct state established,related return
+add rule ip6 lightbox egress_host icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } return
+add rule ip6 lightbox egress_host meta l4proto tcp reject with tcp reset
+add rule ip6 lightbox egress_host reject with icmpv6 type admin-prohibited
+add rule ip6 lightbox postrouting ip6 saddr fd3a:91c2:7e05::/64 oifname != "br0" masquerade
+```
+:::
+
+With iptables, chains of ip6tables of the same names as iptables', made where they are not there, filled by `ip6tables-restore` in one transaction, and jumped to from the top of `FORWARD`, `INPUT` and nat's `POSTROUTING`, `LIGHTBOX-USER` first, as iptables' are; `setup` says `The rules of IPv6 are in the chains of ip6tables of the same names`. A container of `--ipv6` with links has its `LB-` chain in ip6tables too, and one of `--net outside` its `LO-` chain, which `LIGHTBOX-EGRESS` jumps to by its IPv6 address:
+
+```text
+:LO-5ea0e1194872 - [0:0]
+-A LO-5ea0e1194872 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A LO-5ea0e1194872 -j LIGHTBOX-OUTSIDE
+-A LIGHTBOX-EGRESS -s fd3a:91c2:7e05::2 -j LO-5ea0e1194872
+```
+
+:::details[What setup hands to ip6tables-restore, with subnet6 = fd3a:91c2:7e05::/64]
+```text
+*filter
+-F LIGHTBOX-FORWARD
+-A LIGHTBOX-FORWARD -i br0 -o br0 -j LIGHTBOX-LINKS
+-A LIGHTBOX-FORWARD -i br0 ! -o br0 ! -s fd3a:91c2:7e05::/64 -j DROP
+-A LIGHTBOX-FORWARD -i br0 ! -o br0 -j LIGHTBOX-EGRESS
+-A LIGHTBOX-FORWARD -i br0 -o br0 -j DROP
+-A LIGHTBOX-FORWARD -i br0 ! -o br0 -j ACCEPT
+-A LIGHTBOX-FORWARD -o br0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A LIGHTBOX-FORWARD -o br0 -j DROP
+-F LIGHTBOX-INPUT
+-A LIGHTBOX-INPUT -i br0 -p ipv6-icmp --icmpv6-type neighbour-solicitation -j RETURN
+-A LIGHTBOX-INPUT -i br0 -p ipv6-icmp --icmpv6-type neighbour-advertisement -j RETURN
+-A LIGHTBOX-INPUT -i br0 ! -s fd3a:91c2:7e05::/64 -j DROP
+-A LIGHTBOX-INPUT -i br0 -j LIGHTBOX-EGRESS
+-F LIGHTBOX-OUTSIDE
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type LOCAL -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type LOCAL -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type ANYCAST -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type ANYCAST -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type MULTICAST -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type MULTICAST -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d ::/96 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d ::/96 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d ::ffff:0:0/96 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d ::ffff:0:0/96 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 64:ff9b::/96 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 64:ff9b::/96 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 64:ff9b:1::/48 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 64:ff9b:1::/48 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 100::/64 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 100::/64 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 2001::/32 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 2001::/32 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 2001:2::/48 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 2001:2::/48 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 2002::/16 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 2002::/16 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d fc00::/7 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d fc00::/7 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d fe80::/10 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d fe80::/10 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d fec0::/10 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d fec0::/10 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d ff00::/8 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d ff00::/8 -j REJECT --reject-with icmp6-adm-prohibited
+COMMIT
+*nat
+-F LIGHTBOX-POSTROUTING
+-A LIGHTBOX-POSTROUTING -s fd3a:91c2:7e05::/64 ! -o br0 -j MASQUERADE
+COMMIT
+```
+:::
+
+With `ipv6 = false`, or where IPv6 cannot be given, `setup` takes `ip6 lightbox` away, or the chains of ip6tables, as `setup --teardown` and a change of the backend do.
+
+### A container without IPv6 {#ipv6-off}
+
+A container not created with `--ipv6` has IPv6 off, as every container had before 0.12. Left on, IPv6 would give its interface a link-local address by itself, and with it a way to its neighbours on the bridge.
 
 - **How.** Before the container's namespace has an interface that could come up with it, `start` sets `net.ipv6.conf.all.disable_ipv6` and `net.ipv6.conf.default.disable_ipv6` to 1 in that namespace, for the interfaces it has and the ones it gets. A start that cannot do so fails. A kernel without IPv6 has nothing to switch off.
 - **It stays off.** A container that is not privileged has a read-only `/proc/sys` and no capability to configure its network.
-- **Everything else follows.** A container's address, its gateway and its name servers are IPv4: `--dns` takes no IPv6 address, and IPv6 name servers in the host's files are passed over. Inside a container no interface has an IPv6 address, loopback included, so a program that listens on IPv6 alone has nothing to listen on.
+- **Everything else follows.** Inside such a container no interface has an IPv6 address, loopback included, so a program that listens on IPv6 alone has nothing to listen on. IPv6 name servers in the host's files are passed over.
 
 {.source}
 Source: `lightbox_net.c` has the addresses, the firewall of both backends, `setup`, `reload` and the teardown; `lightbox_netlink.c` the rtnetlink requests; `lightbox_relay.c` the relay of published ports; `lightbox.c` the network parts of `create`, `start` and init; and `contrib/proxy/` the Squid configuration.

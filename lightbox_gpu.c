@@ -160,8 +160,8 @@ static bool nvidia_version(const char *root, char version[NVIDIA_VERSION_MAX]) {
 
 /* Whether path is a regular file, once its links are followed. */
 static bool regular_file(const char *path) {
-    struct lb_statx stx;
-    return lb_sys_statx(AT_FDCWD, path, 0, LB_STATX_TYPE, &stx) == 0 && (stx.stx_mode & LB_S_IFMT) == LB_S_IFREG;
+    lc_file_info stx;
+    return !lc_file_stat_at(AT_FDCWD, path, 0, &stx).error && stx.type == LC_DT_REG;
 }
 
 /* The host's links in dir to the file of name, by names of base: a link that

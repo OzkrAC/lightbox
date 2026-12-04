@@ -11,7 +11,8 @@
 # the architecture in the package differs.
 #
 # What a package holds is what `make install PREFIX=/usr` installs, and the
-# licence, where Void keeps licences. An xbps package holds no empty
+# licence, where Void keeps licences, and the runit service of lightbox boot,
+# /etc/sv/lightbox, which is not enabled. An xbps package holds no empty
 # directory, so lightbox's own under /var/lib are made by packaging/xbps/INSTALL,
 # which xbps runs when it has unpacked the package. To install one from the
 # directory it is in:
@@ -49,6 +50,11 @@ make
 make -s install PREFIX=/usr DESTDIR="$stage" >/dev/null
 install -D -m 644 LICENSE "$stage/usr/share/licenses/lightbox/LICENSE"
 install -m 750 packaging/xbps/INSTALL "$stage/INSTALL"
+# the runit service of lightbox boot, which the administrator enables; its
+# supervise directory on /run, as Void's own services have it, so that runit
+# writes nothing under /etc
+install -D -m 755 packaging/xbps/sv/run "$stage/etc/sv/lightbox/run"
+ln -s /run/runit/supervise.lightbox "$stage/etc/sv/lightbox/supervise"
 
 for a in "$arch" "$arch-musl"; do
     (cd "$out" && xbps-create --quiet \

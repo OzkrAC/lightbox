@@ -19,19 +19,13 @@
 
 /* ─── Ranges ────────────────────────────────────────────────────────────── */
 
-/* A decimal number of at most 4294967295, without a zero in front. */
+/* A decimal number of at most 4294967295, without a zero in front, by
+ * lightc's reading of one. */
 static bool parse_u32(const char *text, size_t len, uint32_t *out) {
-    if (len == 0 || len > 10 || (len > 1 && text[0] == '0'))
+    lc_result number = lc_parse_uint64(text, len, 0, UINT32_MAX);
+    if (number.error)
         return false;
-    uint64_t value = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (text[i] < '0' || text[i] > '9')
-            return false;
-        value = value * 10 + (uint64_t)(text[i] - '0');
-    }
-    if (value > 0xffffffffu)
-        return false;
-    *out = (uint32_t)value;
+    *out = (uint32_t)number.value;
     return true;
 }
 
@@ -221,82 +215,52 @@ const char *userns_allocate(uint32_t *uid_start, uint32_t *gid_start) {
 
 /* ─── Maps and idmapped mounts ──────────────────────────────────────────── */
 
-void id_map_line(char out[ID_MAP_LINE_MAX], const id_map *map) {
-    char inside[11], outside[11], count[11];
-    format_u32(inside, map->inside);
-    format_u32(outside, map->outside);
-    format_u32(count, map->count);
-    bool cut = false;
-    size_t pos = str_append(out, 0, inside, ID_MAP_LINE_MAX, &cut);
-    pos = str_append(out, pos, " ", ID_MAP_LINE_MAX, &cut);
-    pos = str_append(out, pos, outside, ID_MAP_LINE_MAX, &cut);
-    pos = str_append(out, pos, " ", ID_MAP_LINE_MAX, &cut);
-    pos = str_append(out, pos, count, ID_MAP_LINE_MAX, &cut);
-    str_append(out, pos, "\n", ID_MAP_LINE_MAX, &cut);
-}
-
 bool volume_maps(uint32_t owner_uid, uint32_t owner_gid, uint32_t uid_start, uint32_t gid_start,
-                 id_map *uids, id_map *gids) {
+                 lc_id_range *uids, lc_id_range *gids) {
     if (owner_uid == 0 || owner_gid == 0)
         return false;
-    *uids = (id_map){ .inside = owner_uid, .outside = uid_start, .count = 1 };
-    *gids = (id_map){ .inside = owner_gid, .outside = gid_start, .count = 1 };
+    *uids = (lc_id_range){ .inside = owner_uid, .outside = uid_start, .count = 1 };
+    *gids = (lc_id_range){ .inside = owner_gid, .outside = gid_start, .count = 1 };
     return true;
 }
 
-/* the line of map into /proc/<pid>/<file> */
-static int write_map(int pid, const char *file, const id_map *map) {
-    char path[64], line[ID_MAP_LINE_MAX];
-    if (!proc_pid_path(path, sizeof(path), pid, file))
-        return -LB_EINVAL;
-    id_map_line(line, map);
-    return write_file(path, line) < 0 ? -LB_EINVAL : 0;
-}
-
-static int write_maps(int pid, const id_map *uids, const id_map *gids) {
-    int rc = write_map(pid, "/uid_map", uids);
-    return rc ? rc : write_map(pid, "/gid_map", gids);
-}
-
 /* a container's: its uid and gid 0 and the USERNS_SIZE ids after them */
-static void container_maps(uint32_t uid_start, uint32_t gid_start, id_map *uids, id_map *gids) {
-    *uids = (id_map){ .inside = 0, .outside = uid_start, .count = USERNS_SIZE };
-    *gids = (id_map){ .inside = 0, .outside = gid_start, .count = USERNS_SIZE };
+static void container_maps(uint32_t uid_start, uint32_t gid_start, lc_id_range *uids, lc_id_range *gids) {
+    *uids = (lc_id_range){ .inside = 0, .outside = uid_start, .count = USERNS_SIZE };
+    *gids = (lc_id_range){ .inside = 0, .outside = gid_start, .count = USERNS_SIZE };
 }
 
 int userns_write_maps(int pid, uint32_t uid_start, uint32_t gid_start) {
     return userns_write_maps_with(pid, uid_start, gid_start, NULL, 0);
 }
 
-bool userns_gid_map_text(char *out, size_t max, uint32_t gid_start, const uint32_t *groups, size_t ngroups) {
-    id_map uids, gids;
-    container_maps(0, gid_start, &uids, &gids);
-    char line[ID_MAP_LINE_MAX];
-    bool cut = false;
-    id_map_line(line, &gids);
-    size_t pos = str_append(out, 0, line, max, &cut);
-    for (size_t i = 0; i < ngroups && !cut; i++) {
+size_t userns_gid_map(lc_id_range map[1 + MAX_DEVICES], uint32_t gid_start, const uint32_t *groups,
+                      size_t ngroups) {
+    if (ngroups > MAX_DEVICES)
+        return 0;
+    lc_id_range uids;
+    container_maps(0, gid_start, &uids, &map[0]);
+    for (size_t i = 0; i < ngroups; i++) {
         /* never one of the host's id 0, nor one inside the range, which the kernel refuses */
         if (groups[i] == 0 || (groups[i] >= gid_start && groups[i] - gid_start < USERNS_SIZE))
-            return false;
-        id_map_line(line, &(id_map){ .inside = USERNS_DEVICE_GID + (uint32_t)i, .outside = groups[i], .count = 1 });
-        pos = str_append(out, pos, line, max, &cut);
+            return 0;
+        map[1 + i] = (lc_id_range){ .inside = USERNS_DEVICE_GID + (uint32_t)i, .outside = groups[i], .count = 1 };
     }
-    return !cut;
+    return 1 + ngroups;
 }
 
+/* Both maps, by lightc's lc_userns_set_maps, which holds them to what the
+ * kernel takes before it writes either, and writes each in one write: the
+ * gid map with its range and its devices' groups at once. Not for a pid of
+ * 0, which lightc reads as this process. */
 int userns_write_maps_with(int pid, uint32_t uid_start, uint32_t gid_start, const uint32_t *groups, size_t ngroups) {
-    id_map uids, gids;
-    container_maps(uid_start, gid_start, &uids, &gids);
-    /* a gid map is written once, whole: its range and its devices' groups in one write */
-    char path[64], text[USERNS_MAP_TEXT_MAX];
-    int rc = write_map(pid, "/uid_map", &uids);
-    if (rc)
-        return rc;
-    if (!userns_gid_map_text(text, sizeof(text), gid_start, groups, ngroups) ||
-        !proc_pid_path(path, sizeof(path), pid, "/gid_map"))
-        return -LB_EINVAL;
-    return write_file(path, text) < 0 ? -LB_EINVAL : 0;
+    lc_id_range uids, gids[1 + MAX_DEVICES];
+    container_maps(uid_start, gid_start, &uids, &gids[0]);
+    size_t ngids = userns_gid_map(gids, gid_start, groups, ngroups);
+    if (pid <= 0 || ngids == 0)
+        return -LC_ERR_INVAL;
+    lc_result wrote = lc_userns_set_maps(pid, &uids, 1, gids, ngids, 0);
+    return wrote.error ? -wrote.error : 0;
 }
 
 int gid_map_device_groups(const char *text, uint32_t *inside, int max) {
@@ -325,7 +289,7 @@ int gid_map_device_groups(const char *text, uint32_t *inside, int max) {
 }
 
 int userns_fd_with(uint32_t uid_start, uint32_t gid_start) {
-    id_map uids, gids;
+    lc_id_range uids, gids;
     container_maps(uid_start, gid_start, &uids, &gids);
     return userns_fd_mapped(&uids, &gids);
 }
@@ -335,14 +299,14 @@ int userns_fd_with(uint32_t uid_start, uint32_t gid_start) {
  * idmapped mount is made with. A child makes it and holds it until the
  * descriptor is open. The descriptor, or minus an errno.
  */
-int userns_fd_mapped(const id_map *uids, const id_map *gids) {
+int userns_fd_mapped(const lc_id_range *uids, const lc_id_range *gids) {
     int32_t ready[2], hold[2];
     if (lc_kernel_create_pipe(ready, O_CLOEXEC) < 0)
-        return -LB_EINVAL;
+        return -LC_ERR_INVAL;
     if (lc_kernel_create_pipe(hold, O_CLOEXEC) < 0) {
         lc_kernel_close_file(ready[0]);
         lc_kernel_close_file(ready[1]);
-        return -LB_EINVAL;
+        return -LC_ERR_INVAL;
     }
     lc_sysret child = lc_kernel_fork();
     if (child == 0) {
@@ -356,15 +320,16 @@ int userns_fd_mapped(const id_map *uids, const id_map *gids) {
     }
     lc_kernel_close_file(ready[1]);
     lc_kernel_close_file(hold[0]);
-    int fd = -LB_EINVAL;
+    int fd = -LC_ERR_INVAL;
     if (child > 0) {
         char said = 'n';
         if (lc_kernel_read_retry(ready[0], &said, 1) == 1 && said == 'y') {
-            fd = write_maps((int)child, uids, gids);
+            lc_result wrote = lc_userns_set_maps((int32_t)child, uids, 1, gids, 1, 0);
+            fd = wrote.error ? -wrote.error : 0;
             if (fd == 0) {
                 char path[64];
                 fd = proc_pid_path(path, sizeof(path), (int)child, "/ns/user")
-                     ? (int)lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0) : -LB_EINVAL;
+                     ? (int)lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0) : -LC_ERR_INVAL;
             }
         }
     } else {
@@ -373,7 +338,7 @@ int userns_fd_mapped(const id_map *uids, const id_map *gids) {
     lc_kernel_close_file(ready[0]);
     lc_kernel_close_file(hold[1]);
     if (child > 0) {
-        int32_t status;
+        lc_wait_status status;
         (void)wait_child((int32_t)child, &status);
     }
     return fd;
@@ -387,15 +352,15 @@ int userns_fd_mapped(const id_map *uids, const id_map *gids) {
  */
 int idmapped_tree(const char *path, int userns_fd, bool privileged, const char **step) {
     *step = "open_tree";
-    lc_sysret tree = lb_sys_open_tree(AT_FDCWD, path, LB_OPEN_TREE_CLONE | LB_OPEN_TREE_CLOEXEC);
+    lc_sysret tree = lc_kernel_open_tree(AT_FDCWD, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
     if (tree < 0)
         return (int)tree;
-    struct lb_mount_attr attr = {
-        .attr_set = LB_MOUNT_ATTR_IDMAP | LB_MOUNT_ATTR_NODEV | (privileged ? 0 : LB_MOUNT_ATTR_NOSUID),
+    lc_mount_attr attr = {
+        .set = MOUNT_ATTR_IDMAP | MOUNT_ATTR_NODEV | (privileged ? 0 : MOUNT_ATTR_NOSUID),
         .userns_fd = (uint64_t)userns_fd,
     };
     *step = "mount_setattr";
-    lc_sysret rc = lb_sys_mount_setattr((int32_t)tree, "", LB_AT_EMPTY_PATH, &attr);
+    lc_sysret rc = lc_kernel_mount_setattr((int32_t)tree, "", AT_EMPTY_PATH, &attr, sizeof(attr));
     if (rc < 0) {
         lc_kernel_close_file((int32_t)tree);
         return (int)rc;
@@ -404,6 +369,6 @@ int idmapped_tree(const char *path, int userns_fd, bool privileged, const char *
 }
 
 int attach_tree(int tree, const char *target) {
-    lc_sysret rc = lb_sys_move_mount(tree, "", AT_FDCWD, target, LB_MOVE_MOUNT_F_EMPTY_PATH);
+    lc_sysret rc = lc_kernel_move_mount(tree, "", AT_FDCWD, target, MOVE_MOUNT_F_EMPTY_PATH);
     return rc < 0 ? (int)rc : 0;
 }

@@ -46,7 +46,7 @@ static lc_socket_address relay_address(uint32_t addr, uint16_t port) {
 }
 
 lc_sysret relay_listen(uint32_t addr, uint16_t port) {
-    lc_result made = lc_socket_create(LC_SOCK_STREAM | LB_SOCK_NONBLOCK | LB_SOCK_CLOEXEC);
+    lc_result made = lc_socket_open(LC_AF_INET, LC_SOCK_STREAM | LC_SOCK_NONBLOCK, 0);
     if (made.error)
         return -made.error;
     int32_t fd = (int32_t)made.value;
@@ -66,7 +66,7 @@ lc_sysret relay_listen(uint32_t addr, uint16_t port) {
 int relay_port_of(int32_t fd) {
     lc_socket_address at = { 0 };
     uint32_t len = sizeof(at);
-    if (lb_sys_getsockname(fd, &at, &len) < 0)
+    if (lc_kernel_getsockname(fd, &at, &len) < 0)
         return -1;
     return lc_network_to_host_16(at.port);
 }
@@ -89,7 +89,7 @@ struct relay_conn {
 };
 
 static struct relay_conn conns[RELAY_CONNS];
-static struct lb_pollfd fds[MAX_PORTS + 2 * RELAY_CONNS];
+static lc_pollfd fds[MAX_PORTS + 2 * RELAY_CONNS];
 static int whose[MAX_PORTS + 2 * RELAY_CONNS];      /* -1 - listener, or 2 * connection + side */
 
 static void relay_close(struct relay_conn *c) {
@@ -100,30 +100,31 @@ static void relay_close(struct relay_conn *c) {
 
 /* A connection on a listener of the box's port box_port, where one is free. */
 static void relay_take(int32_t listener, uint16_t box_port) {
-    lc_sysret a = lb_sys_accept4(listener, LB_SOCK_NONBLOCK | LB_SOCK_CLOEXEC);
-    if (a < 0)
+    lc_result accepted = lc_socket_accept_flags(listener, NULL, NULL, LC_SOCK_NONBLOCK);
+    if (accepted.error)
         return;
+    int32_t a = (int32_t)accepted.value;
     struct relay_conn *c = NULL;
     for (int i = 0; i < RELAY_CONNS && !c; i++)
         if (!conns[i].used)
             c = &conns[i];
-    lc_result made = c ? lc_socket_create((int32_t)LB_SECCOMP_RELAY_SOCKET_TYPE) : (lc_result){ .error = LB_EAGAIN };
+    lc_result made = c ? lc_socket_open(LC_AF_INET, (int32_t)LB_SECCOMP_RELAY_SOCKET_TYPE, 0) : (lc_result){ .error = LC_ERR_AGAIN };
     if (made.error) {
-        lc_kernel_close_file((int32_t)a);
+        lc_kernel_close_file(a);
         return;
     }
     int32_t b = (int32_t)made.value;
     lc_socket_address to = relay_address(LC_INADDR_LOOPBACK, box_port);
     lc_result connected = lc_socket_connect(b, &to);
-    if (connected.error && connected.error != LB_EINPROGRESS) {
-        lc_kernel_close_file((int32_t)a);
+    if (connected.error && connected.error != LC_ERR_INPROGRESS) {
+        lc_kernel_close_file(a);
         lc_kernel_close_file(b);
         return;
     }
     uint8_t *bufs[2] = { c->side[0].buf, c->side[1].buf };
     *c = (struct relay_conn){ .used = true, .connecting = connected.error != 0 };
     for (int k = 0; k < 2; k++)
-        c->side[k] = (struct relay_side){ .fd = k ? b : (int32_t)a, .buf = bufs[k] };
+        c->side[k] = (struct relay_side){ .fd = k ? b : a, .buf = bufs[k] };
 }
 
 /* What a side's descriptor said: read what it sent, and write to it what the
@@ -131,43 +132,43 @@ static void relay_take(int32_t listener, uint16_t box_port) {
 static bool relay_side_ready(struct relay_conn *c, int k, int16_t said) {
     struct relay_side *me = &c->side[k], *other = &c->side[1 - k];
     if (c->connecting) {
-        if (k == 1 && (said & (LB_POLLOUT | LB_POLLERR | LB_POLLHUP))) {
+        if (k == 1 && (said & (POLLOUT | POLLERR | POLLHUP))) {
             int32_t err = 0;
             uint32_t len = sizeof(err);
-            if (lb_sys_getsockopt(me->fd, LC_SOL_SOCKET, LB_SO_ERROR, &err, &len) < 0 || err != 0) {
+            if (lc_socket_get_option(me->fd, LC_SOL_SOCKET, LC_SO_ERROR, &err, &len).error || err != 0) {
                 relay_close(c);
                 return false;
             }
             c->connecting = false;
-        } else if (k == 0 && (said & LB_POLLERR)) {
+        } else if (k == 0 && (said & POLLERR)) {
             relay_close(c);
             return false;
         }
         return true;
     }
-    if (said & LB_POLLERR) {
+    if (said & POLLERR) {
         relay_close(c);
         return false;
     }
-    if ((said & (LB_POLLIN | LB_POLLHUP)) && !me->eof && me->len == 0) {
+    if ((said & (POLLIN | POLLHUP)) && !me->eof && me->len == 0) {
         lc_sysret n = lc_kernel_read_bytes(me->fd, me->buf, RELAY_BUF);
         if (n > 0) {
             me->len = (uint32_t)n;
             me->off = 0;
         } else if (n == 0) {
             me->eof = true;
-        } else if (n != -LB_EAGAIN && n != -LB_EINTR) {
+        } else if (n != -LC_ERR_AGAIN && n != -LC_ERR_INTR) {
             relay_close(c);
             return false;
         }
     }
-    if ((said & LB_POLLOUT) && other->len > other->off) {
+    if ((said & POLLOUT) && other->len > other->off) {
         lc_sysret n = lc_kernel_write_bytes(me->fd, other->buf + other->off, other->len - other->off);
         if (n > 0) {
             other->off += (uint32_t)n;
             if (other->off == other->len)
                 other->len = other->off = 0;
-        } else if (n != -LB_EAGAIN && n != -LB_EINTR) {
+        } else if (n != -LC_ERR_AGAIN && n != -LC_ERR_INTR) {
             relay_close(c);
             return false;
         }
@@ -194,26 +195,26 @@ static void relay_settle(struct relay_conn *c) {
 /* nobody, with no capability and none to be had; as an ordinary user, as
  * the unit cases run it, the ids it has */
 static bool relay_drop(void) {
-    if (lb_sys_geteuid() != 0)
+    if (lc_kernel_geteuid() != 0)
         return true;
     for (int cap = 0; cap < 64; cap++) {
-        lc_sysret held = lc_kernel_prctl(LB_PR_CAPBSET_READ, (uint64_t)cap, 0, 0, 0);
+        lc_sysret held = lc_kernel_prctl(PR_CAPBSET_READ, (uint64_t)cap, 0, 0, 0);
         if (held < 0)
             break;
-        if (held == 1 && lc_kernel_prctl(LB_PR_CAPBSET_DROP, (uint64_t)cap, 0, 0, 0) < 0)
+        if (held == 1 && lc_kernel_prctl(PR_CAPBSET_DROP, (uint64_t)cap, 0, 0, 0) < 0)
             return false;
     }
     if (lc_kernel_setgroups(0, NULL) < 0 || lc_kernel_setgid(NOBODY_ID) < 0 || lc_kernel_setuid(NOBODY_ID) < 0)
         return false;
-    struct lb_cap_header hdr = { LB_CAPABILITY_VERSION_3, 0 };
-    struct lb_cap_data sets[LB_CAPABILITY_WORDS] = { 0 };
-    return lb_sys_capset(&hdr, sets) == 0 &&
-           lc_kernel_prctl(LB_PR_CAP_AMBIENT, LB_PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) == 0;
+    lc_cap_header hdr = { LC_CAPABILITY_VERSION_3, 0 };
+    lc_cap_data sets[LC_CAPABILITY_U32S_3] = { 0 };
+    return lc_kernel_capset(&hdr, sets) == 0 &&
+           lc_kernel_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) == 0;
 }
 
 [[noreturn]] void relay_run(const int32_t *listeners, const uint16_t *box_ports, int n, int32_t netns, int32_t ready) {
     /* a peer that went away is an error of the write, and not the relay's end */
-    uint64_t pipe_only = (uint64_t)1 << (LB_SIGPIPE - 1);
+    uint64_t pipe_only = (uint64_t)1 << (LC_SIGPIPE - 1);
     lc_kernel_set_signal_mask(LC_SIG_SETMASK, &pipe_only, NULL);
     if (n < 1 || n > MAX_PORTS)
         lc_kernel_exit(1);
@@ -224,7 +225,7 @@ static bool relay_drop(void) {
             lc_kernel_exit(1);
         lc_kernel_close_file(netns);
     }
-    if (!relay_drop() || lc_kernel_prctl(LB_PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+    if (!relay_drop() || lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
         lc_kernel_exit(1);
     lc_result_ptr pages = lc_allocate_pages((size_t)RELAY_CONNS * 2 * RELAY_BUF / LC_PAGE_SIZE);
     if (lc_ptr_is_err(pages))
@@ -234,8 +235,8 @@ static bool relay_drop(void) {
             conns[i].side[k].buf = (uint8_t *)pages.value + ((size_t)i * 2 + (size_t)k) * RELAY_BUF;
     static struct lb_sock_filter filter[LB_SECCOMP_RELAY_PROG_LEN];
     struct lb_sock_fprog prog = { .len = (uint16_t)lb_seccomp_build_relay(filter), .filter = filter };
-    if (prog.len != LB_SECCOMP_RELAY_PROG_LEN || lc_kernel_prctl(LB_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
-        lc_kernel_prctl(LB_PR_SET_SECCOMP, LB_SECCOMP_MODE_FILTER, (uint64_t)&prog, 0, 0) < 0)
+    if (prog.len != LB_SECCOMP_RELAY_PROG_LEN || lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
+        lc_kernel_prctl(PR_SET_SECCOMP, LB_SECCOMP_MODE_FILTER, (uint64_t)&prog, 0, 0) < 0)
         lc_kernel_exit(1);
     if (lc_kernel_write_bytes(ready, "R", 1) != 1)
         lc_kernel_exit(1);
@@ -248,7 +249,7 @@ static bool relay_drop(void) {
             room = !conns[i].used;
         for (int i = 0; i < n; i++) {
             /* with no room, a connection waits in the listener's queue */
-            fds[count] = (struct lb_pollfd){ .fd = room ? listeners[i] : -1, .events = LB_POLLIN };
+            fds[count] = (lc_pollfd){ .fd = room ? listeners[i] : -1, .events = POLLIN };
             whose[count++] = -1 - i;
         }
         for (int i = 0; i < RELAY_CONNS; i++) {
@@ -259,21 +260,21 @@ static bool relay_drop(void) {
                 const struct relay_side *me = &c->side[k], *other = &c->side[1 - k];
                 int16_t want = 0;
                 if (c->connecting) {
-                    want = k == 1 ? LB_POLLOUT : 0;
+                    want = k == 1 ? POLLOUT : 0;
                 } else {
                     if (!me->eof && me->len == 0)
-                        want |= LB_POLLIN;
+                        want |= POLLIN;
                     if (other->len > other->off)
-                        want |= LB_POLLOUT;
+                        want |= POLLOUT;
                 }
                 /* a side that is asked for nothing is not looked at, so that
                  * a hang-up the kernel says of it does not come back at once */
-                fds[count] = (struct lb_pollfd){ .fd = want ? me->fd : -1, .events = want };
+                fds[count] = (lc_pollfd){ .fd = want ? me->fd : -1, .events = want };
                 whose[count++] = 2 * i + k;
             }
         }
-        lc_sysret ready_count = lb_sys_ppoll(fds, count, NULL);
-        if (ready_count == -LB_EINTR)
+        lc_sysret ready_count = lc_kernel_ppoll(fds, count, NULL, NULL, 0);
+        if (ready_count == -LC_ERR_INTR)
             continue;
         if (ready_count < 0)
             lc_kernel_exit(1);

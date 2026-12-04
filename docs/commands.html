@@ -24,7 +24,7 @@ lightbox [--config <path>] <command> [args]
 ```
 
 - **`--config <path>`** names the `lightbox.conf` to read, and comes before the command. Without it lightbox reads the file that the environment variable `LIGHTBOX_CONFIG` names, and otherwise `/etc/lightbox/lightbox.conf` ([Configuration](configuration.html#file)).
-- **Root.** `setup`, `reload`, `start`, `stop`, `restart`, `reset`, `update`, `exec`, `run`, `import` and `base import` are run as root, and so is `create` with `--userns` or `--profile`; each says so before it touches anything. `import` and `base import` read the whole image first, so that anyone can ask whether a directory is one. The other commands read and write lightbox's directories, which are root's alone on an installed host.
+- **Root.** `setup`, `reload`, `boot`, `start`, `stop`, `restart`, `reset`, `update`, `exec`, `run`, `cp`, `import` and `base import` are run as root, and so is `create` with `--userns` or `--profile`; each says so before it touches anything. `import` and `base import` read the whole image first, so that anyone can ask whether a directory is one. The other commands read and write lightbox's directories, which are root's alone on an installed host.
 - **An option that a command does not know** ends it with `Error: unknown option:` and the option, a word it has no use for with `Error: unexpected argument:` and the word, and an option that came without its value with `Error: option --mem requires a value`. In each case the command does nothing.
 - **A value that is not what its option takes** ends the command with the option named and what it takes, as in `Error: --mem takes <number>[K|M|G|T] or max, not: 0100M`. No value is shortened, and none is stored to be found wrong at the next start.
 - **Several names.** `start`, `stop`, `restart`, `reset` and `rm` take several names, as Docker's do, and do one container after the other, each in a process of its own. One that cannot be done ends nothing for the others: the command names those it did not do at the end, as in `Error: not started: api, db`, and its exit status is the first that was not 0.
@@ -39,11 +39,11 @@ A container's name is 1 to 30 characters of `a-z`, `A-Z`, `0-9`, `_` and `-`. It
 
 ### Sizes {#sizes}
 
-`--mem` and `--swap` take a number of bytes, optionally followed by `K`, `M`, `G` or `T`, in either case, for powers of 1024: `512M`, `2G`, `1048576`. `max` means no limit, and `--swap` also takes `0`. A number does not begin with a zero, since the kernel would read `0100M` as octal.
+`--mem`, `--swap` and `--log-size` take a number of bytes, optionally followed by `K`, `M`, `G` or `T`, in either case, for powers of 1024: `512M`, `2G`, `1048576`. `max` means no limit, `--swap` also takes `0`, and `--log-size` is `1M` at least. A number does not begin with a zero, since the kernel would read `0100M` as octal.
 
 ### Durations {#durations}
 
-`--ttl` and `exec --timeout` take digits, optionally a point and one to three more digits, and optionally a unit: `s` for seconds, `m` for minutes, `h` for hours or `d` for days. Without a unit the number is seconds. The shortest is 1 ms and the longest 365 days: `30s`, `5m`, `1.5h`, `0.25`, `7d`.
+`--ttl` and `exec --timeout` take digits, optionally a point and one to three more digits, and optionally a unit: `ms` for milliseconds, `s` for seconds, `m` for minutes, `h` for hours or `d` for days. Without a unit the number is seconds. The shortest is 1 ms and the longest 365 days: `30s`, `5m`, `1.5h`, `0.25`, `7d`, `500ms`. A number of milliseconds is whole, and no number has a zero in front of a digit: `1.5ms` and `05m` are refused. `logs --since` takes a duration too, as a time that long ago. `ms` is taken since 0.12, which refuses the zero in front that 0.11 took; a container whose `--ttl` was given so then keeps it.
 
 The `-t` of `start`, `stop`, `restart` and `reset` is different: a whole number of seconds from 0 to 86400.
 
@@ -56,12 +56,16 @@ An IPv4 address is four numbers and three dots, with no zero in front of a numbe
 {.ref}
 | Option | Takes |
 |---|---|
-| `--cpu <num>` | CPUs from 0.01 to 512, with up to two decimals: `2`, `0.5`, `1.25` |
-| `--pids <limit>` | A number of processes from 1 to 4194304, or `max` |
+| `--cpu <num>` | CPUs from 0.01 to 512, with up to two decimals: `2`, `0.5`, `1.25`; no zero in front of a digit, so `02` and `00.5` are refused since 0.12, and a container's `cpu=02` that 0.11 wrote is read as `2` |
+| `--pids <limit>` | A number of processes from 1 to 4194304, with no zero in front, or `max` |
 | `--oom-score <n>` | A whole number from -1000 to 1000 |
 | `--io-max <limit>` | One argument, as the kernel's `io.max` takes a line: a whole disk by its device numbers, `<major>:<minor>`, and one to four of `rbps`, `wbps`, `riops` and `wiops`, each once and each a number or `max`: `"8:0 wbps=10485760 riops=1000"` |
 | `--vol <src>:<dst>[:ro]` | Two absolute paths, and `:ro` for a read-only volume ([Storage](storage.html#volume-rules)) |
 | `--net <mode>` | `outside`, `nat`, `none` or `proxy:<port>` ([Networking](networking.html#net)) |
+| `--restart <policy>` | `no`, `always`, `on-failure`, or `on-failure:<n>` with n from 1 to 1000 ([restarts](#create-restart)) |
+| `--log-size <size>` | A [size](#sizes) of `1M` or more, or `max` |
+
+No number has a zero in front of a digit, whatever it is a number of: `--cpu 02` and `--pids 0128` are refused, as are `default_cpu = 02` and every other such setting of `lightbox.conf` ([Configuration](configuration.html#syntax)); `0` and `0.5` are numbers. A container whose `--cpu` 0.11 took with a zero in front keeps it.
 
 ## Exit statuses {#exit-status}
 
@@ -114,6 +118,8 @@ A container with `--net none` has no address, and `create` says `created (no net
 | `--io-max <limit>` | none | An I/O limit for one whole disk of the host, such as `"8:0 wbps=10485760"` ([what it takes](#other-values)). Given once; a partition is refused, as the kernel limits whole disks only |
 | `--oom-score <n>` | `500` | The OOM score adjustment of init and of everything `exec` starts. The default makes the kernel end a container's processes before the host's |
 | `--ttl <duration>` | none | How long the container may run from each start. At the end init shuts it down as `stop` does, and it is `expired` ([lifetime](#create-ttl)) |
+| `--restart <policy>` | `no` | When its monitor starts it again after it ended by itself: `on-failure[:<n>]` after a failure, at most n times in a row, 5 without n; `always` after any end but a `stop`'s, and at boot. Never after its `--ttl` ([restarts](#create-restart)) |
+| `--log-size <size>` | `log_size`, `16M` | How much of its log is kept, `console.log` and `console.log.1` together: `1M` or more, or `max` for all of it ([logs](#logs)) |
 | `--vol <src>:<dst>[:ro]` | | A directory or a file of the host's in the container. Repeatable, up to 16, one at a destination ([Storage](storage.html#volumes)) |
 | `--workspace <dir>` | none | A directory of the host's at `/workspace`, where every `exec` then runs ([Agent boxes](agents.html#workspace)) |
 | `--device <host>[:<path>][:ro]` | | A character device of the host's, at its own path under `/dev` or at `<path>`, for reading alone with `:ro`. Repeatable, up to 16. Never a block device, nor one that gives the host away ([devices](#create-devices)) |
@@ -123,12 +129,13 @@ A container with `--net none` has no address, and `create` says `created (no net
 | `--seccomp allow|deny` | `allow` | The seccomp profile: the allow-list, or the deny-list ([Security](security.html#seccomp)) |
 | `--privileged` | off | No sandbox: all capabilities, no seccomp filter and no device filter ([Security](security.html#privileged)) |
 | `--net <mode>` | `outside` | What it may reach: `outside`, the internet and its name servers only; `nat`, the host and its networks too, as every container before 0.8; `none`, loopback alone; `proxy:<port>`, that TCP port of the gateway and nothing else ([Networking](networking.html#net)) |
+| `--ipv6` | off | IPv6 too, with `--net outside` or `nat`: an address of `subnet6`, under the same rules as its IPv4. Needs `ipv6 = true` in `lightbox.conf` ([Networking](networking.html#ipv6)) |
 | `--link <name>` | | Allow traffic between this container and another. Repeatable, up to 8 ([Networking](networking.html#links)) |
 | `--dns <address>` | the host's | A name server for the container. Repeatable, up to 3 ([Networking](networking.html#dns)) |
 | `-p`, `--publish [<address>:]<host port>:<box port>` | none | A TCP port of the host's that reaches the container's port: on `127.0.0.1` unless an address is given, which this host alone reaches, and on every address with `0.0.0.0`. Repeatable, up to 16 ([Networking](networking.html#ports)) |
-| `--profile agent` | none | The agent profile: `--userns`, the allow-list, an overlay, and `--net none` unless `--net outside` or `--net proxy:<port>` is given, with the limits and the lifetime of the `agent_*` settings. As root. It refuses `--privileged`, `--link`, `--net nat`, `--seccomp deny`, `--copy` and `-p` ([Agent boxes](agents.html#profile)) |
+| `--profile agent` | none | The agent profile: `--userns`, the allow-list, an overlay, and `--net none` unless `--net outside` or `--net proxy:<port>` is given, with the limits and the lifetime of the `agent_*` settings. As root. It refuses `--privileged`, `--link`, `--net nat`, `--seccomp deny`, `--copy`, `-p` and `--ipv6` ([Agent boxes](agents.html#profile)) |
 
-The defaults of `--mem`, `--pids`, `--cpu` and `--oom-score` are the `default_*` settings of `lightbox.conf` ([Configuration](configuration.html#settings)).
+The defaults of `--mem`, `--pids`, `--cpu` and `--oom-score` are the `default_*` settings of `lightbox.conf`, and that of `--log-size` is its `log_size` ([Configuration](configuration.html#settings)).
 
 #### Limits
 
@@ -141,6 +148,23 @@ The defaults of `--mem`, `--pids`, `--cpu` and `--oom-score` are the `default_*`
 `--ttl` counts from each start on the clock of the time since boot, which goes on while the host is suspended. At the end init shuts the container down as `stop` does, with all it runs, the commands of `exec` among them, and writes why in its log. `ls` and `inspect` show it as `expired`, and the next `start`, `stop` or `rm` clears away what it left.
 
 Init keeps the time, inside the container. No process there can send it a signal it does not handle, trace it or set its clock, but a kernel flaw past the sandbox could: the lifetime is a guard against containers that are forgotten or run away, and not a security boundary.
+
+#### Restarts {#create-restart}
+
+`--restart` has the container's monitor start it again when it ends by itself, once it runs: its init killed, or ended, as by a hook that fails after `start` returned. Never when `stop` stops it, nor when a `start` fails, which clears the container away and says why.
+
+{.ref}
+| Policy | Starts it again |
+|---|---|
+| `no` | Never. The default, and what every container had before 0.12 |
+| `on-failure[:<n>]` | After an end with a status other than 0, or by a signal, the OOM killer's among them; at most n times in a row, 5 without n, and then it stays `failed` |
+| `always` | After any end but a `stop`'s, and at boot, by [boot](#boot), unless `stop` stopped it since its last start |
+
+An end at the end of its `--ttl` is its lifetime run out, and is never followed by a restart. The monitor waits 1 s before the first restart, and twice as long before each one in a row after it, up to 60 s; a container that ran for 60 s since its start counts from 1 s again, and from no tries for `on-failure`. While it waits the container is `restarting` to `ls` and `inspect`, and its log says why, after how long, and which restart in a row it is: `lightbox: the container ended by itself; its monitor starts it again in 2 s, restart 2 in a row of its --restart always`.
+
+The restart is a `start` of the container, under its lock and with every check a `start` makes, and what it says goes into the container's log. It is run from a sealed copy of the binary that started the container, which the monitor keeps: what runs as root later is what root ran then, whatever became of the installed file meanwhile. The copy is about 450 KB of memory for each container with a policy, as long as it runs, and an upgrade of lightbox reaches the container at its next `start` by hand, or at boot. Where the kernel refuses to execute a copy in memory (`vm.memfd_noexec = 2`), `start` warns that this start is not followed by a restart, and the container runs without.
+
+A `stop`, `rm`, `reset`, `start` or `restart` of a container that is `restarting` ends the wait. `run` refuses `--restart`, as its box goes when its command ends; `update` does not change it. [How it works](internals.html#monitor) follows the monitor.
 
 #### Devices and GPUs {#create-devices}
 
@@ -172,6 +196,9 @@ Each of these ends `create` before anything is made:
 | A `--device` that is no character device, gives the host away or is not there | `Error: --device:`, its path and why, such as `Error: --device: /dev/mem is the host's memory: no container is given it` or `/dev/sda is a block device: no container is given one` |
 | A `-p` that is no port, is UDP, or is on a port of the host's that another of the container's has | `Error: -p:`, the port and why, such as `Error: -p: 53:53/udp: a UDP port is not published: lightbox publishes TCP ports` |
 | `-p` with `--profile agent` | `Error: --profile agent refuses -p: an agent's box publishes no port; the host reaches one of --net outside or proxy at its address` |
+| `--ipv6` with `--net none`, `--net proxy` or `--profile agent` | `Error: a container with --net none has no network for --ipv6`, `Error: a container with --net proxy reaches its proxy over IPv4 and nothing else: no --ipv6`, or `Error: --profile agent refuses --ipv6: an agent's box has IPv4 alone` |
+| `--ipv6` where no container can be given IPv6 | `Error: --ipv6 cannot be given here:` and why, with what to do: `ipv6 = false` in `lightbox.conf`, IPv6 forwarding off, no `ip6tables` or no IPv6 in the kernel, or under iptables bridged IPv6 that does not pass through ip6tables ([Networking](networking.html#ipv6)) |
+| A `--restart` or a `--log-size` that is not one | `Error: --restart takes no, always, on-failure or on-failure:<n> of 1 to 1000:` or `Error: --log-size takes a size of 1M or more, such as 16M, or max:`, and the value |
 
 Where an overlay cannot be mounted, without overlayfs in the kernel or without the right to mount, `create` makes a copy and says so: `Note: an overlay cannot be mounted here (errno 1): the container is a copy of its base; lightbox doctor says why`.
 
@@ -295,7 +322,7 @@ Limits of the image's: mem=256M pids=128 cpu=1 ttl=8h
 
 - **The image is read whole first**, before root is asked for: the index, the manifest, the configuration and every layer, each held to the size and the SHA-256 it is named by, and the image to this machine's architecture. What is wrong ends the command, and nothing was made.
 - **An image that `export` wrote, of two layers,** is a snapshot and the container's own files; the snapshot is one that is here when it is that layer. Any other image is one snapshot of all its layers.
-- **A layer compressed with gzip**, as `skopeo` compresses one on its way to a registry, is unpacked through the host's `gzip`, and is held to its digest even where its snapshot is here. zstd is refused.
+- **A layer compressed with gzip**, as `skopeo` compresses one on its way to a registry, is unpacked by lightbox itself, in a process of its own that may read the layer and write two pipes and nothing else, and is held to its digest even where its snapshot is here. No program of the host's is run for it, since 0.12. zstd is refused.
 - **Limits.** Those that no option gives are the image's, where they are no more than `lightbox.conf` gives a new container; what is more, and any swap, is said and not taken, and the option gives it. A lifetime is the image's.
 - **What else an image says** of its container, under lightbox's annotations or as a command to start, is said and not taken.
 
@@ -306,6 +333,7 @@ Limits of the image's: mem=256M pids=128 cpu=1 ttl=8h
 | An image of another architecture | `Error: <dir> is an image for linux on arm64, and this lightbox runs linux on amd64: nothing in it would run` |
 | A layer in zstd, a Docker manifest, an index of several images | `Error: <dir> is no image that import takes:` and what it is |
 | A layer that unpacks to another than its configuration names | `Error: layer 1 of the image is, as it was unpacked, not the layer its configuration names` |
+| A layer that is not gzip, or that ends before its gzip stream does | `Error: layer 1 of the image cannot be unpacked: it is not gzip, or its gzip stream is wrong, at offset 0`, or `its blob ends at offset 1048576, before its gzip stream does` |
 | `--rootfs` or `--base` | `Error: import makes a container of an image, which is all the base it has: no --rootfs` |
 | An image with more than `lightbox.conf` gives | `Note: the image has mem=4G, which is more than lightbox.conf gives a new container, 256M: it is not taken, and --mem gives it more` |
 
@@ -358,12 +386,14 @@ What `start` does before and around that:
 
 - **The host's network.** `start` looks for the bridge, lightbox's firewall rules and forwarding, and makes them again as `setup` does when they are not all there, after a reboot for one, saying so. On a host whose `cgroup_root` is a directory of its own, and not the system's `/sys/fs/cgroup`, it mounts cgroup2 there first, as `setup` does, where a reboot took that mount.
 - **What an earlier run left.** A container that ended without a stop, and that its monitor did not clear away, is cleared away first, and `start` says so.
-- **Its monitor.** `start` forks a monitor, `lightbox-mon`, which clones the container's init and clears the container away within a second of its end, whatever ended it ([How it works](internals.html#monitor)).
+- **Its monitor.** `start` forks a monitor, `lightbox-mon`, which clones the container's init, writes its log, clears the container away within a second of its end, whatever ended it, and with `--restart` starts it again ([How it works](internals.html#monitor)).
+- **The bridge's MAC address.** The bridge has a MAC address of lightbox's, `02:6c` and the gateway's address, and each container's `eth0` one of its own address. Where the bridge has another, as on a host that an earlier lightbox set up, `start` gives it lightbox's, once, and says so: `The bridge br0 now has lightbox's MAC address, 02:6c:0a:00:00:01` ([Networking](networking.html#pinned)).
 - **Its ports.** Each port of `-p` is taken on the host before anything of the container runs, and one that is in use ends the start. `start` names each: `Port 127.0.0.1:8080 of the host reaches its port 80`.
-- **A hook that fails** fails the start: `start` says which status it exited with, and the container is stopped and cleared away.
+- **A hook that fails** fails the start: `start` says which status it exited with, and the container is stopped and cleared away. What the hook printed is in the log by then, as `start` waits up to 2 s for the monitor to have written it.
+- **At boot.** A start of a container of `--restart always` marks it to be started by [boot](#boot).
 - **Ctrl-C, or a signal,** while `start` is working undoes the start: nothing of the container is left running, and `start` exits with 128 plus the signal's number.
 
-`start` refuses a container that is running already, one that `create` did not finish (`Error: the container was not created completely; remove it and create it again:`), one whose address is not in `subnet` as it is now, and one with links where nothing would keep it to them ([Networking](networking.html#links)). [How it works](internals.html#start) follows a start step by step.
+`start` refuses a container that is running already, one that `create` did not finish (`Error: the container was not created completely; remove it and create it again:`), one whose address is not in `subnet` as it is now, one with links where nothing would keep it to them ([Networking](networking.html#links)), one of `--ipv6` where no container can be given IPv6, and one without a `--log-size` of its own where `log_size` cannot be used. A `start` of a container that is `restarting` ends its monitor's wait, and starts it. [How it works](internals.html#start) follows a start step by step.
 
 ### stop {#stop}
 
@@ -381,7 +411,7 @@ Stopping container 'web'...
 Container 'web' stopped
 ```
 
-`stop` returns as soon as the container has ended. It then removes the container's cgroup, its interface and the firewall rules of its links. A container that is not running is an error, `Error: container is not running:` and its name; if it had ended by itself, `stop` first clears away what it left and says so.
+`stop` returns as soon as the container has ended, and its monitor has written all it printed, or 2 s have passed. It then removes the container's cgroup, its interface, the firewall rules of its links and the host's neighbour entries of its addresses, and the mark that has [boot](#boot) start it. A container that is `restarting` stays stopped: `stop` ends its monitor's wait, and says `Container 'web' stopped: it was waiting to be started again`. A container that is not running is an error, `Error: container is not running:` and its name; if it had ended by itself, `stop` first clears away what it left and says so.
 
 ### restart {#restart}
 
@@ -482,6 +512,7 @@ sudo lightbox run --profile agent --workspace "$PWD" --timeout 10m -- make test
 - **What it prints** is the command's. `create`, `start` and `rm` say nothing but their errors.
 - **Its exit status** is `exec`'s: the command's status, 124, 126 or 127, and 125 when the box could not be made or started.
 - **Signals.** SIGINT, SIGTERM and SIGHUP sent to `run` go on to the command. One that comes while the box is being made stops `run` there, and it exits with 128 plus the signal's number.
+- **No restarts.** `run` refuses `--restart`: `Error: run removes its box when its command ends, and takes no --restart`.
 - **The box is removed** once the command has ended, or when it has not within `stop_timeout`. The removal is in a session of its own, which a terminal's keys do not reach.
 - **A run that is killed outright** cannot remove its box, which runs on. The box's `.runner` names that `run`, by its PID and start time, and the next `run` removes every box whose `run` is gone, and says so. A box that must not outlive a killed `run` for long gets a `--ttl`, as `--timeout` keeps its command to its time in any case.
 
@@ -494,7 +525,7 @@ lightbox cp [-a] <host path> <name>:<path>
 lightbox cp [-a] <name>:<path> <host path>
 ```
 
-Copies a file, a link or a directory into a running container, or out of one, as `docker cp` does. A path in the container is absolute.
+Copies a file, a link or a directory into a container, or out of one, running or not, as `docker cp` does. A path in the container is absolute.
 
 ```sh
 lightbox cp ./site web:/srv
@@ -506,9 +537,10 @@ lightbox cp ./dist/. web:/srv/app
 - **Whose it is.** What goes into a container is owned by its root, and with `-a` by the owners it has. What comes out is owned by the owner of the directory it goes into.
 - **What does not go.** No setuid or setgid bit, either way, and no device: one that was sent is said and not made. A link is copied as a link, and never followed.
 - **Through the container's own root.** Nothing of the container's is looked up on the host: the container's side of a copy is a process that joins it as `exec` does, so that a link of the container's leads nowhere but into it. The tree goes as a tar archive that lightbox's own reader unpacks, in a process held to the directory it unpacks into ([Security](security.html#cp)).
+- **A container that does not run** has its root mounted for the copy as `start` mounts it, the overlay of its snapshot and its own files, or its copy, idmapped for a container of `--userns`, in a mount namespace that goes when the copy ends, and the copy's process takes it as its root. No process of the container's runs. The copy holds the container's lock, so that a `start`, `stop` or `rm` of it waits, and says so. Its volumes are not mounted, nor what init mounts: a path at or under a volume's mount point, `/dev`, `/proc`, `/sys`, `/tmp` or `/run`, and `/var/tmp` of a container of `--read-only`, is refused, by its words and by the container's own files, a link of the container's to one of them too, before anything is made or read. A volume is copied on the host, in its directory. A container of `--read-only` takes no copy in, and gives copies out.
 - **Recorded.** Each copy is two lines in the [audit log](#audit-log), with `cp` for its `via`.
 
-A container that is not running is refused: `Error: cp copies into and out of a running box, and this one is not running:` and its name. Two paths of the host's, or two of a container's, are refused too: `Error: cp copies between the host and a box: one of the two is <box>:<path>`. As root.
+A copy of a container that does not run, to or from a volume's mount point, says `Error: the box does not run, and cp would reach /data, where its volume /srv/data is mounted while it runs:` and to copy in that directory on the host, or to start the container; to or from what init mounts, `where lightbox mounts a filesystem of the box's own while it runs: start the box to copy there`. Two paths of the host's, or two of a container's, are refused: `Error: cp copies between the host and a box: one of the two is <box>:<path>`. As root.
 
 ## Looking at containers {#looking}
 
@@ -529,7 +561,7 @@ db                              10.0.0.20       running   4242
 web                             10.0.0.2        stopped   -
 ```
 
-`IP` is `-` for a container with `--net none`, and `PID` is the container's init on the host, or `-` when it does not run. `STATUS` is one of `stopped`, `running`, `starting`, `stopping`, `exited`, `expired`, `failed` and `creating` ([How it works](internals.html#states)).
+`IP` is `-` for a container with `--net none`, and `PID` is the container's init on the host, or `-` when it does not run. `STATUS` is one of `stopped`, `running`, `starting`, `stopping`, `restarting`, `exited`, `expired`, `failed` and `creating` ([How it works](internals.html#states)).
 
 `ls` changes nothing: a container that ended without a stop is shown as it is, and cleared away by the next `start`, `stop` or `rm`. It lists up to 1024 containers, and says so when there are more. `--json` gives the same as [JSON](#json).
 
@@ -575,7 +607,11 @@ readonly: 1
 gpu: 0
 seccomp: allow
 net: outside
+ipv6: 0
+ip6: -
 ttl: -
+restart: no
+log_size: 16M
 id: 2c5b2f57f53a5cdd
 profile: -
 workdir: -
@@ -600,7 +636,9 @@ link: -
 | `privileged`, `readonly`, `seccomp` | Its sandbox; `seccomp` is `-` for a privileged container, which has no filter |
 | `gpu` | Whether it was created with `--gpu` |
 | `net`, `link` | What it may reach, and a line for each container it is linked to |
+| `ipv6`, `ip6` | Whether it was created with `--ipv6`, and its IPv6 address of `subnet6` |
 | `ttl`, `profile`, `workdir` | Its lifetime, `agent` for a box of the profile, and the directory its commands run in |
+| `restart`, `log_size` | Its `--restart`, and how much of its log is kept: its own `--log-size`, or `log_size` of `lightbox.conf` |
 | `id` | The id that `create` drew for it, by which the audit log tells it from a later container of the same name |
 | `volume` | A line for each volume, as `<src>:<dst>[:ro]` |
 | `device` | A line for each device of `--device`, as `<host>:<path>[:ro]` |
@@ -611,15 +649,17 @@ When a container's configuration cannot be used, `inspect` shows what it can and
 ### logs {#logs}
 
 ```text{.synopsis}
-lightbox logs <name> [-f] [--audit]
+lightbox logs <name> [-f] [--since <time>] [--timestamps] [--audit]
 ```
 
-Prints what the container's init, its hook and its services wrote to standard output and standard error, from every start since the container was made. A container that was never started has an empty log.
+Prints what the container's init, its hook and its services wrote to standard output and standard error, from every start since the container was made, as far back as its log keeps. A container that was never started has an empty log.
 
-- **`-f`, `--follow`** goes on printing for as long as the container runs, and ends when it stops.
-- **`--audit`** prints the lines of the audit log about the box of that name instead: what `exec` and `run` asked of it. They are kept after the box is removed, so the name does not have to be a container's. With `-f` it follows them while the box runs.
+- **`-f`, `--follow`** goes on printing for as long as the container runs, and ends when it stops. It follows the log through a rotation.
+- **`--timestamps`** shows before each line the time it began, in UTC to the millisecond, as the log keeps it: `2026-12-04T22:00:00.123Z`.
+- **`--since <time>`** shows the lines from a time on: a time in UTC, `2026-12-04T22:00:00Z`, with a fraction of a second or without, a date, `2026-12-04`, or a [duration](#durations) back from now, `10m`.
+- **`--audit`** prints the lines of the audit log about the box of that name instead: what `exec` and `run` asked of it. They are kept after the box is removed, so the name does not have to be a container's. With `-f` it follows them while the box runs. It takes neither `--since` nor `--timestamps`.
 
-The log is the file `console.log` in the container's directory, which only root can read. It is kept from one start to the next, and is not rotated or limited ([Storage](storage.html#logs)).
+The log is two files in the container's directory, `console.log` and the one before it, `console.log.1`, which only root can read. The container's monitor writes them from a pipe, and puts the time before each line; `logs` reads `console.log.1` and then `console.log`, and takes the times away. They are kept from one start to the next, and together to the container's `--log-size`, or `log_size` of `lightbox.conf`, 16M unless it says otherwise: once `console.log` would grow past half of it, it becomes `console.log.1`, in the place of the one before ([Storage](storage.html#logs)). A log that 0.11 wrote has no times, and is shown whole, and with `--since` not at all. A `logs` of a container that does not run waits up to 2 s for its monitor to have written all it printed.
 
 ### The audit log {#audit-log}
 
@@ -681,7 +721,7 @@ overall: ok
 - **`--json`** gives the same to programs, as [JSON](#json).
 - **`--profile agent`** adds the checks of what a box of the agent profile needs: the kernel's release, a range of ids, idmapped mounts on the filesystems that hold the containers and the snapshots, overlayfs, `nft`, and `cgroup.kill`.
 
-Among the checks, `firewall_kernel` asks the kernel, without putting a rule in, whether it has what lightbox's firewall rules need, and names what it lacks with its module and its kernel option, such as `REJECT target (ipt_REJECT, CONFIG_IP_NF_TARGET_REJECT)`.
+Among the checks, `firewall_kernel` asks the kernel, without putting a rule in, whether it has what lightbox's firewall rules need, and names what it lacks with its module and its kernel option, such as `REJECT target (ipt_REJECT, CONFIG_IP_NF_TARGET_REJECT)`. With `ipv6 = true`, `network6` and `ipv6_ready` say whether a container can be given IPv6 here, and why not. Among the settings, `bridge_port_locking` says whether this kernel locks a container's port at the bridge to its MAC address, as Linux 5.18 does.
 
 Run as an ordinary user, `doctor` reports what it can see and says which checks only root can make. [Troubleshooting](troubleshooting.html#checks) explains every check and its fix.
 
@@ -721,7 +761,7 @@ lightbox setup
 lightbox setup --teardown
 ```
 
-`setup` makes the host's side of the network: the bridge, lightbox's firewall rules, and IPv4 forwarding. It is safe to run again, and every `start` does the same when something is missing. `setup --teardown` takes it all away again, once no container runs. [Networking](networking.html#setup) describes both.
+`setup` makes the host's side of the network: the bridge, with lightbox's MAC address, lightbox's firewall rules, and IPv4 forwarding; with `ipv6 = true`, the bridge's IPv6 address and the rules of IPv6 too, and it refuses while IPv6 forwarding is off. It is safe to run again, and every `start` does the same when something is missing. `setup --teardown` takes it all away again, once no container runs, nor waits to be started again. [Networking](networking.html#setup) describes both.
 
 ### reload {#reload}
 
@@ -731,6 +771,16 @@ lightbox reload
 
 Puts lightbox's firewall rules and bridge in again, and the rules of the links and of the `--net` of every running container, after a firewall's reload or flush took them. It changes nothing that is there already. After a firewall's reload it is `reload` that is run, and not `setup`, which leaves the rules of running containers out ([Networking](networking.html#reload)).
 
+### boot {#boot}
+
+```text{.synopsis}
+lightbox boot
+```
+
+Starts every container of `--restart always` that ran and that no `stop` stopped since, each as `start` starts it, for a host's init system to run at boot: a reboot leaves every container stopped, as lightbox's run directory is in memory. A start of such a container marks it, in `.boot` in its directory, and `stop`, and the end of its `--ttl`, take the mark away, so that one never started, or stopped, is not started at boot. `boot` says how many it starts, `Starting 2 containers of --restart always`, goes on past one that fails, and names at the end those it did not start: `Error: not started at boot: api`. With none to start it says `No container of --restart always is to be started`. As root.
+
+The packages have a systemd unit, `lightbox.service`, and a runit service, `/etc/sv/lightbox`, that run it, and enable neither ([Getting started](guide.html#boot)).
+
 ## Help and the version {#help}
 
 ```text{.synopsis}
@@ -739,7 +789,7 @@ lightbox <command> --help
 lightbox --version
 ```
 
-`help` and `--help` print the usage, or one command's part of it, on standard output. `--version` prints the version of lightbox and of the lightc it was built with, as `lightbox 0.11.0 (lightc 0.1.1)`. Neither reads the configuration, so neither prints its warnings.
+`help` and `--help` print the usage, or one command's part of it, on standard output. `--version` prints the version of lightbox and of the lightc it was built with, as `lightbox 0.12.0 (lightc 0.2.1)`. Neither reads the configuration, so neither prints its warnings.
 
 Where lightbox is installed, by a package or by `make install`, `man lightbox` shows its manual page, `lightbox(8)`: the commands and their options on one page, with a line or two on each.
 
@@ -762,7 +812,7 @@ An array with an object for each container:
 An array with one object, with the keys of `inspect`'s lines in their order. What has no value is `null`, a flag is `true` or `false`, and `pid`, `uid_start`, `gid_start` and `oom_score` are numbers. `volumes`, `devices` and `ports` are arrays of objects, and `links` an array of names:
 
 ```json
-[{"name":"api","state":"stopped","running":false,"ip":"10.0.0.3","host_interface":"vb-e74fc019056a","dir":"/var/lib/lightbox/containers/api","rootfs":"/var/lib/lightbox/containers/api/rootfs","config_path":"/var/lib/lightbox/containers/api/.conf","ip_path":"/var/lib/lightbox/containers/api/.ip","log_path":"/var/lib/lightbox/containers/api/console.log","audit_path":"/var/lib/lightbox/audit.log","pid_path":"/run/lightbox/api/pid","pid_start_path":"/run/lightbox/api/pid_start","state_path":"/run/lightbox/api/state","pid":null,"pid_starttime":null,"mem":"256M","swap":"0","pids":"128","cpu":"1","io":null,"storage":"overlay","base":"3f9a1c0b7d2e","userns":false,"uid_start":null,"gid_start":null,"oom_score":500,"privileged":false,"readonly":false,"gpu":false,"seccomp":"allow","net":"nat","ttl":"8h","id":"6eab8c372107f175","profile":null,"workdir":null,"volumes":[{"src":"/srv/www","dst":"/var/www","ro":true}],"devices":[],"ports":[{"address":"127.0.0.1","host_port":8080,"box_port":80}],"links":["db"]}]
+[{"name":"api","state":"stopped","running":false,"ip":"10.0.0.3","host_interface":"vb-e74fc019056a","dir":"/var/lib/lightbox/containers/api","rootfs":"/var/lib/lightbox/containers/api/rootfs","config_path":"/var/lib/lightbox/containers/api/.conf","ip_path":"/var/lib/lightbox/containers/api/.ip","log_path":"/var/lib/lightbox/containers/api/console.log","audit_path":"/var/lib/lightbox/audit.log","pid_path":"/run/lightbox/api/pid","pid_start_path":"/run/lightbox/api/pid_start","state_path":"/run/lightbox/api/state","pid":null,"pid_starttime":null,"mem":"256M","swap":"0","pids":"128","cpu":"1","io":null,"storage":"overlay","base":"3f9a1c0b7d2e","userns":false,"uid_start":null,"gid_start":null,"oom_score":500,"privileged":false,"readonly":false,"gpu":false,"seccomp":"allow","net":"nat","ipv6":false,"ip6":null,"ttl":"8h","restart":"no","log_size":"16M","id":"6eab8c372107f175","profile":null,"workdir":null,"volumes":[{"src":"/srv/www","dst":"/var/www","ro":true}],"devices":[],"ports":[{"address":"127.0.0.1","host_port":8080,"box_port":80}],"links":["db"]}]
 ```
 
 The limits are strings, as they were given: `"512M"`, `"max"`, `"0.5"`. A configuration that cannot be used gives no JSON, and an error.

@@ -44,6 +44,7 @@ void cfg_global_init(void) {
         { cfg_global.agent_pids,    sizeof(cfg_global.agent_pids),   "512" },
         { cfg_global.agent_cpu,     sizeof(cfg_global.agent_cpu),    "2" },
         { cfg_global.agent_ttl,     sizeof(cfg_global.agent_ttl),    "8h" },
+        { cfg_global.log_size,      sizeof(cfg_global.log_size),     LOG_SIZE_DEFAULT },
     };
     for (size_t i = 0; i < sizeof(built_in) / sizeof(built_in[0]); i++)
         str_copy_or_die(built_in[i].setting, built_in[i].value, built_in[i].max, "a built-in setting");
@@ -53,6 +54,8 @@ void cfg_global_init(void) {
     cfg_global.start_timeout = START_TIMEOUT_DEFAULT;
     cfg_global.stop_timeout = STOP_TIMEOUT_DEFAULT;
     cfg_global.dns[0] = '\0';
+    cfg_global.ipv6 = false;
+    cfg_global.subnet6[0] = '\0';
     cfg_global.firewall = true;
     cfg_global.ip_forward = true;
     cfg_global.ip_forward_no_drop = false;
@@ -157,6 +160,10 @@ static bool cfg_set(const char *key, const char *val, bool derived[3]) {
         cfg_set_text(key, val, cfg_global.subnet, sizeof(cfg_global.subnet));
     } else if (streq(key, "gw")) {
         cfg_set_text(key, val, cfg_global.gw, sizeof(cfg_global.gw));
+    } else if (streq(key, "ipv6")) {
+        cfg_set_flag(key, val, &cfg_global.ipv6);
+    } else if (streq(key, "subnet6")) {
+        cfg_set_text(key, val, cfg_global.subnet6, sizeof(cfg_global.subnet6));
     } else if (streq(key, "default_mem")) {
         cfg_set_default(key, val, cfg_global.default_mem, sizeof(cfg_global.default_mem),
                         mem_limit_ok(val), "<number>[K|M|G|T] or max");
@@ -188,6 +195,10 @@ static bool cfg_set(const char *key, const char *val, bool derived[3]) {
         cfg_global.default_oom_ok = parse_oom_score(val, &cfg_global.default_oom);
         if (!cfg_global.default_oom_ok)
             cfg_set_default(key, val, unused, sizeof(unused), false, "a number from -1000 to 1000");
+    } else if (streq(key, "log_size")) {
+        uint64_t bytes;
+        cfg_set_default(key, val, cfg_global.log_size, sizeof(cfg_global.log_size),
+                        parse_log_size(val, &bytes), "a size of " LOG_SIZE_MIN_TEXT " or more, such as 16M, or max");
     } else if (streq(key, "start_timeout")) {
         cfg_set_seconds(key, val, &cfg_global.start_timeout);
     } else if (streq(key, "stop_timeout")) {
@@ -376,9 +387,9 @@ void cfg_global_load(char **envp, const char *given) {
      * file says. Beside a file in /etc it is only said to be left. A home so
      * long that the path does not fit has no file there. */
     char home_conf[MAX_PATH];
-    bool home_there = path_join(home_conf, MAX_PATH, home, CONFIG_HOME_FILE) && path_exists(home_conf);
+    bool home_there = !lc_path_join(home_conf, MAX_PATH, home, CONFIG_HOME_FILE).error && lc_file_exists(home_conf).value;
     const char *from_env = env_get(envp, "LIGHTBOX_CONFIG");
-    config_source source = config_source_of(given, from_env, path_exists(CONFIG_ETC_FILE), home_there);
+    config_source source = config_source_of(given, from_env, lc_file_exists(CONFIG_ETC_FILE).value, home_there);
     const char *path = source == CONFIG_GIVEN ? given : source == CONFIG_ENV ? from_env
                      : source == CONFIG_ETC ? CONFIG_ETC_FILE : NULL;
     if (source == CONFIG_HOME) {

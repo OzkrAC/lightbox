@@ -96,6 +96,7 @@ OUTSIDE=192.0.2.1           # an address beyond it, in a namespace that stands f
 ALLOWED_CAPS=00000000200405fb   # ALLOWED_CAPS of lightbox.c as /proc/<pid>/status prints a set
 KIT=/lbt/busybox            # in every image: the suite's own busybox, to look at the network with
 BRNF=/proc/sys/net/bridge/bridge-nf-call-iptables
+BRNF6=/proc/sys/net/bridge/bridge-nf-call-ip6tables
 
 settings() { # after LIFECYCLE_T is known
     T=$LIFECYCLE_T
@@ -122,6 +123,29 @@ lb() { timeout -k 5 "${LB_TIMEOUT:-60}" "$LB" "$@"; }
 # Succeeds when the command fails.
 refused() { ! "$@"; }
 
+# The command, with the host's gzip covered so that it cannot be run: lightbox
+# unpacks a compressed layer with lightc's decoder since L.3, and ran the
+# host's gzip before. The suite has a mount namespace of its own.
+without_gzip() {
+    local g covered=() rc
+    for g in /usr/bin/gzip /bin/gzip; do
+        [ -e "$g" ] || continue
+        g=$(readlink -f "$g")
+        [[ " ${covered[*]} " == *" $g "* ]] && continue
+        mount --bind /dev/null "$g" || { echo "the host's $g could not be covered"; return 1; }
+        covered+=("$g")
+    done
+    if /usr/bin/gzip -h >/dev/null 2>&1 || /bin/gzip -h >/dev/null 2>&1; then
+        echo "the host's gzip is still there to run"
+        rc=1
+    else
+        "$@"
+        rc=$?
+    fi
+    for g in "${covered[@]}"; do umount "$g" || rc=1; done
+    return $rc
+}
+
 wait_until() { # seconds command... : poll until the command succeeds
     local limit=$(($1 * 10)) i=0
     shift
@@ -145,6 +169,10 @@ pid_of()   { cat "$RUN/$1/pid"; }
 # what is on record; a container without a record of its state is stopped
 state_of() { if [ -e "$RUN/$1/state" ]; then cat "$RUN/$1/state"; else echo stopped; fi; }
 addr_of()  { cat "$C/$1/.ip"; }
+# the MAC address of lightbox's of an IPv4 address: a box's, and the
+# bridge's by the gateway's (ROADMAP N.4)
+# shellcheck disable=SC2046  # the address's four numbers, one word each
+mac_of()   { printf '02:6c:%02x:%02x:%02x:%02x\n' $(printf '%s\n' "$1" | tr . ' '); }
 
 next_ip() {
     local last
@@ -238,7 +266,12 @@ in_own_root()  { root_changed "$1" && mounted_in "$1" /run; }
 # or run a command in, a container that is still being built.
 settled() { # name
     local pid
-    pid=$(pid_of "$1") || return 1
+    pid=$(pid_of "$1" 2>/dev/null) || {
+        # its init ended before start was looked at: what came of it
+        echo "start returned, and no init of $1 is on record: state $(state_of "$1")"
+        tail -n 5 "$C/$1/console.log" 2>/dev/null
+        return 1
+    }
     in_own_root "$pid" || { echo "start returned before init $pid had its own root and /run"; return 1; }
     if grep -qx 'readonly=1' "$C/$1/.conf"; then
         mounted_in "$pid" /var/tmp || { echo "start returned before init $pid had mounted /var/tmp"; return 1; }
@@ -273,6 +306,11 @@ unmonitor() { # name
     kill -TERM "$m" && wait_until 5 gone "$m" || { echo "the monitor $m of $1 did not end"; return 1; }
 }
 
+# What a monitor has open, sorted, with each pipe as "pipe": the read end of
+# the box's output and the end of the pipe that tells init it is gone (M.3).
+monitor_fds() { for f in /proc/"$1"/fd/*; do readlink "$f"; done | sed 's/^pipe:\[[0-9]*\]$/pipe/' | sort | paste -sd'|'; }
+monitor_holds() { [ "$(monitor_fds "$1")" = "$(printf '%s\n' "${@:2}" | sort | paste -sd'|')" ]; }   # pid, what...
+
 sh_in()     { lb exec "$1" /bin/sh -c "$2" </dev/null; }   # name script
 script_in() { lb exec "$1" /bin/sh; }                      # name, the script on standard input
 hook()      { cat > "$C/$1/rootfs/init.sh"; }              # name, the init hook on standard input
@@ -304,6 +342,11 @@ nothing_left() { # name
     if [ -n "$port" ] && { [ -e "$RUN/$1/egress" ] || iptables -n -L "LO-${port#vb-}" >/dev/null 2>&1; }; then
         echo "the firewall chain LO-${port#vb-} of its --net outside, or the record of it, is left"; bad=1
     fi
+    # of ip6tables, for a box of --ipv6 (ROADMAP N.3); looked at with
+    # ip6tables-save, which makes no table where there is none
+    if [ -n "$port" ] && ip6tables-save 2>/dev/null | grep -q "^:L[BO]-${port#vb-} "; then
+        echo "a chain of ip6tables of its links or of its --net outside is left"; bad=1
+    fi
     if [ -e "$C/$1/.ip" ] && nft list set ip lightbox outside 2>/dev/null | grep -qw "$(addr_of "$1")"; then
         echo "the nftables set of --net outside has its address"; bad=1
     fi
@@ -315,6 +358,12 @@ nothing_left() { # name
     fi
     if [ -e "$C/$1/.ip" ] && iptables -S LIGHTBOX-LINKS 2>/dev/null | grep -q -- " $(addr_of "$1")/32 -j DROP"; then
         echo "a drop of --net proxy for its address is left in LIGHTBOX-LINKS"; bad=1
+    fi
+    # the host's permanent neighbours of its addresses, at its MAC address,
+    # of IPv4 and IPv6, on whichever bridge (ROADMAP N.4)
+    if [ -e "$C/$1/.ip" ] && ip neigh show nud permanent 2>/dev/null | grep -q " lladdr $(mac_of "$(addr_of "$1")") "; then
+        echo "the host keeps a permanent neighbour at its MAC address: $(ip neigh show nud permanent |
+            grep " lladdr $(mac_of "$(addr_of "$1")") " | paste -sd'|')"; bad=1
     fi
     echo "state: $(state_of "$1")"
     return $bad
@@ -421,8 +470,11 @@ tcp_listener() { # address port line [pid of the namespace]
     # written once: a second listener does not rewrite what the first reads
     [ -e "$T/listener.py" ] || cat > "$T/listener.py" <<'PYTHON'
 import socket, sys
-s = socket.socket()
+six = ":" in sys.argv[1]
+s = socket.socket(socket.AF_INET6 if six else socket.AF_INET)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+if six:
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
 s.bind((sys.argv[1], int(sys.argv[2])))
 s.listen(8)
 while True:
@@ -1447,7 +1499,8 @@ t_start_after_init_died() {
 
 # A container's monitor clears away what its container leaves, with no
 # command run (ROADMAP M.1). Init is its child, and it holds nothing of the
-# command's but the container's log and /dev/null. Init killed: within a
+# command's but the container's log and /dev/null, with the two pipes of the
+# relay (M.3). Init killed: within a
 # second its records, interface, cgroup and rules are gone, the state is
 # failed and the log says what ended it, and the monitor has ended. Stopped
 # from inside: exited. At the end of its --ttl: expired. A stop after any of
@@ -1459,10 +1512,8 @@ t_monitor_clears_away() {
     pid=$(pid_of mon1)
     mon=$(monitor_of mon1)
     [ "$(cat "/proc/$mon/comm")" = lightbox-mon ] || { echo "the parent of init is $(cat "/proc/$mon/comm")"; return 1; }
-    fds=$(for f in /proc/"$mon"/fd/*; do readlink "$f"; done | sort | paste -sd'|')
-    echo "the monitor's descriptors: $fds"
-    [ "$fds" = "$(printf '%s\n' "$C/mon1/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' | sort | paste -sd'|')" ] ||
-        { echo "the monitor holds more"; return 1; }
+    wait_until 2 monitor_holds "$mon" "$C/mon1/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' pipe pipe ||
+        { echo "the monitor's descriptors: $(monitor_fds "$mon")"; echo "the monitor holds more"; return 1; }
     began=$(date +%s%N)
     kill -KILL "$pid"
     wait_until 3 quietly_cleared mon1 failed || { nothing_left mon1; echo "state: $(state_of mon1)"; return 1; }
@@ -1538,6 +1589,172 @@ t_monitor_keeps_the_ttl() {
     [ "$ms" -ge 5500 ] && [ "$ms" -lt 9000 ] || { echo "not when its lifetime, grace and margin had gone"; return 1; }
     grep -q 'still running past its --ttl and its grace; its monitor ended it' "$C/mttl/console.log" ||
         { echo "the log does not say why"; return 1; }
+}
+
+# --restart (ROADMAP M.2): what a box's state is while its monitor waits to
+# start it again, and a box that runs again with an init that is not this one.
+restarting() { [ "$(state_of "$1")" = restarting ]; }                              # name
+again()      { [ "$(state_of "$1")" = running ] && [ "$(pid_of "$1")" != "$2" ]; }  # name, the init before
+
+# --restart always: an init that a kill -9 ended is started again by its
+# monitor, with no command run: restarting for a second, and then running,
+# with a new init and a new monitor, and the old monitor has ended; the log
+# says so. The monitor holds what M.1's holds and the sealed copy of
+# lightbox it runs start from. The second restart in a row waits 2 s, which
+# ls shows; setup --teardown refuses then, and a stop ends the wait: the box
+# is stopped as failed, the monitor that waited ends, nothing starts it
+# after, and it is no longer started at boot.
+t_restart_always() {
+    local pid mon new said
+    box ra --restart always || return 1
+    # started from the directory of its settings, which it names from there:
+    # the monitor leaves that directory for /, and its restart finds them
+    # all the same (ROADMAP M.4)
+    (cd "${LIGHTBOX_CONFIG%/*}" && export LIGHTBOX_CONFIG="${LIGHTBOX_CONFIG##*/}" && start ra) || return 1
+    [ -e "$C/ra/.boot" ] || { echo "a box of always that runs is not marked to start at boot"; return 1; }
+    pid=$(pid_of ra)
+    mon=$(monitor_of ra)
+    wait_until 2 monitor_holds "$mon" "$C/ra/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' \
+        '/memfd:lightbox (deleted)' pipe pipe ||
+        { echo "the monitor's descriptors: $(monitor_fds "$mon")"; echo "the monitor holds more, or not the sealed copy"; return 1; }
+    # in the mount namespace start was run in, and not in the one start made
+    # a --userns box's root in, where a restart cannot make it again
+    [ "$(readlink "/proc/$mon/ns/mnt")" = "$(readlink /proc/self/ns/mnt)" ] ||
+        { echo "the monitor is not in the mount namespace its start was run in"; return 1; }
+    [ "$(readlink "/proc/$mon/cwd")" = / ] || { echo "the monitor's directory: $(readlink "/proc/$mon/cwd")"; return 1; }
+    kill -KILL "$pid"
+    wait_until 10 again ra "$pid" || { echo "state: $(state_of ra)"; tail -n 5 "$C/ra/console.log"; return 1; }
+    settled ra || return 1
+    new=$(monitor_of ra)
+    [ "$new" != "$mon" ] && [ "$(cat "/proc/$new/comm")" = lightbox-mon ] ||
+        { echo "the init started again has no monitor of its own"; return 1; }
+    wait_until 5 gone "$mon" || { echo "the monitor that started it again did not end"; return 1; }
+    grep -q 'ended by itself; its monitor starts it again in 1 s, restart 1 in a row of its --restart always' \
+        "$C/ra/console.log" || { echo "the log does not say so"; return 1; }
+    [ "$(sh_in ra 'echo back')" = back ] || return 1
+    # the second in a row
+    pid=$(pid_of ra)
+    mon=$(monitor_of ra)
+    kill -KILL "$pid"
+    wait_until 3 restarting ra || { echo "state: $(state_of ra)"; return 1; }
+    lb ls | grep -Eq '^ra +[0-9.]+ +restarting' || { lb ls; echo "ls does not show it restarting"; return 1; }
+    grep -q 'starts it again in 2 s, restart 2 in a row' "$C/ra/console.log" || { echo "the wait is not 2 s"; return 1; }
+    said=$(lb setup --teardown 2>&1) && { echo "setup --teardown went on while a monitor waited"; return 1; }
+    case $said in *"'ra' is waiting to be started again; stop it"*) ;; *) printf '%s\n' "$said"; return 1 ;; esac
+    said=$(lb stop ra 2>&1) || { printf '%s\n' "$said"; return 1; }
+    printf '%s\n' "$said"
+    case $said in *"'ra' stopped: it was waiting to be started again"*) ;; *) return 1 ;; esac
+    wait_until 5 gone "$mon" || { echo "the monitor that waited did not end"; return 1; }
+    sleep 3
+    [ "$(state_of ra)" = failed ] && nothing_left ra || { echo "state after the stop: $(state_of ra)"; return 1; }
+    [ ! -e "$C/ra/.boot" ] || { echo "a box that was stopped is still marked to start at boot"; return 1; }
+}
+
+# --restart on-failure:1: an init that ends with 0, as a SIGTERM from inside
+# ends it, is not started again; one that a kill ended is, once, and the
+# second kill in a row is not: failed, with nothing left, and the log says
+# that its tries are spent. Such a box is not started at boot.
+t_restart_on_failure() {
+    local pid
+    quietly_cleared() { nothing_left "$1" >/dev/null 2>&1 && [ "$(state_of "$1")" = "$2" ]; }    # name, state
+    up rf --restart on-failure:1 || return 1
+    [ ! -e "$C/rf/.boot" ] || { echo "a box of on-failure is marked to start at boot"; return 1; }
+    sh_in rf 'kill -TERM 1' >/dev/null 2>&1
+    wait_until 15 quietly_cleared rf exited || { nothing_left rf; echo "state: $(state_of rf)"; return 1; }
+    sleep 2
+    [ "$(state_of rf)" = exited ] || { echo "an end with 0 was followed by a restart: $(state_of rf)"; return 1; }
+    # started with --config of a path from where it was run, which its
+    # monitor leaves: its restart reads the same file (ROADMAP M.4)
+    (cd "${LIGHTBOX_CONFIG%/*}" && lb --config "${LIGHTBOX_CONFIG##*/}" start rf >"$OUT/rf.start" 2>&1 </dev/null) ||
+        { cat "$OUT/rf.start"; return 1; }
+    settled rf || return 1
+    pid=$(pid_of rf)
+    kill -KILL "$pid"
+    wait_until 10 again rf "$pid" || { echo "state: $(state_of rf)"; tail -n 5 "$C/rf/console.log"; return 1; }
+    settled rf || return 1
+    pid=$(pid_of rf)
+    kill -KILL "$pid"
+    wait_until 3 quietly_cleared rf failed || { nothing_left rf; echo "state: $(state_of rf)"; return 1; }
+    sleep 2
+    [ "$(state_of rf)" = failed ] || { echo "started again past its tries: $(state_of rf)"; return 1; }
+    grep -q 'failed again, and its --restart on-failure:1 has no tries left; it stays stopped' "$C/rf/console.log" ||
+        { tail -n 5 "$C/rf/console.log"; echo "the log does not say that its tries are spent"; return 1; }
+}
+
+# --restart on-failure:2, and a hook that fails 2 s in, after the start that
+# stopped waiting for it at 1 s: init ends with 1, and its monitor starts the
+# box again; that start fails with the hook, and the monitor tries once more
+# after 2 s, and then gives up: failed, with nothing left, and the log says
+# each step.
+t_restart_on_failure_gives_up() {
+    quietly_cleared() { nothing_left "$1" >/dev/null 2>&1 && [ "$(state_of "$1")" = "$2" ]; }    # name, state
+    gave_up() { grep -q 'has no tries left; it stays stopped' "$C/rg/console.log"; }
+    box rg --restart on-failure:2 || return 1
+    hook rg <<'EOF'
+sleep 2
+exit 1
+EOF
+    lb start rg -t 1 >"$OUT/rg.start" 2>&1 </dev/null || { cat "$OUT/rg.start"; return 1; }
+    wait_until 40 gave_up || { tail -n 8 "$C/rg/console.log"; echo "state: $(state_of rg)"; return 1; }
+    lb logs rg | grep '^lightbox: '
+    [ "$(lb logs rg | grep -c '^lightbox: .* again in ')" = 2 ] || { echo "not two restarts"; return 1; }
+    grep -q 'its monitor starts it again in 1 s, restart 1 in a row of its --restart on-failure:2' "$C/rg/console.log" &&
+        grep -q 'the start did not start the container; its monitor tries again in 2 s, restart 2 in a row' "$C/rg/console.log" ||
+        { echo "the log does not say each step"; return 1; }
+    wait_until 5 quietly_cleared rg failed || { nothing_left rg; echo "state: $(state_of rg)"; return 1; }
+    sleep 3
+    [ "$(state_of rg)" = failed ] || { echo "started again past its tries: $(state_of rg)"; return 1; }
+}
+
+# A start of a box whose monitor waits to start it again ends that wait, and
+# starts the box itself: the monitor that waited ends, and nothing starts the
+# box a second time after.
+t_restart_wait_taken_over() {
+    local pid mon
+    up rt --restart always || return 1
+    pid=$(pid_of rt)
+    kill -KILL "$pid"
+    wait_until 10 again rt "$pid" && settled rt || { echo "state: $(state_of rt)"; return 1; }
+    # the second in a row, for a wait of 2 s
+    pid=$(pid_of rt)
+    mon=$(monitor_of rt)
+    kill -KILL "$pid"
+    wait_until 3 restarting rt || { echo "state: $(state_of rt)"; return 1; }
+    start rt || return 1
+    wait_until 5 gone "$mon" || { echo "the monitor that waited did not end"; return 1; }
+    pid=$(pid_of rt)
+    sleep 3
+    [ "$(state_of rt)" = running ] && [ "$(pid_of rt)" = "$pid" ] ||
+        { echo "started a second time: $(state_of rt), init $(pid_of rt) and not $pid"; return 1; }
+}
+
+# boot (ROADMAP M.2) starts the boxes of --restart always that ran and that
+# no stop stopped, after a reboot as far as one can be made here: monitors
+# and inits gone, and run_dir emptied. Not one that a stop stopped, one of
+# on-failure, or one that never ran; and a second boot finds nothing to do.
+t_boot() {
+    local b pid said
+    up ba --restart always && up bs --restart always && up bf --restart on-failure && box bn --restart always ||
+        return 1
+    lb stop bs >/dev/null || return 1
+    sleep 2
+    [ "$(state_of bs)" != running ] && ! restarting bs || { echo "a box of always that stop stopped runs again"; return 1; }
+    for b in ba bf; do
+        unmonitor "$b" || return 1
+        pid=$(pid_of "$b")
+        kill -KILL "$pid"
+        wait_until 5 gone "$pid" && wait_until 5 no_link "$(port_of "$b")" || return 1
+    done
+    rm -rf -- "$RUN"
+    said=$(lb boot 2>&1) || { printf '%s\n' "$said"; return 1; }
+    printf '%s\n' "$said"
+    case $said in *'Starting 1 container of --restart always'*) ;; *) return 1 ;; esac
+    [ "$(state_of ba)" = running ] && settled ba || { echo "ba: $(state_of ba)"; return 1; }
+    for b in bs bf bn; do
+        [ "$(state_of "$b")" = stopped ] || { echo "boot started $b: $(state_of "$b")"; return 1; }
+    done
+    said=$(lb boot 2>&1) || { printf '%s\n' "$said"; return 1; }
+    [ "$said" = 'No container of --restart always is to be started' ] || { printf '%s\n' "$said"; return 1; }
 }
 
 # stop is a command that changes a container, so it is where the record of a
@@ -2554,8 +2771,7 @@ t_gpu_none() {
 # is in a directory, with <dir>/., into a directory that is made. Out of it,
 # into a directory of the host's: the directory's owner's, its link a link.
 # A link in the box that names a host path leads nowhere out of the box: a
-# copy onto it replaces it in the box, and one of it is a link. A box that
-# does not run is refused.
+# copy onto it replaces it in the box, and one of it is a link.
 t_cp() {
     local d=$T/cpsrc o=$T/cpout said
     mkdir -p "$d/tree/sub" "$o" && echo one > "$d/file" && chmod 640 "$d/file" && chown 1000:1000 "$d/file" &&
@@ -2593,11 +2809,70 @@ t_cp() {
         { echo "the copies are not in the box, in the place of its links"; return 1; }
     lb cp cpbox:/tmp/shadow "$o" >/dev/null || return 1
     [ -L "$o/shadow" ] && [ "$(readlink "$o/shadow")" = /etc ] || { echo "a link of the box's came out as what it names"; return 1; }
-    # a box that does not run
-    lb stop cpbox >/dev/null || return 1
-    said=$(lb cp "$d/file" cpbox:/tmp 2>&1) && { echo "a copy into a stopped box succeeded"; return 1; }
+}
+
+# lightbox cp (ROADMAP C.2) of a box that does not run, whose root is
+# mounted for the copy as start mounts it, in every mode of the suite. Into a
+# box that never ran: there when it starts, the box root's, and with -a its
+# owner's. Out of a stopped box: what it has, a link as a link. A link of the
+# box's that names a host path leads nowhere out of the box. A path in its
+# volume, or where init mounts a filesystem of its own, is refused, by its
+# name and through a link, with nothing made, in and out; a box of
+# --read-only takes no copy in, and gives one out. The copy holds the box's
+# lock, as start does, and the audit log has it.
+t_cp_stopped() {
+    local d=$T/cpstop o=$T/cpstopout v=$T/vol/cpstop said pw p
+    mkdir -p "$d" "$o" "$v" && echo one > "$d/file" && chmod 640 "$d/file" && chown 1000:1000 "$d/file" &&
+        echo host > "$T/victim2" || return 1
+    box cps --vol "$v:/data" && volume_for cps "$v" || return 1
+    lb cp "$d/file" cps:/ >/dev/null && lb cp -a "$d/file" cps:/named >/dev/null || return 1
+    lb logs --audit cps | python3 -I -c '
+import json, sys
+a, b = [json.loads(l) for l in sys.stdin][:2]
+assert a["event"] == "start" and a["via"] == "cp" and a["argv"] == ["cp", sys.argv[1], "cps:/"], a
+assert b["event"] == "end" and b["status"] == 0 and b["exec_id"] == a["exec_id"], b
+' "$d/file" || { echo "the audit log does not have the copy"; return 1; }
+    start cps || return 1
+    said=$(sh_in cps 'cat /file; stat -c "%a %u:%g" /file /named' | paste -sd' ')
+    echo "copied in while it had not run: $said"
+    [ "$said" = 'one 640 0:0 640 1000:1000' ] || { echo "not what was copied, or not its owners"; return 1; }
+    pw=$(sh_in cps 'cat /etc/passwd') &&
+        sh_in cps "ln -s '$T/victim2' /escape && ln -s '$T' /hostdir && ln -s /data /datalink && echo made > /made" ||
+        return 1
+    lb stop cps >/dev/null || return 1
+    lb cp cps:/made "$o" >/dev/null && lb cp cps:/etc/passwd "$o" >/dev/null && lb cp cps:/escape "$o" >/dev/null ||
+        return 1
+    [ "$(cat "$o/made")" = made ] && [ "$(cat "$o/passwd")" = "$pw" ] && [ -L "$o/escape" ] &&
+        [ "$(readlink "$o/escape")" = "$T/victim2" ] || { echo "what came out is not what the box has"; return 1; }
+    lb cp "$d/file" cps:/escape >/dev/null && lb cp "$d/file" cps:/hostdir >/dev/null || return 1
+    [ "$(cat "$T/victim2")" = host ] && [ ! -e "$T/file" ] || { echo "a copy into a stopped box wrote on the host"; return 1; }
+    for p in /data /data/new /datalink /tmp /run/x /proc; do
+        said=$(lb cp "$d/file" "cps:$p" 2>&1) && { echo "a copy to $p succeeded"; return 1; }
+        case $said in *"the box does not run, and cp would reach"*) ;; *) printf '%s\n' "$said"; return 1 ;; esac
+    done
+    for p in /data /datalink/x; do
+        said=$(lb cp "cps:$p" "$o/fromvol" 2>&1) && { echo "a copy out of $p succeeded"; return 1; }
+        printf '%s\n' "$said"
+        case $said in *"where its volume $v is mounted while it runs"*) ;; *) return 1 ;; esac
+    done
+    [ ! -e "$C/cps/rootfs/data/file" ] && [ ! -e "$C/cps/rootfs/data/new" ] && [ ! -e "$o/fromvol" ] ||
+        { echo "a refused copy made something"; return 1; }
+    # the box's lock: a copy waits for it, as a start does
+    flock -x "$C/cps" sleep 2 &
+    sleep 0.5
+    said=$(lb cp "$d/file" cps:/locked 2>&1) || { printf '%s\n' "$said"; return 1; }
+    wait
+    case $said in *"Waiting for another lightbox command to finish with container 'cps'"*) ;;
+        *) printf '%s\n' "$said"; echo "the copy did not wait for the box's lock"; return 1 ;; esac
+    start cps || return 1
+    [ "$(sh_in cps 'cat /locked /escape /hostdir' | paste -sd' ')" = 'one one one' ] ||
+        { echo "the copies are not in the box, in the place of its links"; return 1; }
+    lb stop cps >/dev/null || return 1
+    box cpro --read-only || return 1
+    said=$(lb cp "$d/file" cpro:/ 2>&1) && { echo "a copy into a box of --read-only succeeded"; return 1; }
     printf '%s\n' "$said"
-    case $said in *"this one is not running: cpbox"*) ;; *) return 1 ;; esac
+    case $said in *"the box's root is read-only (--read-only)"*) ;; *) return 1 ;; esac
+    lb cp cpro:/etc/passwd "$o/ro-passwd" >/dev/null && [ -s "$o/ro-passwd" ] || { echo "nothing came out of it"; return 1; }
 }
 
 # -p of a box (ROADMAP N.1): a port of the host's reaches the box's port
@@ -2885,6 +3160,12 @@ EOF
     [ "$first" = "printed by the hook
 complained by the hook" ] || return 1
     [ "$(stat -c %a "$C/logged/console.log")" = 600 ] || { echo "the log has mode $(stat -c %a "$C/logged/console.log")"; return 1; }
+    # each line stamped by the monitor, in UTC (ROADMAP M.3), and shown from a time on
+    lb logs logged --timestamps | sed 's/^/  /'
+    [ "$(lb logs logged --timestamps | grep -c '^[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]\{3\}Z \(printed\|complained\) by the hook$')" = 2 ] ||
+        { echo "the lines are not stamped"; return 1; }
+    [ "$(lb logs logged --since 1m)" = "$first" ] && [ -z "$(lb logs logged --since "$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)")" ] ||
+        { echo "--since does not show the lines from its time on"; return 1; }
 
     "$LB" logs logged -f > "$OUT/logged.followed" 2>&1 </dev/null &
     follower=$!
@@ -2901,31 +3182,187 @@ printed by the service" ] || { echo "logs -f showed:"; cat "$OUT/logged.followed
     [ "$(lb logs logged | grep -c 'printed by the hook')" = 2 ]
 }
 
+# A service that writes 1 GB leaves at most the box's log_size on disk
+# (ROADMAP M.3): console.log and console.log.1 together, each under half of
+# it, looked at while it writes and after; logs shows the newest lines, and
+# the file of the monitor's that console.log.1 is made from is gone.
+# A box's programs start with no signal ignored that lightbox's caller
+# ignored: an ignored signal outlives execve, and under a caller that ignores
+# SIGPIPE, as a CI runner may, `yes | head` in a box never ended, with a yes
+# that writes on to a pipe no one reads. SIGHUP and SIGPIPE, ignored by the
+# shell that starts the box and the one that runs exec, are seen as ignored
+# by neither the hook nor what exec runs.
+t_signals_start_default() {
+    local hook_ign exec_ign ign ended
+    box sigs || return 1
+    hook sigs <<'EOF'
+grep SigIgn /proc/self/status > /run/hook.sigign
+EOF
+    ( trap '' HUP PIPE; start sigs ) || return 1
+    hook_ign=$(sh_in sigs 'cat /run/hook.sigign') || return 1
+    exec_ign=$( trap '' HUP PIPE; lb exec sigs grep SigIgn /proc/self/status </dev/null ) || return 1
+    echo "the hook's $hook_ign; exec's $exec_ign"
+    for ign in "$hook_ign" "$exec_ign"; do
+        ign=${ign##*[[:space:]]}
+        [ -n "$ign" ] && [ $(( 0x$ign & 0x1001 )) -eq 0 ] ||
+            { echo "SIGHUP or SIGPIPE was ignored in the box"; return 1; }
+    done
+    ended=$( trap '' PIPE; sh_in sigs 'timeout 20 sh -c "yes | head -c 100000 > /dev/null; echo ended"' )
+    [ "$ended" = ended ] || { echo "yes | head did not end in the box: $ended"; return 1; }
+}
+
+t_log_is_capped() {
+    local most=0 shown=0 now i began
+    box capped --log-size 1M || return 1
+    hook capped <<'EOF'
+(yes 'a line of a service that writes and writes' | head -c 1000000000
+ echo; echo the last line) &
+EOF
+    start capped || return 1
+    began=$(date +%s.%N)
+    sizes() { cat "$C/capped/console.log" "$C/capped/console.log.1" 2>/dev/null | wc -c; }
+    # how far it got, and what held it back, where it did not finish
+    capped_state() {
+        local mon p
+        echo "after $(awk -v a="$began" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }') s: the first and the last line logs shows:"
+        lb logs --timestamps capped | sed -n '1p;$p' | cut -c1-80
+        echo "the box's cpu.stat: $(paste -sd' ' "$CG/capped/cpu.stat" 2>/dev/null)"
+        echo "the box's memory.current $(cat "$CG/capped/memory.current" 2>/dev/null), memory.events: $(paste -sd' ' "$CG/capped/memory.events" 2>/dev/null)"
+        mon=$(monitor_of capped)
+        echo "the monitor $mon: $(awk '{ print "state", $3, "utime", $14, "stime", $15 }' "/proc/$mon/stat"), wchan $(cat "/proc/$mon/wchan"), $(grep -E '^(rchar|wchar|syscr|syscw)' "/proc/$mon/io" | paste -sd' ')"
+        for p in $(cat "$CG/capped/cgroup.procs" 2>/dev/null); do
+            echo "  $p $(cat "/proc/$p/comm" 2>/dev/null): $(awk '{ print "state", $3, "utime", $14, "stime", $15 }' "/proc/$p/stat" 2>/dev/null), wchan $(cat "/proc/$p/wchan" 2>/dev/null)"
+        done
+    }
+    # logs, while the box writes and its log rotates many times a second,
+    # shows the log as it was asked for, and ends: never more than the cap
+    for i in $(seq 1 300); do
+        now=$(sizes)
+        [ "$now" -le "$most" ] || most=$now
+        lb logs capped > "$OUT/capped.logs" 2>/dev/null
+        now=$(wc -c < "$OUT/capped.logs")
+        [ "$now" -le "$shown" ] || shown=$now
+        tail -n 1 "$OUT/capped.logs" | grep -qx 'the last line' && break
+        sleep 0.2
+    done
+    lb logs capped | tail -n 1 | grep -qx 'the last line' ||
+        { capped_state; echo "the service did not write all of it within 60 s; logs showed at most $shown bytes"; return 1; }
+    echo "1 GB written in $(awk -v a="$began" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }') s, as seen by logs"
+    now=$(sizes)
+    [ "$now" -le "$most" ] || most=$now
+    ls -l "$C/capped"
+    echo "at most $most bytes on disk while it wrote 1 GB; $now at the end; logs showed at most $shown bytes"
+    [ "$shown" -le 1048576 ] || { echo "logs showed more than the log keeps"; return 1; }
+    [ "$most" -le 1048576 ] && [ "$(wc -c < "$C/capped/console.log")" -le 524288 ] &&
+        [ "$(wc -c < "$C/capped/console.log.1")" -le 524288 ] || { echo "more than its log_size of 1M"; return 1; }
+    [ ! -e "$C/capped/console.log.1.new" ] || { echo "the copy of the rotation is left"; return 1; }
+    [ "$(stat -c %a "$C/capped/console.log.1")" = 600 ] || { echo "console.log.1 has mode $(stat -c %a "$C/capped/console.log.1")"; return 1; }
+    # head -c cuts the line before the last in two
+    [ "$(lb logs capped | tail -n 3 | head -n 1)" = 'a line of a service that writes and writes' ] ||
+        { lb logs capped | tail -n 3; return 1; }
+    lb stop capped >/dev/null
+}
+
+# No process of a box has its log open but init, which writes it only where
+# its monitor is gone (ROADMAP M.3): the hook's services write into a pipe.
+t_box_holds_no_log() {
+    local pid p fd bad=0 seen=0
+    box nolog || return 1
+    hook nolog <<'EOF'
+sleep 1201 &
+(while :; do echo a service writes; sleep 1; done) &
+EOF
+    start nolog || return 1
+    pid=$(pid_of nolog)
+    sleep 1
+    for p in $(find "$CG/nolog" -name cgroup.procs -exec cat {} +); do
+        seen=$((seen + 1))
+        [ "$p" = "$pid" ] && continue
+        for fd in /proc/"$p"/fd/*; do
+            [ "$fd" -ef "$C/nolog/console.log" ] && { echo "process $p ($(cat "/proc/$p/comm")) has the log open as ${fd##*/}"; bad=1; }
+        done
+    done
+    echo "$seen processes in the box"
+    [ "$seen" -ge 3 ] || { echo "the box's services are not there"; bad=1; }
+    lb logs nolog | grep -q '^a service writes$' || { echo "what the service wrote is not in the log"; bad=1; }
+    lb stop nolog >/dev/null
+    return $bad
+}
+
+# With its monitor killed, the box goes on and writes its log as before
+# (ROADMAP M.3): init takes the pipe over, says so in the log, and what the
+# service writes after it is there; nothing waits, and stop stops it.
+t_log_goes_on_without_the_monitor() {
+    local mon said
+    box orphanlog || return 1
+    hook orphanlog <<'EOF'
+(i=0; while :; do echo "tick $i"; i=$((i + 1)); sleep 0.2; done) &
+EOF
+    start orphanlog || return 1
+    mon=$(monitor_of orphanlog)
+    [ "$(cat "/proc/$mon/comm")" = lightbox-mon ] || { echo "no monitor"; return 1; }
+    kill -KILL "$mon"
+    wait_until 5 gone "$mon" || { echo "the monitor did not end"; return 1; }
+    taken() { grep -q "lightbox: the container's monitor is gone; init writes its log from here on, without its cap" "$C/orphanlog/console.log"; }
+    wait_until 5 taken || { tail -n 5 "$C/orphanlog/console.log"; echo "init did not take the log over"; return 1; }
+    sleep 2
+    said=$(sed -n '/monitor is gone/,$p' "$C/orphanlog/console.log")
+    printf '%s\n' "$said" | head -n 4
+    [ "$(printf '%s\n' "$said" | grep -c ' tick [0-9]*$')" -ge 5 ] || { echo "the service's lines after it are not in the log"; return 1; }
+    [ "$(state_of orphanlog)" = running ] || { echo "state: $(state_of orphanlog)"; return 1; }
+    timeout 30 "$LB" stop orphanlog >"$OUT/orphanlog.stop" 2>&1 || { cat "$OUT/orphanlog.stop"; return 1; }
+    nothing_left orphanlog
+}
+
+# What the restart's start says goes into the box's log, stamped by the
+# monitor that runs it (ROADMAP M.3), and not to a file it holds open.
+t_restart_says_it_in_the_log() {
+    local pid
+    up rlog --restart always || return 1
+    pid=$(pid_of rlog)
+    kill -KILL "$pid"
+    wait_until 10 again rlog "$pid" || { echo "state: $(state_of rlog)"; return 1; }
+    settled rlog || return 1
+    lb logs rlog --timestamps | sed 's/^/  /'
+    lb logs rlog --timestamps | grep -q "^[0-9-]*T[0-9:.]*Z Container 'rlog' started (pid=" ||
+        { echo "the restart's start is not in the log, stamped"; return 1; }
+    lb stop rlog >/dev/null
+}
+
 # Nothing that was open in the command stays open in the container: init has
-# /dev/null, the log twice, its signalfd, and the record of how it ends, once.
-# The command here has a file on descriptor 9, and no standard streams of its
-# own the second time.
+# /dev/null, the pipe of the box's output twice, its signalfd, and once each
+# the record of how it ends, the log, the read end of that pipe and the pipe
+# that says the monitor is gone, which it writes the log with only then
+# (ROADMAP M.3). The command here has a file on descriptor 9, and no standard
+# streams of its own the second time.
 t_init_keeps_nothing_of_the_command() {
     box clean || return 1
     look() { # name
-        local pid fd n to log record records=0 bad=0
+        local pid fd n to log record out records=0 logs=0 outs=0 others=0 bad=0
         pid=$(pid_of "$1") || return 1
         log=$C/$1/console.log
         record=$RUN/$1/exit
+        out=$(readlink "/proc/$pid/fd/1")
+        case $out in 'pipe:['*) ;; *) echo "  init's output is $out, not a pipe"; bad=1 ;; esac
         for fd in "/proc/$pid/fd"/*; do
             n=${fd##*/}
             to=$(readlink "$fd")
             echo "  init $pid, descriptor $n: $to"
             # the same file, however its path is spelled
             if [ "$n" = 0 ] && [ "$fd" -ef /dev/null ]; then continue; fi
-            if { [ "$n" = 1 ] || [ "$n" = 2 ]; } && [ "$fd" -ef "$log" ]; then continue; fi
+            if { [ "$n" = 1 ] || [ "$n" = 2 ]; } && [ "$to" = "$out" ]; then continue; fi
             if [ "$n" -gt 2 ] && [ "$to" = 'anon_inode:[signalfd]' ]; then continue; fi
             if [ "$n" -gt 2 ] && [ "$fd" -ef "$record" ]; then records=$((records + 1)); continue; fi
+            if [ "$n" -gt 2 ] && [ "$fd" -ef "$log" ]; then logs=$((logs + 1)); continue; fi
+            if [ "$n" -gt 2 ] && [ "$to" = "$out" ]; then outs=$((outs + 1)); continue; fi
+            case $to in 'pipe:['*) others=$((others + 1)); continue ;; esac
             echo "  init should not have that"
             bad=1
         done
         [ -e "/proc/$pid/fd/0" ] && [ -e "/proc/$pid/fd/1" ] && [ -e "/proc/$pid/fd/2" ] || { echo "  init lacks a standard stream"; bad=1; }
         [ "$records" = 1 ] || { echo "  init has the record of how it ends open $records times, not once"; bad=1; }
+        [ "$logs" = 1 ] && [ "$outs" = 1 ] && [ "$others" = 1 ] ||
+            { echo "  init has the log $logs times, its output's read end $outs, another pipe $others: not once each"; bad=1; }
         return $bad
     }
     : > "$T/open-in-the-command"
@@ -3619,6 +4056,65 @@ t_linked_containers() {
     lb stop linked >/dev/null && nothing_left linked
 }
 
+# ROADMAP N.4: no box takes at the bridge what is another's. A box's eth0
+# has lightbox's MAC address, 02:6c and its IPv4 address, and the bridge the
+# gateway's; the box's port has it as a static and sticky entry, learns
+# nothing, floods it nothing, and is locked where the kernel has that; the
+# host's neighbour of its address is permanent; in the box the gateway's
+# and its link's are permanent, and IPv4 redirects are refused. Two linked
+# boxes still reach each other, and a box the bridge, through locked ports;
+# after a stop the host has no neighbour at the box's MAC address.
+t_box_pinned() {
+    need_nc || return 77
+    command -v bridge >/dev/null 2>&1 || { echo "no bridge of iproute2 to look with"; return 77; }
+    brnf 1 || { echo "br_netfilter is not loaded, and a container with a link does not start without it"; return 77; }
+    local a b c port mac said arp
+    box pinb && box pina --link pinb && box pinc || return 1
+    start pinb && start pina && start pinc || return 1
+    a=$(addr_of pina) b=$(addr_of pinb) c=$(addr_of pinc)
+    port=$(port_of pina) mac=$(mac_of "$a")
+    said=$(ip -o link show dev "$BR")
+    printf '%s\n' "$said" | grep -q " link/ether $(mac_of "$GW") " || { echo "the bridge: $said"; return 1; }
+    said=$(bridge -d link show dev "$port" | tr -s ' \n' ' ')
+    echo "the port: $(printf '%s\n' "$said" | grep -o 'learning [a-z]*\|flood [a-z]*\|isolated [a-z]*\|locked [a-z]*' | paste -sd' ')"
+    for want in 'learning off' 'flood off'; do
+        case $said in *" $want "*) ;; *) echo "the port is not $want"; return 1 ;; esac
+    done
+    case $said in *' locked on '*|*' locked off '*) ;; *) echo "this kernel or bridge tool does not show locked ports" ;; esac
+    case $said in *' locked off '*) echo "the port is not locked"; return 1 ;; esac
+    said=$(bridge fdb show dev "$port" | grep -v ' self \|permanent' | tr -s ' ')
+    echo "its entries: $said"
+    # the box's alone, in whatever order this bridge tool says its flags: one
+    # without a VLAN, and where the kernel has VLANs on a bridge one for each
+    # of the port's too, as it adds an entry given with none for each
+    [ "$(printf '%s\n' "$said" | grep -vc ' vlan ')" = 1 ] || { echo "the port has not one entry without a VLAN"; return 1; }
+    while IFS= read -r entry; do
+        for want in "$mac " ' sticky ' ' static ' " master $BR "; do
+            case " $entry " in *"$want"*) ;; *) echo "the port's entry is not '$want': $entry"; return 1 ;; esac
+        done
+    done <<ENTRIES
+$said
+ENTRIES
+    said=$(ip neigh show dev "$BR" | grep "^$a ")
+    echo "the host: $said"
+    printf '%s\n' "$said" | grep -q "^$a lladdr $mac PERMANENT" || { echo "the host's neighbour of $a is not permanent"; return 1; }
+    sh_in pina "$KIT ip link show dev eth0" | grep -q " link/ether $mac " || { echo "eth0 of pina has not $mac"; return 1; }
+    arp=$(sh_in pina 'cat /proc/net/arp')
+    printf '%s\n' "$arp"
+    # 0x6: complete and permanent
+    [ "$(printf '%s\n' "$arp" | awk -v ip="$GW" '$1 == ip { print $3, $4 }')" = "0x6 $(mac_of "$GW")" ] &&
+        [ "$(printf '%s\n' "$arp" | awk -v ip="$b" '$1 == ip { print $3, $4 }')" = "0x6 $(mac_of "$b")" ] ||
+        { echo "pina has not the gateway and its link as permanent neighbours"; return 1; }
+    ! sh_in pinc 'cat /proc/net/arp' | awk '{ print $1 }' | grep -qx "$a" || { echo "pinc has pina, which it is not linked to"; return 1; }
+    said=$(sh_in pina 'cat /proc/sys/net/ipv4/conf/all/accept_redirects /proc/sys/net/ipv4/conf/eth0/accept_redirects' | paste -sd' ')
+    [ "$said" = "0 0" ] || { echo "pina takes IPv4 redirects: $said"; return 1; }
+    reaches pina "$b" && reaches pinb "$a" && reaches pinc "$GW" || { echo "a pinned box does not reach its link or the gateway"; return 1; }
+    ! reaches pinc "$a" || { echo "pinc reached pina, which it is not linked to"; return 1; }
+    lb stop pina >/dev/null && nothing_left pina || return 1
+    [ -z "$(ip neigh show dev "$BR" | grep "^$a ")" ] || { echo "the host keeps a neighbour of $a"; return 1; }
+    [ -n "$c" ]
+}
+
 # A start puts in a container's link rules, and with them the rules of
 # --net outside, the default, with one process, iptables-restore.
 t_link_rules_in_one_process() {
@@ -4111,9 +4607,10 @@ no-busybox' ] || { echo "in the import: $said"; return 1; }
     sh_in imp2 "grep -q '^$ip	imp2\$' /etc/hosts && ! grep -q '	imp\$' /etc/hosts" || { echo "its hosts file is not its own: $(sh_in imp2 'cat /etc/hosts' | paste -sd'|')"; return 1; }
     lb stop imp2 >/dev/null || return 1
 
-    # its layers compressed: the same container, on the same snapshot
+    # its layers compressed: the same container, on the same snapshot, with
+    # no gzip of the host's to run
     cp -r "$T/imp-image" "$T/imp-gz" && python3 -I "$HERE/image_edit.py" "$T/imp-gz" gzip || return 1
-    imported "$T/imp-gz" imp3 && [ "$(base_of imp3)" = "$(base_of imp)" ] && start imp3 || return 1
+    without_gzip imported "$T/imp-gz" imp3 && [ "$(base_of imp3)" = "$(base_of imp)" ] && start imp3 || return 1
     [ "$(shown_in imp3)" = "$first" ] || { echo "the image with its layers compressed is another tree"; return 1; }
     lb stop imp3 >/dev/null || return 1
     # and one that is not what it is named by makes nothing
@@ -4709,6 +5206,240 @@ t_nft_net_proxy() {
 }
 with_alt_start() { LIGHTBOX_CONFIG="$ALT_CONF" start "$1"; }
 
+# The stand-in for the internet over IPv6 too (ROADMAP N.3): $OUTSIDE6 on
+# its side of the pair, the host's default IPv6 route through it, and the
+# listeners of port 7 on IPv6 there and on the host. Made once, for the
+# cases of --ipv6; the stand-in knows no way to a subnet6, so an answer
+# from it shows that what a box sent was masqueraded.
+OUTSIDE6=2001:db8::1
+outside6() {
+    [ -e "$T/have_outside6" ] && return 0
+    local outside
+    outside=$(cat "$T/outside")
+    ip addr add 2001:db8::2/64 dev "$WAN" nodad &&
+    nsenter -t "$outside" -n ip addr add "$OUTSIDE6/64" dev lbt-out nodad &&
+    ip -6 route add default via "$OUTSIDE6" dev "$WAN" || return 1
+    (tcp_listener :: "$ECHO_PORT" here >/dev/null) && (tcp_listener :: "$ECHO_PORT" here "$outside" >/dev/null) || return 1
+    : > "$T/have_outside6"
+}
+
+# IPv6 for a box of --ipv6 (ROADMAP N.3), with firewall_backend = nftables.
+# setup with ipv6 = true refuses while IPv6 forwarding is off, which
+# lightbox does not turn on, and makes nothing of IPv6; with it on the
+# bridge is the gateway of subnet6, takes no router advertisement, and the
+# table ip6 lightbox is there, the same after a second setup. A box of
+# --net nat and --ipv6 has the address that ends as its IPv4 one does and
+# the route through the bridge, and reaches the host and the stand-in over
+# IPv6, masqueraded; one of --net outside reaches the stand-in, is refused
+# at once the host and the ranges that are no one's on the internet, and
+# is in the set outside of ip6 lightbox until it stops. A box without
+# --ipv6 beside them has no IPv6 at all. With ipv6 = false again, setup
+# takes the table away, the bridge has no IPv6, and a box of --ipv6 is
+# refused at start, saying why.
+t_nft_ipv6() {
+    nft_ok || return 77
+    need_nc || return 77
+    need_listeners || return 77
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    outside6 || { echo "the stand-in for the internet cannot be given IPv6"; return 1; }
+    local sub6=fd3a:91c2:7e05::/64 gw6=fd3a:91c2:7e05::1 said six before n a
+    alt_conf nft6 'firewall_backend = nftables' 'ipv6 = true' "subnet6 = $sub6" || return 1
+    iptables -P FORWARD ACCEPT || return 1
+    echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
+    said=$(alt_lb setup 2>&1) && { echo "setup took ipv6 = true with IPv6 forwarding off"; return 1; }
+    printf '%s\n' "$said" | head -n 1
+    case $said in *'IPv6 forwarding is off, and lightbox does not turn it on'*) ;; *) printf '%s\n' "$said"; return 1 ;; esac
+    ! nft list table ip6 lightbox >/dev/null 2>&1 || { echo "the setup it refused made the table ip6 lightbox"; return 1; }
+    echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+    alt_lb setup >"$OUT/nft6.setup" 2>&1 || { cat "$OUT/nft6.setup"; return 1; }
+    nft list table ip6 lightbox >/dev/null || { echo "no table ip6 lightbox"; return 1; }
+    said=$(ip -o -6 addr show dev "$BR" scope global | awk '{ print $4 }')
+    echo "the bridge: $said; accept_ra $(cat "/proc/sys/net/ipv6/conf/$BR/accept_ra")"
+    [ "$said" = "$gw6/64" ] && [ "$(cat "/proc/sys/net/ipv6/conf/$BR/accept_ra")" = 0 ] ||
+        { echo "the bridge is not the gateway of subnet6 as setup makes it"; return 1; }
+    before=$(nft list table ip6 lightbox)
+    alt_lb setup >/dev/null 2>&1 && [ "$(nft list table ip6 lightbox)" = "$before" ] &&
+        [ "$(ip -o -6 addr show dev "$BR" scope global | awk '{ print $4 }')" = "$gw6/64" ] ||
+        { echo "a second setup changed what the first made"; return 1; }
+    LIGHTBOX_CONFIG="$ALT_CONF" box n6nat --net nat --ipv6 && LIGHTBOX_CONFIG="$ALT_CONF" box n6out --ipv6 &&
+        LIGHTBOX_CONFIG="$ALT_CONF" box n6four || return 1
+    for n in n6nat n6out n6four; do with_alt_start "$n" >/dev/null || return 1; done
+    for n in n6nat n6out; do
+        six=$(alt_lb inspect "$n" | sed -n 's/^ip6: //p')
+        said=$(sh_in "$n" "$KIT ip -o -6 addr show dev eth0 scope global; $KIT ip -6 route show default" 2>&1)
+        printf '%s, %s: %s\n' "$n" "$six" "$(printf '%s\n' "$said" | paste -sd'|' -)"
+        printf '%s\n' "$said" | grep -q "inet6 $six/64 " && printf '%s\n' "$said" | grep -q "^default via $gw6 dev eth0" ||
+            { echo "$n has not its IPv6 address and route"; return 1; }
+    done
+    said=$(sh_in n6four 'cat /proc/net/if_inet6' 2>&1)
+    [ -z "$said" ] || { echo "the box without --ipv6 has IPv6: $said"; return 1; }
+    answered n6nat "$OUTSIDE6" && answered n6nat "$gw6" ||
+        { echo "the box of --net nat and --ipv6 does not reach the stand-in and the host over IPv6"; return 1; }
+    answered n6out "$OUTSIDE6" || { echo "the box of --net outside and --ipv6 does not reach the stand-in"; return 1; }
+    # the host; a unique local address, 6to4 and NAT64, each beyond the host
+    for a in "$gw6" fd99::1 2002:c000:201::1 64:ff9b::c000:201; do
+        rejected n6out "$a" || { echo "$a was not refused at once"; return 1; }
+    done
+    six=$(alt_lb inspect n6out | sed -n 's/^ip6: //p')
+    nft list set ip6 lightbox outside | grep -qw "$six" || { echo "the set outside of ip6 lightbox has not $six"; return 1; }
+    alt_lb stop n6out >/dev/null && nothing_left n6out || return 1
+    ! nft list set ip6 lightbox outside | grep -qw "$six" || { echo "the set outside of ip6 lightbox keeps $six"; return 1; }
+    alt_lb stop n6nat >/dev/null && alt_lb stop n6four >/dev/null || return 1
+    alt_conf nft6off 'firewall_backend = nftables' || return 1
+    alt_lb setup >"$OUT/nft6off.setup" 2>&1 || { cat "$OUT/nft6off.setup"; return 1; }
+    ! nft list table ip6 lightbox >/dev/null 2>&1 || { echo "setup with ipv6 = false left the table ip6 lightbox"; return 1; }
+    [ "$(cat "/proc/sys/net/ipv6/conf/$BR/disable_ipv6")" = 1 ] && [ -z "$(ip -o -6 addr show dev "$BR")" ] ||
+        { echo "the bridge has IPv6 with ipv6 = false: $(ip -o -6 addr show dev "$BR")"; return 1; }
+    said=$(with_alt_start n6nat 2>&1) && { echo "a box of --ipv6 started with ipv6 = false"; return 1; }
+    printf '%s\n' "$said" | head -n 1
+    case $said in *"'n6nat' has --ipv6, and IPv6 cannot be given it here: lightbox.conf has ipv6 = false"*) ;;
+        *) printf '%s\n' "$said"; return 1 ;; esac
+}
+
+# A box that sends another one it has no link to what it sends through the
+# gateway, as one of --privileged can with a route of its own: the host
+# routes it back into the bridge, and the bridge drops it in its output,
+# as from an address of a box's that is not the gateway's (ROADMAP N.3);
+# its forward chain sees only what one port switches to another. Counted by
+# chains of the suite's own after lightbox's: the host forwards it, and the
+# bridge sends none of it on.
+t_nft_routed_back() {
+    nft_setup nftback || return $?
+    local a b forwarded sent
+    PLAIN=1 box rbpriv --net nat --privileged && box rbother --net nat || return 1
+    with_alt_start rbpriv >/dev/null && with_alt_start rbother >/dev/null || return 1
+    a=$(addr_of rbpriv) b=$(addr_of rbother)
+    printf '%s\n' 'table inet lbt-count {' '  chain f {' '    type filter hook forward priority 100; policy accept;' \
+        "    ip saddr $a ip daddr $b counter" '  }' '}' 'table bridge lbt-count {' '  chain o {' \
+        '    type filter hook output priority 100; policy accept;' "    ip saddr $a ip daddr $b counter" '  }' '}' |
+        nft -f - || return 1
+    sh_in rbpriv "$KIT ip route add $b/32 via $GW dev eth0 && $KIT ping -c 2 -W 1 $b" 2>&1 | tail -n 2
+    forwarded=$(nft list chain inet lbt-count f | sed -n 's/.* packets \([0-9]*\) .*/\1/p')
+    sent=$(nft list chain bridge lbt-count o | sed -n 's/.* packets \([0-9]*\) .*/\1/p')
+    nft delete table inet lbt-count; nft delete table bridge lbt-count
+    echo "from $a to $b: forwarded by the host ${forwarded:-?}, sent on by the bridge ${sent:-?}"
+    [ "${forwarded:-0}" -gt 0 ] || { echo "the host did not route it back: nothing to see"; return 1; }
+    [ "$sent" = 0 ]
+}
+
+# IPv6 for a box of --ipv6 (ROADMAP N.3), with firewall_backend = iptables,
+# the suite's own: setup with ipv6 = true refuses while bridged IPv6 does not
+# pass through ip6tables, and makes nothing of IPv6; then ip6tables has
+# lightbox's chains and the jumps to them, the same after a second setup. A
+# box of --net nat and one of --net outside reach the stand-in over IPv6,
+# masqueraded; the second is refused at once the host and the ranges that
+# are no one's on the internet, has a chain of ip6tables and an ip6 line in
+# its record, and neither after its stop. Two boxes of --ipv6 that are
+# linked reach each other over IPv6, and a third without a link reaches
+# neither, nor they it; where bridged IPv6 does not pass through ip6tables,
+# a box with a link is refused, and one of --ipv6 without. With ipv6 =
+# false again setup takes the chains of ip6tables away, and the bridge has
+# no IPv6.
+t_ipv6() {
+    need_nc || return 77
+    need_listeners || return 77
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    command -v ip6tables >/dev/null 2>&1 || { echo "ip6tables is not installed"; return 77; }
+    [ -w "$BRNF6" ] || { echo "br_netfilter is not loaded, and under iptables a box of --ipv6 does not start without it"; return 77; }
+    outside6 || { echo "the stand-in for the internet cannot be given IPv6"; return 1; }
+    local sub6=fd3a:91c2:7e05::/64 gw6=fd3a:91c2:7e05::1 said six before n a b c
+    xt6() { ip6tables-save | grep -v '^#' | sed 's/\[[0-9]*:[0-9]*\]//'; }
+    six_of() { alt_lb inspect "$1" | sed -n 's/^ip6: //p'; }
+    alt_conf ip6 'ipv6 = true' "subnet6 = $sub6" || return 1
+    echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+    echo 0 > "$BRNF6"
+    said=$(alt_lb setup 2>&1) && { echo "setup took ipv6 = true with bridged IPv6 not through ip6tables"; return 1; }
+    printf '%s\n' "$said" | head -n 1
+    case $said in *'switches over IPv6 does not pass through ip6tables'*) ;; *) printf '%s\n' "$said"; return 1 ;; esac
+    ! xt6 | grep -q LIGHTBOX || { echo "the setup it refused made chains of ip6tables"; return 1; }
+    echo 1 > "$BRNF6"
+    alt_lb setup >"$OUT/ip6.setup" 2>&1 || { cat "$OUT/ip6.setup"; return 1; }
+    ip6tables -C FORWARD -j LIGHTBOX-USER && ip6tables -C FORWARD -j LIGHTBOX-FORWARD &&
+        ip6tables -C INPUT -j LIGHTBOX-INPUT && ip6tables -t nat -C POSTROUTING -j LIGHTBOX-POSTROUTING ||
+        { echo "the jumps to lightbox's chains of ip6tables are not there"; return 1; }
+    said=$(ip -o -6 addr show dev "$BR" scope global | awk '{ print $4 }')
+    echo "the bridge: $said"
+    [ "$said" = "$gw6/64" ] || { echo "the bridge is not the gateway of subnet6"; return 1; }
+    before=$(xt6)
+    alt_lb setup >/dev/null 2>&1 && [ "$(xt6)" = "$before" ] || { echo "a second setup changed what the first made"; return 1; }
+    LIGHTBOX_CONFIG="$ALT_CONF" box n6nat --net nat --ipv6 && LIGHTBOX_CONFIG="$ALT_CONF" box n6out --ipv6 || return 1
+    for n in n6nat n6out; do with_alt_start "$n" >/dev/null || return 1; done
+    # the host's neighbour of its IPv6 address, permanent, as of its IPv4 one (ROADMAP N.4)
+    ip -6 neigh show dev "$BR" | grep -q "^$(six_of n6nat) lladdr $(mac_of "$(addr_of n6nat)") PERMANENT" ||
+        { echo "the host's neighbour of n6nat's IPv6 address is not permanent: $(ip -6 neigh show dev "$BR" | paste -sd'|')"; return 1; }
+    answered n6nat "$OUTSIDE6" && answered n6nat "$gw6" ||
+        { echo "the box of --net nat and --ipv6 does not reach the stand-in and the host over IPv6"; return 1; }
+    answered n6out "$OUTSIDE6" || { echo "the box of --net outside and --ipv6 does not reach the stand-in"; return 1; }
+    # the host; a unique local address, 6to4 and NAT64, each beyond the host
+    for a in "$gw6" fd99::1 2002:c000:201::1 64:ff9b::c000:201; do
+        rejected n6out "$a" || { echo "$a was not refused at once"; return 1; }
+    done
+    six=$(six_of n6out)
+    echo "the record of n6out: $(paste -sd'|' "$RUN/n6out/egress")"
+    [ "$(sed -n 2p "$RUN/n6out/egress")" = "ip6 $six" ] && ip6tables -S LIGHTBOX-EGRESS | grep -q -- "-s $six/128 -j LO-" ||
+        { echo "no ip6 line in the record, or no jump of ip6tables for $six"; return 1; }
+    alt_lb stop n6out >/dev/null && nothing_left n6out || return 1
+    ! ip6tables -S LIGHTBOX-EGRESS | grep -q -- "-s $six/128" || { echo "LIGHTBOX-EGRESS of ip6tables keeps $six"; return 1; }
+    # links, over IPv6 as over IPv4
+    LIGHTBOX_CONFIG="$ALT_CONF" box l6a --net nat --ipv6 --link l6b && LIGHTBOX_CONFIG="$ALT_CONF" box l6b --net nat --ipv6 &&
+        LIGHTBOX_CONFIG="$ALT_CONF" box l6c --net nat --ipv6 || return 1
+    for n in l6b l6a l6c; do with_alt_start "$n" >/dev/null || return 1; done
+    a=$(six_of l6a) b=$(six_of l6b) c=$(six_of l6c)
+    reaches l6a "$b" && reaches l6b "$a" || { echo "linked boxes do not reach each other over IPv6"; return 1; }
+    ! reaches l6c "$a" && ! reaches l6c "$b" || { echo "a box without a link reached a linked one over IPv6"; return 1; }
+    ! reaches l6a "$c" || { echo "a linked box reached one it has no link to over IPv6"; return 1; }
+    alt_lb stop l6a >/dev/null && nothing_left l6a || return 1
+    # where bridged IPv6 does not pass through ip6tables: a box with a link,
+    # one without --ipv6 too, and a box of --ipv6 without one
+    echo 0 > "$BRNF6"
+    LIGHTBOX_CONFIG="$ALT_CONF" box l6d --net nat --link l6b || return 1
+    said=$(with_alt_start l6d 2>&1) && { echo "a box with a link started with bridged IPv6 not through ip6tables"; return 1; }
+    printf '%s\n' "$said" | head -n 1
+    case $said in *"'l6d' has links, and ipv6 = true in lightbox.conf"*'bridge-nf-call-ip6tables=1'*) ;;
+        *) printf '%s\n' "$said"; return 1 ;; esac
+    said=$(with_alt_start n6out 2>&1) && { echo "a box of --ipv6 started with bridged IPv6 not through ip6tables"; return 1; }
+    printf '%s\n' "$said" | head -n 1
+    case $said in *"'n6out' has --ipv6, and IPv6 cannot be given it here: firewall_backend = iptables"*) ;;
+        *) printf '%s\n' "$said"; return 1 ;; esac
+    nothing_left l6d && nothing_left n6out || return 1
+    echo 1 > "$BRNF6"
+    for n in n6nat l6b l6c; do alt_lb stop "$n" >/dev/null || return 1; done
+    alt_conf ip6off || return 1
+    alt_lb setup >"$OUT/ip6off.setup" 2>&1 || { cat "$OUT/ip6off.setup"; return 1; }
+    ! xt6 | grep -q 'LIGHTBOX-\(FORWARD\|INPUT\|LINKS\|EGRESS\|OUTSIDE\|POSTROUTING\)' ||
+        { echo "setup with ipv6 = false left lightbox's chains of ip6tables:"; xt6 | grep LIGHTBOX; return 1; }
+    [ "$(cat "/proc/sys/net/ipv6/conf/$BR/disable_ipv6")" = 1 ] && [ -z "$(ip -o -6 addr show dev "$BR")" ] ||
+        { echo "the bridge has IPv6 with ipv6 = false: $(ip -o -6 addr show dev "$BR")"; return 1; }
+}
+
+# Under iptables, what a box sends another one it has no link to through
+# the gateway, over IPv6, as one of --privileged can with a route of its
+# own (ROADMAP N.3): the host routes it back into the bridge, and
+# LIGHTBOX-FORWARD of ip6tables drops it, as what goes in by the bridge and
+# out by it that no link accepts. Counted by rules of the suite's own: the
+# host forwards it, and none of it goes out.
+t_ipv6_routed_back() {
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    command -v ip6tables >/dev/null 2>&1 || { echo "ip6tables is not installed"; return 77; }
+    [ -w "$BRNF6" ] || { echo "br_netfilter is not loaded, and under iptables a box of --ipv6 does not start without it"; return 77; }
+    local gw6=fd3a:91c2:7e05::1 a b forwarded sent
+    alt_conf ip6back 'ipv6 = true' 'subnet6 = fd3a:91c2:7e05::/64' || return 1
+    echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+    alt_lb setup >"$OUT/ip6back.setup" 2>&1 || { cat "$OUT/ip6back.setup"; return 1; }
+    LIGHTBOX_CONFIG="$ALT_CONF" PLAIN=1 box rbpriv --net nat --ipv6 --privileged &&
+        LIGHTBOX_CONFIG="$ALT_CONF" box rbother --net nat --ipv6 || return 1
+    with_alt_start rbpriv >/dev/null && with_alt_start rbother >/dev/null || return 1
+    a=$(alt_lb inspect rbpriv | sed -n 's/^ip6: //p') b=$(alt_lb inspect rbother | sed -n 's/^ip6: //p')
+    ip6tables -I FORWARD 1 -s "$a" -d "$b" && ip6tables -t mangle -I POSTROUTING 1 -s "$a" -d "$b" || return 1
+    sh_in rbpriv "$KIT ip -6 route add $b/128 via $gw6 dev eth0 && $KIT nc -w 2 $b 9 </dev/null" 2>&1 | tail -n 2
+    forwarded=$(ip6tables -v -x -n -L FORWARD 1 | awk '{ print $1 }')
+    sent=$(ip6tables -t mangle -v -x -n -L POSTROUTING 1 | awk '{ print $1 }')
+    ip6tables -D FORWARD -s "$a" -d "$b"; ip6tables -t mangle -D POSTROUTING -s "$a" -d "$b"
+    echo "from $a to $b: forwarded by the host ${forwarded:-?}, sent on ${sent:-?}"
+    [ "${forwarded:-0}" -gt 0 ] || { echo "the host did not route it back: nothing to see"; return 1; }
+    [ "$sent" = 0 ]
+}
+
 # Can this host have lightbox's tables: nft, and nf_tables with the bridge
 # family and its meta match, in this network namespace?
 nft_ok() {
@@ -5059,10 +5790,19 @@ teardown() {
     [ -s "$T/firewall" ] && iptables-restore < "$T/firewall"
     # what a case of firewall_backend = nftables made, and the forwarding
     # setup turned on, which a case may have turned off
-    for p in "ip lightbox" "bridge lightbox" "ip lbt-mine"; do
+    for p in "ip lightbox" "ip6 lightbox" "bridge lightbox" "ip lbt-mine" "inet lbt-count" "bridge lbt-count"; do
         nft list table $p >/dev/null 2>&1 && nft delete table $p
     done
     echo 1 > /proc/sys/net/ipv4/ip_forward
+    # and what a case of --ipv6 turned on, as setup with ipv6 = false leaves it
+    echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
+    echo 1 > "/proc/sys/net/ipv6/conf/$BR/disable_ipv6"
+    # and its chains of ip6tables under iptables: this namespace has no
+    # other rules of IPv6
+    if ip6tables-save 2>/dev/null | grep -q LIGHTBOX; then
+        for p in filter nat; do ip6tables -t "$p" -F; ip6tables -t "$p" -X; done
+    fi
+    [ -w "$BRNF6" ] && echo 1 > "$BRNF6"
     nsenter -t "$(cat "$T/outside")" -n ip route del "$SUBNET"
     [ -w "$BRNF" ] && echo 1 > "$BRNF"
     find "$C" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
@@ -5209,6 +5949,11 @@ if [ "$MODE" = inside ]; then
     check "a container's monitor clears away what it leaves within a second, with no command run" t_monitor_clears_away
     check "a container's monitor is in a cgroup of lightbox's, and outlives the cgroup of what ran start" t_monitor_outlives_its_caller
     check 'a --ttl that init does not keep, as it was stopped, is kept by its monitor from the host' t_monitor_keeps_the_ttl
+    check 'a box of --restart always is started again by its monitor, and a stop ends the wait' t_restart_always
+    check 'a box of --restart on-failure:1 is not started again after an exit of 0, nor past its tries' t_restart_on_failure
+    check 'a box of --restart on-failure:2 whose hook fails is started again twice, and then stays failed' t_restart_on_failure_gives_up
+    check 'a start of a box whose monitor waits to start it ends the wait, and starts it once' t_restart_wait_taken_over
+    check 'boot starts the boxes of --restart always that ran and no stop stopped' t_boot
     check 'a container stopped from inside is exited, and cleared away by the next command' t_stopped_from_inside_is_exited
     check 'after a reboot containers are stopped, and start'              t_after_a_reboot
     check 'a container started before the upgrade is seen, and stopped'   t_container_started_before_the_upgrade
@@ -5261,6 +6006,7 @@ if [ "$MODE" = inside ]; then
     check "a device that only its group may open: its group is in a box's gid map, held by root and by another user" t_device_group
     check '--gpu on a host without a GPU: the start says so, and leaves nothing' t_gpu_none
     check 'cp copies into a running box and out of it, through the box'"'"'s own root' t_cp
+    check 'cp copies into a box that does not run and out of it, through its root mounted as start mounts it' t_cp_stopped
     check 'a port the box publishes reaches its loopback through a relay of nobody'"'"'s, where it was told to' t_publish
 
     check 'the init hook runs with /tmp and /run mounted'                 t_hook_runs
@@ -5282,6 +6028,11 @@ if [ "$MODE" = inside ]; then
     check 'SIGINT to the starter'"'"'s process group spares the container'    t_sigint_spares_the_container
     check 'the container'"'"'s output is in its log, which logs shows and follows' t_logs
     check 'init keeps nothing that was open in the command'               t_init_keeps_nothing_of_the_command
+    check "a box's programs start with no signal ignored that lightbox's caller ignored" t_signals_start_default
+    check 'a service that writes 1 GB leaves at most its log_size on disk, and logs shows its last lines' t_log_is_capped
+    check 'no process of a box has its log open but init'                 t_box_holds_no_log
+    check 'with its monitor killed, a box goes on writing its log, and init says so in it' t_log_goes_on_without_the_monitor
+    check 'what the start of a restart says is in the box'"'"'s log, stamped' t_restart_says_it_in_the_log
     check 'stop lets a service handle SIGTERM, and waits for it'          t_stop_is_graceful
     check 'stop -t kills a service that will not end, when the time is over' t_stop_kills_after_the_limit
     check 'stop of an idle container does not wait a fixed time'          t_stop_of_an_idle_container_is_quick
@@ -5311,6 +6062,7 @@ if [ "$MODE" = inside ]; then
     check 'containers cannot reach each other without br_netfilter'      t_isolated_when_not_filtered
     check 'a container with a link is refused where nothing filters bridged traffic' t_link_needs_filtering
     check 'linked containers reach each other, and a third reaches neither' t_linked_containers
+    check 'a box is pinned to its port and its addresses, the host'"'"'s and its own neighbours to theirs' t_box_pinned
     check 'a link to a container created later applies'                  t_link_to_later_container
     check 'a start puts in its link rules with one process'               t_link_rules_in_one_process
     check 'rm of a dead container leaves no firewall rule'                t_rm_leaves_no_rule
@@ -5325,6 +6077,10 @@ if [ "$MODE" = inside ]; then
     check 'nftables: linked containers reach each other without br_netfilter, a third neither' t_nft_links_without_brnf
     check 'nftables: a container of --net outside reaches the outside and its name server, and nothing else' t_nft_net_outside
     check 'nftables: a container of --net proxy reaches its proxy and nothing else' t_nft_net_proxy
+    check 'iptables: a box of --ipv6 has IPv6 under the rules of its --net and its links, and others none' t_ipv6
+    check 'iptables: what the host routes back into the bridge from a box'"'"'s IPv6 address is dropped' t_ipv6_routed_back
+    check 'nftables: a box of --ipv6 has IPv6 under the rules of its --net, and others none' t_nft_ipv6
+    check 'nftables: what the host routes back into the bridge from a box'"'"'s address is dropped' t_nft_routed_back
     check 'nftables: a start puts in its links with one process'          t_nft_one_process
     check 'nftables: rm of a dead container takes its links out of the set' t_nft_rm_leaves_nothing
     check 'nftables: setup does not turn forwarding on, as Docker does not' t_nft_forwarding

@@ -1,0 +1,15 @@
+#!/bin/sh
+# lightbox boot (ROADMAP M.2): the containers of --restart always that ran
+# and that no stop stopped, started once when runit starts this service; the
+# service then waits, as runit would run again a run script that ends. The
+# package installs it and does not enable it: a container that starts at
+# boot is the administrator's to ask for, with
+#
+#   sudo ln -s /etc/sv/lightbox /var/service/
+#
+# start makes lightbox's host network itself. What boot says goes to the
+# service's log, where one is set up.
+exec 2>&1
+lightbox boot
+command -v pause >/dev/null 2>&1 && exec pause
+exec sleep infinity

@@ -16,6 +16,13 @@
 #
 #   sudo apt install ./dist/lightbox_*.deb
 #
+# Beside it is lightbox-dbgsym, the binary's debugging symbols, which
+# dh_strip files under the binary's build ID: a .ddeb from Ubuntu's
+# debhelper and a .deb from Debian's. The binary does not need it; a
+# debugger finds the symbols with it installed:
+#
+#   sudo apt install ./dist/lightbox-dbgsym_*.ddeb
+#
 # The package is built in a copy of the tree, <output>/deb-build, of the files
 # that git tracks, lightc's among them, with packaging/debian as its debian/:
 # the tree itself gets no debian directory and nothing of the build. The
@@ -61,7 +68,7 @@ EOF
 
 (cd "$src" && dpkg-buildpackage --build=binary --no-sign)
 
-for f in "$build"/lightbox_*.deb; do
+for f in "$build"/lightbox_*.deb "$build"/lightbox-dbgsym_*.ddeb "$build"/lightbox-dbgsym_*.deb; do
     [ -f "$f" ] || continue
     mv "$f" "$out/"
     echo "build-deb: $out/$(basename "$f")"

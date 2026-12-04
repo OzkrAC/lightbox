@@ -72,10 +72,10 @@ What a file gets wrong is said on standard error, and how much it matters depend
 | What is wrong | What happens |
 |---|---|
 | A key lightbox does not know, or a line that is no setting | A warning that names the file and the line. Nothing changes |
-| `firewall`, `ip_forward`, `ip_forward_no_drop`, `ip_masq`, `firewall_backend`, `bridge_accept_fwmark`, `start_timeout` or `stop_timeout` with something it does not take | A warning that says which value is used: the one the setting had, which is the built-in one unless an earlier line set another. A firewall setting that is wrong does not get to open the firewall |
-| A `default_*` or `agent_*` setting with something its option would not take | A warning, from every command. The setting then has no value, and `create` refuses the container that would have needed it: no container gets a limit that nobody chose |
-| `subnet` and `gw` that are not one network | The commands that put an address to use end, with the setting named: see [`subnet`](#conf-subnet) |
-| A directory, `bridge`, `subnet`, `gw` or `dns` that is too long; any value of 512 characters or more; a file of 16383 bytes or more | The command ends, whichever it is. No value is cut to fit: the first part of a path or a name would be the path or the name of something else |
+| `ipv6`, `firewall`, `ip_forward`, `ip_forward_no_drop`, `ip_masq`, `firewall_backend`, `bridge_accept_fwmark`, `start_timeout` or `stop_timeout` with something it does not take | A warning that says which value is used: the one the setting had, which is the built-in one unless an earlier line set another. A firewall setting that is wrong does not get to open the firewall |
+| A `default_*` or `agent_*` setting, or `log_size`, with something its option would not take | A warning, from every command. The setting then has no value, and `create` refuses the container that would have needed it, and `start` one without a `--log-size` of its own: no container gets a limit that nobody chose |
+| `subnet` and `gw` that are not one network; with `ipv6 = true`, a `subnet6` that is not a /64 of `fd00::/8`, or none | The commands that put an address to use end, with the setting named: see [`subnet`](#conf-subnet) and [`subnet6`](#conf-subnet6) |
+| A directory, `bridge`, `subnet`, `gw`, `subnet6` or `dns` that is too long; any value of 512 characters or more; a file of 16383 bytes or more | The command ends, whichever it is. No value is cut to fit: the first part of a path or a name would be the path or the name of something else |
 
 These are the warnings of one file with six mistakes in it, as every command prints them before it does its work:
 
@@ -90,7 +90,7 @@ Warning: firewall_backend in lightbox.conf is not iptables or nftables: pf; usin
 
 ## Settings {#settings}
 
-Each entry shows the setting as the file has it, with its built-in value. Sizes, counts and durations are written as the options of `create` take them ([Commands](commands.html#values)).
+Each entry shows the setting as the file has it, with its built-in value. Sizes, counts and durations are written as the options of `create` take them ([Commands](commands.html#values)), and none with a zero in front of a digit: `default_cpu = 02` is warned about, and has no value, as some programs read such a number as octal.
 
 ### Directories {#settings-directories}
 
@@ -158,7 +158,7 @@ The first `start` makes it. `setup --teardown` removes it, unless it is `cgroup_
 
 ### The network {#settings-network}
 
-[Networking](networking.html#bridge) explains the bridge and the addresses of containers; these three settings name them.
+[Networking](networking.html#bridge) explains the bridge and the addresses of containers; these settings name them, and [IPv6](networking.html#ipv6) the two of IPv6.
 
 :::member{#conf-bridge}
 ```ini
@@ -189,7 +189,30 @@ Error: gw in lightbox.conf is not in the subnet: 10.0.1.1 (subnet = 10.0.0.0/24)
 ```ini
 gw = 10.0.0.1
 ```
-The address of the bridge, which is the gateway of every container: an address of `subnet` that is neither its first nor its last. It is written as every address is, four numbers with no zero in front of any.
+The address of the bridge, which is the gateway of every container: an address of `subnet` that is neither its first nor its last. It is written as every address is, four numbers with no zero in front of any. The bridge's MAC address is made of it, `02:6c` and its four bytes ([Networking](networking.html#pinned)).
+:::
+
+:::member{#conf-ipv6}
+```ini
+ipv6 = false
+```
+`true` gives the containers of this host that are created with `--ipv6` IPv6 too: `setup` makes the bridge the gateway of `subnet6`, with the rules of IPv6 in either backend, and refuses while IPv6 cannot be given here, as while IPv6 forwarding is off, which lightbox does not turn on. With `false` the bridge has no IPv6 at all, and `create --ipv6` is refused ([Networking](networking.html#ipv6-host)). Since 0.12.
+:::
+
+:::member{#conf-subnet6}
+```ini
+# subnet6 = fd3a:91c2:7e05::/64
+```
+With `ipv6 = true`, the containers' IPv6 network: a /64 of the unique local addresses, `fd00::/8`, the 40 bits after `fd` drawn at random once for this host, as RFC 4193 asks. The bridge has its address there that ends as `gw` does, and a container the one that ends as its IPv4 address does. It has no built-in value: with `ipv6 = true` and none, or one that is not such a /64, every command that needs the network ends, and offers one drawn just then:
+
+```text
+Error: ipv6 = true in lightbox.conf, and subnet6 is not set.
+It is the /64 of fd00::/8 that boxes of --ipv6 and the bridge are on, its 40 bits
+after fd drawn at random once for this host. One drawn just now:
+  subnet6 = fd3a:91c2:7e05::/64
+```
+
+Change it only while no container of `--ipv6` runs.
 :::
 
 ### Limits of new containers {#settings-limits}
@@ -254,6 +277,15 @@ The CPUs of a box of the profile, as `--cpu` takes them.
 agent_ttl = 8h
 ```
 How long a box of the profile may run from each start, as `--ttl` takes it: a duration from 1 ms to 365 days. It also takes `none`, for boxes with no lifetime.
+:::
+
+### Logs {#settings-logs}
+
+:::member{#conf-log_size}
+```ini
+log_size = 16M
+```
+How much of a container's log is kept, `console.log` and `console.log.1` together, for a container that `create --log-size` gave no size of its own: a size of `1M` or more, as `--mem` takes one, or `max` to keep all of it. At half of it `console.log` becomes `console.log.1`, in the place of the one before ([Storage](storage.html#logs)). It is read at each start, and is not written into a container's `.conf`, so a change holds for every container without a size of its own from its next start. One that cannot be used is warned about, and such a container does not start. Since 0.12.
 :::
 
 ### Timeouts {#settings-timeouts}
@@ -389,7 +421,7 @@ This is the file of a container made with
 
 ```sh
 lightbox create web --mem 512M --swap 64M --cpu 2 --pids 256 --read-only --ttl 8h \
-    --dns 9.9.9.9 --io-max "8:0 wbps=10485760" --vol /srv/www:/var/www:ro
+    --restart always --dns 9.9.9.9 --io-max "8:0 wbps=10485760" --vol /srv/www:/var/www:ro
 ```
 
 ```ini
@@ -405,6 +437,7 @@ net=outside
 dns=9.9.9.9
 io=8:0 wbps=10485760
 ttl=8h
+restart=always
 id=123161a3dd5a1832
 vol=/srv/www:/var/www:ro
 ```
@@ -420,18 +453,21 @@ The keys, in the order the file has them:
 | `mem` | Always: the memory limit, as `--mem` or `default_mem` gave it |
 | `swap` | When `--swap` was given: the swap the container may use. Without the line it has none |
 | `pids` | Always: the most processes, or `max` |
-| `cpu` | Always: CPUs, such as `2` or `0.5` |
+| `cpu` | Always: CPUs, such as `2` or `0.5`. One that 0.11 wrote with a zero in front, as `02`, is read without it |
 | `oom_score` | Always: -1000 to 1000 |
 | `privileged` | With `--privileged`: `1` |
 | `readonly` | With `--read-only`: `1` |
 | `gpu` | With `--gpu`: `1`. The GPUs are found at each start and are not in the file, as the kernel may number them otherwise after a boot |
+| `ipv6` | With `--ipv6`: `1`. Its IPv6 address is not in the file: it is made of `subnet6` and its IPv4 address. A file with `ipv6=1` and `net=none` or `net=proxy:<port>` is refused, as `create` refuses `--ipv6` with them |
 | `seccomp` | For the allow-list: `allow`. Without the line the container has the deny-list: `create --seccomp deny` makes that, and every container from before 0.8 has it |
 | `net` | Unless it is `nat`: `outside`, `none` or `proxy:<port>`. Without the line the container has `nat`: `create --net nat` makes that, and every container from before 0.8 has it |
 | `dns` | With `--net outside`: the name servers `create` gave the container, with commas between, which are the ones `--net outside` lets it ask |
 | `userns`, `uid_start`, `gid_start` | With `--userns`: `1`, and the uid and the gid of the host's that are 0 in the container, the first of a range of 65536 each |
 | `io` | With `--io-max`: the line `io.max` is given, `<major>:<minor>` and `rbps`, `wbps`, `riops` or `wiops` |
 | `base` | For an overlay: the id of the snapshot the container overlays, 12 hex digits. Without the line the container is a copy of its base |
-| `ttl` | With `--ttl`, or from `agent_ttl`: the lifetime as it was given, such as `8h` |
+| `ttl` | With `--ttl`, or from `agent_ttl`: the lifetime as it was given, such as `8h`. One that 0.11 wrote with a zero in front, as `05m`, is read as the same lifetime |
+| `restart` | With a `--restart` other than `no`: `always`, or `on-failure:<n>`, the count always written, `on-failure:5` where `--restart on-failure` gave none, so that the container keeps the count it was made with |
+| `log_size` | With `--log-size`: the size as it was given, such as `4M`, or `max`. Without the line the container has `log_size` of `lightbox.conf` at each start |
 | `id` | Always, since 0.8: 16 hex digits that `create` draws, by which the audit log tells a box from a later one of its name |
 | `profile` | With `--profile agent`: `agent` |
 | `workdir` | With `--workspace`: `/workspace`, where an `exec` without `--workdir` runs |
@@ -446,7 +482,7 @@ What `--profile agent` gave a box is in the file under each setting's own key, w
 
 One piece of code reads the file and one writes it, and the option, the setting and the line of the file are all held to the same rule of what a value may be.
 
-- **It is read strictly.** In a file with the version line, a key lightbox does not know, a key given twice, a line that is not `key=value` and a value that is not one are errors that name the file and the line. A file written by a newer lightbox, with a higher version, is refused and not guessed at. So is a file of 20479 bytes or more, and one with a control character or a NUL byte in it.
+- **It is read strictly.** In a file with the version line, a key lightbox does not know, a key given twice, a line that is not `key=value` and a value that is not one are errors that name the file and the line. A file written by a newer lightbox, with a higher version, is refused and not guessed at. So is a file of 40959 bytes or more, and one with a control character or a NUL byte in it.
 - **It is written whole.** `create`, `update`, `add-vol` and `rm-vol` are the commands that write it. Each puts the new file in place in one step, by a rename, mode 0600, and waits for the disk. Before that, the text is read back with the reader: a configuration that would not come back as it is, is not written.
 - **A file from before the version line** is read as it was then: what lightbox does not know in it is passed over, and of a key given twice the first counts. The next `update`, `add-vol` or `rm-vol` writes it in today's form. It keeps the deny-list and `nat`, as it has neither line.
 - **A file that lacks one of `mem`, `pids`, `cpu` and `oom_score`**, which only a hand-made or a very old one does, takes the `default_*` setting each time it is read.
@@ -489,15 +525,17 @@ The limits that are built in. None of them is a setting.
 | Words of a `run` command line | 65536 |
 | A path: a volume's source or destination, `--rootfs`, `--workspace` | 511 characters |
 | A directory setting, and `LIGHTBOX_ROOTFS` | 448 characters |
-| `bridge`, `subnet`, `gw`, `dns` in `lightbox.conf` | 31, 19, 15 and 63 characters |
+| `bridge`, `subnet`, `gw`, `subnet6`, `dns` in `lightbox.conf` | 31, 19, 15, 47 and 63 characters |
 | `lightbox.conf` | 16382 bytes |
-| A container's `.conf` | 20478 bytes, which the largest configuration that the other limits allow fits in |
+| A container's `.conf` | 40958 bytes, which the largest configuration that the other limits allow fits in |
 | `--mem`, `--swap` | A number of bytes that does not begin with 0, with `K`, `M`, `G` or `T`, in either case, for powers of 1024, up to 2<sup>63</sup> − 1 bytes in all; or `max`; `--swap` also takes `0` |
-| `--pids` | 1 to 4194304, or `max` |
-| `--cpu` | 0.01 to 512, with up to two decimals |
+| `--pids` | 1 to 4194304, or `max`, with no zero in front |
+| `--cpu` | 0.01 to 512, with up to two decimals, and no zero in front of a digit |
 | `--oom-score` | -1000 to 1000 |
 | `--io-max` | One disk, by a major number of 1 to 4095 and a minor of 0 to 1048575, with each of `rbps`, `wbps`, `riops` and `wiops` at most once, a number from 1 or `max` |
-| `--ttl`, `--timeout`, `agent_ttl` | 1 ms to 365 days: digits, up to three more after a point, and `s`, `m`, `h` or `d`, or no unit for seconds |
+| `--ttl`, `--timeout`, `agent_ttl` | 1 ms to 365 days: digits with no zero in front of a digit, up to three more after a point, and `ms`, `s`, `m`, `h` or `d`, or no unit for seconds; a number of milliseconds is whole |
+| `--log-size`, `log_size` | `1M` or more, as `--mem` takes a size, or `max` |
+| `--restart on-failure:<n>` | 1 to 1000 restarts in a row |
 | `-t`, `start_timeout`, `stop_timeout` | 0 to 86400 seconds |
 | `subnet` | 8 to 30 bits |
 | The port of `--net proxy:<port>` | 1 to 65535 |

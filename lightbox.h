@@ -7,6 +7,14 @@
 #include <lightc/print.h>
 #include <lightc/format.h>
 #include <lightc/io.h>
+#include <lightc/digest.h>
+#include <lightc/event.h>
+#include <lightc/parse.h>
+#include <lightc/path.h>
+#include <lightc/process.h>
+#include <lightc/random.h>
+#include <lightc/time.h>
+#include <lightc/userns.h>
 
 #include "lightbox_sys.h"
 
@@ -18,7 +26,7 @@
 
 /* What --version says: the release, set when it is tagged, and "-dev" after
  * it on the way to the next one. */
-#define LIGHTBOX_VERSION "0.12.0-dev"
+#define LIGHTBOX_VERSION "0.12.0"
 
 #define MAX_PATH         512
 #define NAME_MAX_LEN     30
@@ -35,6 +43,18 @@
  * made before 0.8, which has today's. */
 enum { NET_NAT = 0, NET_OUTSIDE = 1, NET_NONE = 2, NET_PROXY = 3 };
 #define NET_MODE_TEXT_MAX 12    /* "proxy:65535" and its NUL */
+
+/* What a box's monitor does when the box ends by itself (ROADMAP M.2): no
+ * restart; one after an end that was a failure, at most a number of times in
+ * a row; or one after every end but a stop's, and a start at boot unless a
+ * stop stopped it. An end at the end of --ttl is never restarted. A .conf
+ * without the line is of a box with none, as every box before 0.12 was. */
+enum { RESTART_NO = 0, RESTART_ON_FAILURE = 1, RESTART_ALWAYS = 2 };
+#define RESTART_TRIES_DEFAULT 5         /* on-failure without :<n> */
+#define RESTART_TRIES_MAX     1000
+#define RESTART_TEXT_MAX      16        /* "on-failure:1000" and its NUL */
+#define RESTART_BACKOFF_MS    1000      /* the first wait before a restart, doubled at each in a row */
+#define RESTART_BACKOFF_MAX_MS 60000    /* the longest, and the time a box runs to count from 0 again */
 
 /* The largest legal container .conf: MAX_VOLS volumes and MAX_DEVICES
  * devices of two MAX_PATH paths each, MAX_LINKS links and the scalar keys.
@@ -73,6 +93,10 @@ typedef struct {
     char bridge[32];
     char subnet[20];
     char gw[16];
+    /* IPv6 for boxes of --ipv6 (ROADMAP N.3), which the host opts in to;
+     * subnet6 is the /64 of fd00::/8 they and the bridge are on, as written */
+    bool ipv6;
+    char subnet6[48];
     /* A default_* setting that cannot be used is an empty string here, and
      * default_oom_ok is false: said once when the settings are read, and
      * refused by the command that would have needed it. */
@@ -91,6 +115,7 @@ typedef struct {
     char agent_ttl[DURATION_TEXT_MAX];
     bool agent_ttl_ok;
     int  start_timeout;     /* seconds start waits for the init hook; 0: not at all */
+    char log_size[MEM_TEXT_MAX];    /* how much of its log a box keeps, as written (ROADMAP M.3) */
     int  stop_timeout;      /* seconds a container gets to end when it is asked to */
     char dns[64];           /* name servers for new containers, as written; empty: the host's */
     /* The firewall, as Docker's daemon.json has these: */
@@ -196,6 +221,9 @@ typedef struct {
     int  profile;               /* PROFILE_NONE, or PROFILE_AGENT: made with --profile agent */
     char workdir[MAX_PATH];     /* where exec runs a command without --workdir; empty: / */
     int64_t ttl_ms;             /* its lifetime from each start, or 0 */
+    int  restart;               /* RESTART_NO, RESTART_ON_FAILURE or RESTART_ALWAYS */
+    int  restart_tries;         /* RESTART_ON_FAILURE: at most this many restarts in a row */
+    char log_size[MEM_TEXT_MAX];    /* --log-size as given; empty: lightbox.conf's (ROADMAP M.3) */
     bool userns;                /* uid and gid 0 are uid_start and gid_start on the host */
     uint32_t uid_start;
     uint32_t gid_start;
@@ -204,6 +232,7 @@ typedef struct {
     int  ndevs;
     device_spec devs[MAX_DEVICES];
     bool gpu;                   /* --gpu: the host's GPUs, found at each start (ROADMAP G.3) */
+    bool ipv6;                  /* --ipv6: an address of subnet6 too, with its rules (ROADMAP N.3) */
     int  nports;
     port_spec ports[MAX_PORTS];
     int  nlinks;
@@ -231,6 +260,19 @@ typedef struct {
  * and the text of one */
 [[nodiscard]] bool parse_net_mode(const char *text, int *mode, int *proxy_port);
 void net_mode_text(char out[NET_MODE_TEXT_MAX], int mode, int proxy_port);
+/* "no", "always", "on-failure" or "on-failure:<n>", n from 1 to
+ * RESTART_TRIES_MAX, as --restart and the file give it, and the text of one,
+ * which always names n */
+[[nodiscard]] bool parse_restart_policy(const char *text, int *policy, int *tries);
+void restart_policy_text(char out[RESTART_TEXT_MAX], int policy, int tries);
+/* Whether a monitor restarts a box that ended, failed or not, at the end of
+ * its --ttl or not, after *restarts restarts in a row: 0, with the wait
+ * before it in *wait_ms; -1 for none, by the policy or as the end was the
+ * --ttl's; -2 where on-failure's tries are used up. A box that ran
+ * RESTART_BACKOFF_MAX_MS since its start counts from 0 again, which
+ * *restarts says afterwards. */
+[[nodiscard]] int restart_backoff(const container_config *config, bool failed, bool expired, int64_t ran_ms,
+                                  int *restarts, int64_t *wait_ms);
 
 /*
  * A volume as it is written: src:dst[:ro]. NULL when it is one, with both
@@ -307,8 +349,7 @@ int config_volume_at(const container_config *config, const char *dst);
 [[nodiscard]] const char *device_check(const device_spec *dev, bool agent, uint32_t *major, uint32_t *minor);
 /* The same of what is known of a node already, as start has it of the mount
  * it took of the node: NULL, or why the node at host is not given. */
-struct lb_statx;
-[[nodiscard]] const char *device_refused(const char *host, const struct lb_statx *stx, bool agent);
+[[nodiscard]] const char *device_refused(const char *host, const lc_file_info *stx, bool agent);
 /* Why a node on a mount with nodev is not given: the host's nodev is not
  * lifted for a container, and in a user namespace it could not be. */
 [[nodiscard]] const char *device_on_nodev(const char *host);
@@ -316,7 +357,7 @@ struct lb_statx;
  * (ROADMAP G.2), from its mode and group, which stx has: NULL with *gid 0
  * when anyone may, NULL with its group's gid when only its group may, which
  * the container is then given; or why the container cannot open it. */
-[[nodiscard]] const char *device_userns_group(const char *host, const struct lb_statx *stx, bool ro, uint32_t *gid);
+[[nodiscard]] const char *device_userns_group(const char *host, const lc_file_info *stx, bool ro, uint32_t *gid);
 /* The host's GPUs for compute, as --gpu gives them (ROADMAP G.3, lightbox_gpu.c):
  * the render nodes of /dev/dri, NVIDIA's nodes and /dev/kfd under root, ""
  * for the host itself, each at its own path, in the order of their names:
@@ -372,32 +413,30 @@ bool streq(const char *a, const char *b);
 /*
  * Text that has to arrive whole. None of these cut: a source that does not
  * fit is not copied in part, and the caller is told and has to say what
- * happens then.
+ * happens then. lightc's lc_string_copy cuts, so str_copy is lightbox's;
+ * paths are joined by lightc's lc_path_join, which cuts nothing either.
  *
- * str_copy and path_join leave an empty string and return false. str_append
- * appends nothing and sets *overflow, which stays set, so a text can be put
+ * str_copy leaves an empty string and returns false. str_append appends
+ * nothing and sets *overflow, which stays set, so a text can be put
  * together from many pieces and asked once whether it is whole. The _or_die
  * forms end the process with the text named; they are for a command's own
  * arguments and settings, where too long is the user's to correct.
  */
 [[nodiscard]] bool str_copy(char *dst, const char *src, size_t max);
 size_t str_append(char *dst, size_t pos, const char *src, size_t max, bool *overflow);
-[[nodiscard]] bool path_join(char *buf, size_t bufsz, const char *a, const char *b);
 void str_copy_or_die(char *dst, const char *src, size_t max, const char *what);
 void path_join_or_die(char *buf, size_t bufsz, const char *a, const char *b);
-/* "/proc/<pid><suffix>" */
+/* "/proc/<pid><suffix>", for a pid above 0: lightc's lc_proc_path reads 0
+ * as the caller itself */
 [[nodiscard]] bool proc_pid_path(char *buf, size_t bufsz, int pid, const char *suffix);
-/* the directory a path's last component is in */
-[[nodiscard]] bool parent_dir(char *buf, size_t bufsz, const char *path);
-/* a byte below 0x20, or 0x7f: a newline among them */
-bool has_control_chars(const char *s);
 
 /*
- * A whole number in decimal from min to max: an optional minus sign and
- * digits, nothing else. Empty text, anything after the digits and a value
- * out of range are refused, and nothing wraps around.
+ * Numbers are lightc's (<lightc/parse.h>): a whole number in decimal, a
+ * minus sign before one below 0, no zero in front but in "0", and nothing
+ * else, so that no text is one number here and another, in octal, to a
+ * program that reads a zero in front so. parse_int_in reads a C string into
+ * an int from min to max.
  */
-[[nodiscard]] bool parse_number(const char *s, int64_t min, int64_t max, int64_t *out);
 [[nodiscard]] bool parse_int_in(const char *s, int min, int max, int *out);
 
 /* A time limit in whole seconds, as an option or a setting gives it: digits
@@ -408,17 +447,24 @@ bool has_control_chars(const char *s);
 [[nodiscard]] bool parse_seconds(const char *s, int *out);
 
 /*
- * A duration in milliseconds, above 0 and at most DURATION_MAX_MS: digits,
- * up to three more after a point, and a unit, s, m, h or d, or none for
- * seconds. "2s", "1.5m" and "90" are durations; "0", ".5", "1.", "1.2345s",
- * "-1", "+1", "1 s", "1ms" and "2x" are not.
+ * A duration in milliseconds, above 0 and at most DURATION_MAX_MS, as
+ * lightc's lc_parse_duration_ms reads one: a whole number, then up to three
+ * digits after a point, and a unit, ms, s, m, h or d, or none for seconds.
+ * "2s", "1.5m", "90" and "500ms" are durations; "0", ".5", "1.", "05s",
+ * "1.2345s", "1.5ms", "-1", "+1", "1 s" and "2x" are not.
  */
 #define DURATION_MAX_MS ((int64_t)365 * 86400 * 1000)
 [[nodiscard]] bool parse_duration_ms(const char *text, int64_t *ms);
 int fmt_int(char *buf, int val);
-[[nodiscard]] bool random_hex(char *out, size_t bytes);
-int write_file(const char *path, const char *data);
-void require_write_file(const char *path, const char *data);
+
+/* A C string as the content of a file, by lightc's lc_file_write_all_flags
+ * with its flags: LC_FILE_WRITE_EXISTING for a file of the kernel's, of
+ * /proc, /sys or a cgroup, which is never made where it is missing;
+ * LC_FILE_WRITE_ATOMIC for a file given its content in one step, by a
+ * rename, so that a reader finds the old content or the new, on the disk
+ * when it returns; and with LC_FILE_WRITE_NO_SYNC as well for the records of
+ * what is running, which no reboot outlives anyway, in MODE_PRIVATE_FILE. */
+[[nodiscard]] lc_result write_text(const char *path, const char *text, int32_t mode, int32_t flags);
 
 /* Modes for what lightbox creates. Container storage is for root alone: root
  * filesystems hold setuid binaries and secrets other local users must not
@@ -427,16 +473,9 @@ void require_write_file(const char *path, const char *data);
 #define MODE_PRIVATE_FILE  0600
 #define MODE_PUBLIC_FILE   0644
 
-/* A file given its content in one step, by a rename: a reader finds the old
- * content or the new. write_file_atomic is for what has to outlast a power
- * cut, and is on the disk when it returns. write_file_volatile is for the
- * records of what is running, which no reboot outlives anyway: the same
- * step without the wait for the disk, always MODE_PRIVATE_FILE. */
-[[nodiscard]] int write_file_atomic(const char *path, const char *data, int32_t mode);
-[[nodiscard]] int write_file_volatile(const char *path, const char *data);
-/* Remove a file, and have it stay removed after a power cut. One that is
- * not there is removed. 0, or -1. */
-[[nodiscard]] int remove_file_durably(const char *path);
+/* write_text's flags for a record of what is running, under the run
+ * directory: whole or not there, and never synced, as no reboot outlives it */
+#define WRITE_RECORD (LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_NO_SYNC)
 
 /* Files in a root filesystem that is not this process's root: <root>/<dir>/<name>,
  * with every link on the way followed as that root's own processes would
@@ -467,9 +506,13 @@ const char *env_get(char **envp, const char *name);
 /* given: the path --config names, or NULL */
 void cfg_global_load(char **envp, const char *given);
 
+/* At most bufsz - 1 bytes of a file, in one read, and a NUL: the length, or
+ * -1. lightc's lc_file_read_all takes its buffer from the heap, which
+ * lightbox does not use. */
 int read_file(const char *path, char *buf, size_t bufsz);
-bool path_exists(const char *path);
-bool path_is_directory(const char *path);
+/* access(2)'s X_OK, by faccessat2, or faccessat before Linux 5.8, so that
+ * doctor works on a kernel below the floor to say so. Whether a file or a
+ * directory is there is lightc's: lc_file_exists, lc_file_is_directory. */
 bool path_executable(const char *path);
 /* A release as uname gives it, "6.12.117-x": at least want_major.want_minor?
  * What it reads goes in major and minor, -1 each when it reads nothing. */
@@ -477,11 +520,11 @@ bool kernel_release_at_least(const char *release, int want_major, int want_minor
 /* The kernel lightc and lightbox need. */
 #define KERNEL_FLOOR_MAJOR 5
 #define KERNEL_FLOOR_MINOR 10
-/* mkdir -p, in this process: 0, or -1 with the failure reported */
+/* mkdir -p, by lightc's lc_directory_create_all, mode 0755: 0, or -1 with
+ * the failure reported */
 [[nodiscard]] int make_dirs(const char *path);
 /* ip link set lo up, in this process: 0, or -1 with the failure reported */
 [[nodiscard]] int loopback_up(void);
-int dir_is_empty(const char *path);
 void require_rm_rf(const char *path);
 
 /* Running a program and waiting for it. The result is its exit status, 0 to
@@ -511,8 +554,17 @@ extern const char *const TOOL_ENV[];   /* what tools run with: a fixed PATH */
                                         char *out, size_t outsz);
 
 lc_sysret exec_program(const char *prog, const char *const argv[], const char *const envp[]);
-[[nodiscard]] int wait_child(int32_t pid, int32_t *status);
-int exit_code_from_status(int32_t status);
+/* lightc's wait for the child pid, again after each signal that ends it:
+ * 0 with *status filled in, or -1. lc_wait_status_exit_code gives the exit
+ * status a shell would. */
+[[nodiscard]] int wait_child(int32_t pid, lc_wait_status *status);
+/* Has the child pid ended? Reaped then, with how in *status, by lightc's
+ * wait without waiting. */
+[[nodiscard]] bool child_ended(int32_t pid, lc_wait_status *status);
+/* Close every descriptor of this process but a, b and c, which are open and
+ * different: what a child that reads bytes somebody else wrote holds before
+ * it is confined (ROADMAP I.12 and L.3). 0, or -1. */
+[[nodiscard]] int close_all_fds_but(int32_t a, int32_t b, int32_t c);
 /* mount(2): 0, or -1 with the failure reported. A change of a mount's flags
  * (MS_REMOUNT | MS_BIND) keeps the restrictions the mount already has. */
 [[nodiscard]] int do_mount(const char *source, const char *target,
@@ -522,10 +574,11 @@ void require_mount(const char *source, const char *target,
                    const char *fstype, uint64_t flags, const char *data);
 const char *tool_path_iptables(void);
 const char *tool_path_iptables_restore(void);
+const char *tool_path_ip6tables(void);
+const char *tool_path_ip6tables_restore(void);
 const char *tool_path_nft(void);
 const char *tool_path_cp(void);
 const char *tool_path_rm(void);
-const char *tool_path_gzip(void);
 bool tool_available(const char *path);
 void require_tool(const char *label, const char *path);
 /* a macro's value as a string literal */
@@ -579,24 +632,18 @@ int userns_range_count(void);
 /* The same from /etc/subuid, /etc/subgid and every container's .conf, under
  * the store's lock. NULL, or why there is none. */
 const char *userns_allocate(uint32_t *uid_start, uint32_t *gid_start);
-/* One line of a uid_map or gid_map: count ids from inside, in the
- * namespace, are the ids from outside in the one it was made in. To an
- * idmapped mount, inside is the id a file has on its filesystem and outside
- * the one it shows. */
-typedef struct {
-    uint32_t inside;
-    uint32_t outside;
-    uint32_t count;
-} id_map;
+/* A line of a uid_map or gid_map is lightc's lc_id_range: count ids from
+ * inside, in the namespace, are the ids from outside in the one it was made
+ * in. To an idmapped mount, inside is the id a file has on its filesystem
+ * and outside the one it shows. ID_MAP_LINE_MAX: the most bytes a line takes
+ * as the kernel prints it back, "%10u %10u %10u\n", with its NUL and room. */
 #define ID_MAP_LINE_MAX 36
-/* "<inside> <outside> <count>\n" */
-void id_map_line(char out[ID_MAP_LINE_MAX], const id_map *map);
 /* The maps of a volume of a container with --userns whose source is owned
  * by owner_uid and owner_gid on the host: they are its root, uid_start and
  * gid_start, and no other id is mapped. False for a source of host root's,
  * uid 0 or gid 0, which no container may stand for. */
 [[nodiscard]] bool volume_maps(uint32_t owner_uid, uint32_t owner_gid, uint32_t uid_start, uint32_t gid_start,
-                               id_map *uids, id_map *gids);
+                               lc_id_range *uids, lc_id_range *gids);
 /* uid_map and gid_map of a process in a new user namespace: 0, or minus an errno */
 [[nodiscard]] int userns_write_maps(int pid, uint32_t uid_start, uint32_t gid_start);
 /*
@@ -604,13 +651,15 @@ void id_map_line(char out[ID_MAP_LINE_MAX], const id_map *map);
  * only their group may open (ROADMAP G.2): each is one more line of its gid
  * map, of one gid, at USERNS_DEVICE_GID and on, past its range, and its
  * processes hold them. No id 0 of the host's is ever one of them.
- * userns_gid_map_text: the map, false when it does not fit; userns_write_maps_with:
- * both maps, the gid map with those lines; gid_map_device_groups: the gids
- * inside of those lines in the text of a gid_map, how many.
+ * userns_gid_map: the map's lines, how many, 0 for a group that may not be
+ * one or more than MAX_DEVICES; userns_write_maps_with: both maps, the gid
+ * map with those lines; gid_map_device_groups: the gids inside of those
+ * lines in the text of a gid_map, how many.
  */
 #define USERNS_DEVICE_GID USERNS_SIZE
 #define USERNS_MAP_TEXT_MAX (ID_MAP_LINE_MAX * (1 + MAX_DEVICES))
-[[nodiscard]] bool userns_gid_map_text(char *out, size_t max, uint32_t gid_start, const uint32_t *groups, size_t ngroups);
+[[nodiscard]] size_t userns_gid_map(lc_id_range map[1 + MAX_DEVICES], uint32_t gid_start, const uint32_t *groups,
+                                    size_t ngroups);
 [[nodiscard]] int userns_write_maps_with(int pid, uint32_t uid_start, uint32_t gid_start, const uint32_t *groups,
                                          size_t ngroups);
 int gid_map_device_groups(const char *text, uint32_t *inside, int max);
@@ -618,37 +667,22 @@ int gid_map_device_groups(const char *text, uint32_t *inside, int max);
  * descriptor, or minus an errno */
 [[nodiscard]] int userns_fd_with(uint32_t uid_start, uint32_t gid_start);
 /* The same with the maps given, a line each */
-[[nodiscard]] int userns_fd_mapped(const id_map *uids, const id_map *gids);
+[[nodiscard]] int userns_fd_mapped(const lc_id_range *uids, const lc_id_range *gids);
 /* An idmapped, nodev copy of the mount at path, attached nowhere; nosuid
  * unless privileged. Its descriptor, or minus an errno and *step the call. */
 [[nodiscard]] int idmapped_tree(const char *path, int userns_fd, bool privileged, const char **step);
 [[nodiscard]] int attach_tree(int tree, const char *target);
 
-/* ─── SHA-256 (lightbox_sha256.c, ROADMAP I.1) ──────────────────────────── */
+/* ─── SHA-256 (lightc's, ROADMAP I.1 and L.3) ───────────────────────────── */
 
 /*
- * What a blob of an image is named by. The input is taken in pieces of any
- * length, so that a layer is hashed while it is written or read:
- *
- *   sha256_init, sha256_update for each piece, sha256_final
+ * What a blob of an image is named by is <lightc/digest.h>'s since L.3:
+ * lc_sha256_start, lc_sha256_add for each piece, of any length, so that a
+ * layer is hashed while it is written or read, and lc_sha256_finish, which
+ * begins the hash again. lc_sha256_hex writes a digest as the 64 lowercase
+ * hex digits and their NUL that a blob's name and a descriptor have, and
+ * lc_sha256_hex_valid says whether a text is one.
  */
-#define SHA256_BYTES 32
-#define SHA256_HEX   64         /* a digest's digits, without their NUL */
-#define SHA256_BLOCK 64         /* the bytes the hash takes at a time */
-typedef struct {
-    uint32_t state[8];
-    uint64_t length;                /* the bytes taken so far */
-    uint8_t  block[SHA256_BLOCK];   /* those of them that do not fill a block yet */
-} sha256_ctx;
-void sha256_init(sha256_ctx *ctx);
-void sha256_update(sha256_ctx *ctx, const void *data, size_t len);
-/* The digest of all that was taken. The context is spent and wiped: it takes
- * a sha256_init before it is used again. */
-void sha256_final(sha256_ctx *ctx, uint8_t digest[SHA256_BYTES]);
-/* A digest as 64 lowercase hex digits and their NUL, and whether a text is
- * one: the way a blob's name and a descriptor have it. */
-void sha256_hex(const uint8_t digest[SHA256_BYTES], char out[SHA256_HEX + 1]);
-[[nodiscard]] bool sha256_hex_ok(const char *text);
 
 /* ─── tar (lightbox_tar.c, ROADMAP I.2 and I.3) ─────────────────────────── */
 
@@ -742,7 +776,7 @@ typedef struct {
     uint64_t    devices;            /* not made: a container's devices are lightbox's to give */
     uint64_t    attributes_left;    /* extended attributes that were not set */
     uint64_t    bytes;              /* read from the source, to its end */
-    uint8_t     digest[SHA256_BYTES];   /* and their SHA-256, when the unpacking did not fail */
+    uint8_t     digest[LC_SHA256_BYTES];   /* and their SHA-256, when the unpacking did not fail */
     const char *failure;            /* NULL, or what ended the unpacking */
     /* and the entry it was at, as the archive names it, with a ? for each
      * byte that is not printable: empty before the first */
@@ -847,14 +881,14 @@ int list_bases(char ids[][NAME_MAX_LEN + 1], int max);
 /* <bases>/<id>/layer: the digest and the size of the snapshot written as a
  * layer of an image, which an export keeps (ROADMAP I.5). False when none
  * is kept, or what is there is no such record. */
-[[nodiscard]] bool base_layer_read(const char *id, char digest[SHA256_HEX + 1], uint64_t *size);
+[[nodiscard]] bool base_layer_read(const char *id, char digest[LC_SHA256_HEX + 1], uint64_t *size);
 [[nodiscard]] int base_layer_keep(const char *id, const char *digest, uint64_t size);
 /* The layers of an image that a snapshot was unpacked from, one over the
  * other: "sha256:<digest>" and a newline for each, the digest of the layer
  * as it is unpacked. Kept in a snapshot that is being made, in the directory
  * base_begin gave; and the snapshot that is those layers, if there is one. */
 #define IMAGE_LAYERS_MAX    128
-#define BASE_IMAGE_TEXT_MAX (IMAGE_LAYERS_MAX * (SHA256_HEX + 8) + 1)
+#define BASE_IMAGE_TEXT_MAX (IMAGE_LAYERS_MAX * (LC_SHA256_HEX + 8) + 1)
 [[nodiscard]] int base_image_keep(const char *fresh, const char *layers);
 [[nodiscard]] bool base_of_layers(const char *layers, char id[BASE_ID_TEXT]);
 /* The mount options of an overlay of a snapshot with this upper and work
@@ -935,16 +969,16 @@ generation_relation generation_compare(const generation *first, const generation
  * are those its manifest carries, each empty where it carries none.
  */
 typedef struct {
-    char     digest[SHA256_HEX + 1];    /* of the blob */
-    char     diff_id[SHA256_HEX + 1];   /* of the layer as it is unpacked, which the configuration names */
+    char     digest[LC_SHA256_HEX + 1];     /* of the blob */
+    char     diff_id[LC_SHA256_HEX + 1];    /* of the layer as it is unpacked, which the configuration names */
     uint64_t size;
-    bool     gzip;                      /* the blob is the layer compressed */
+    bool     gzip;                          /* the blob is the layer compressed */
     int32_t  fd;
 } image_layer;
 
 typedef struct {
     char        dir[MAX_PATH];
-    char        manifest[SHA256_HEX + 1];
+    char        manifest[LC_SHA256_HEX + 1];
     int         nlayers;
     image_layer layers[IMAGE_LAYERS_MAX];
     char        name[NAME_MAX_LEN + 1];     /* what the container was called where it was exported */
@@ -970,7 +1004,7 @@ typedef struct {
 } image_unpacked;
 /* count layers from the one at first, unpacked into a directory one over the
  * other, each held to the digest the configuration names for it as it is
- * unpacked; a compressed one through the host's gzip. 0, or -1 once said,
+ * unpacked; a compressed one through the inflater below. 0, or -1 once said,
  * with what was unpacked until then left for the caller to take away. */
 [[nodiscard]] int image_unpack(const image *img, int first, int count, const char *dir, tar_into into,
                                uint32_t uid_start, uint32_t gid_start, image_unpacked *total);
@@ -990,12 +1024,45 @@ void image_notes(const image *img, const image_unpacked *unpacked);
  * what create and base add are told is a base, by mistake */
 bool image_layout_at(const char *dir);
 
-/* What the host's gzip runs under, which reads bytes somebody else wrote: no
- * network of the host's, nobody's ids, no capability, no new privilege, and
- * a filter of the calls gzip makes, with execve of program alone, at this
- * address, which is what the caller then runs (ROADMAP I.12). Ends the
- * process where it cannot. */
-void sandbox_host_tool(const char *program);
+/*
+ * The inflater (ROADMAP L.3): a child that unpacks a compressed layer with
+ * lightc's gzip decoder, and can do nothing else. It holds the layer's blob,
+ * the pipe it writes what that unpacks to into and the pipe it says how it
+ * went on, and no other descriptor, and is in seccomp's strict mode, in which
+ * read, write, exit and rt_sigreturn are all it may call.
+ *
+ * image_inflate_start starts one on blob, from where blob stands: 0, with its
+ * process and the other ends of its pipes, or -1. Once the caller has read
+ * what it wants of data and closed it, image_inflate_end waits for it and
+ * says how it went, and image_inflate_say says that on standard error as the
+ * end of a line that names the layer.
+ */
+typedef struct {
+    int32_t pid;
+    int32_t data;               /* what the blob unpacks to, to be read */
+    int32_t said;               /* how it went, which image_inflate_end reads */
+} image_inflater;
+
+typedef enum {
+    INFLATE_OK,
+    INFLATE_WRONG,              /* no gzip, or gzip that is wrong: at says where */
+    INFLATE_CUT,                /* the blob ends before its stream does: at is its length */
+    INFLATE_UNREAD,             /* the blob could not be read: error says why */
+    INFLATE_UNWRITTEN,          /* what it unpacks to was not all read */
+    INFLATE_CONFINE,            /* it could not be confined, and read nothing */
+    INFLATE_ENDED,              /* it ended without saying how it went: error is the signal, or 0 */
+    INFLATE_FAILURES
+} image_inflate_failure;
+
+typedef struct {
+    uint32_t failure;           /* an image_inflate_failure */
+    int32_t  error;
+    uint64_t at;                /* an offset in the blob, from where it stood */
+} image_inflated;
+
+[[nodiscard]] int image_inflate_start(int32_t blob, image_inflater *inflater);
+image_inflated image_inflate_end(image_inflater *inflater);
+void image_inflate_say(const image_inflated *how);
 
 /*
  * What a container is made of is in <container_dir>/<name>/ and is written
@@ -1048,6 +1115,19 @@ int get_container_pid(const char *name);
 int get_container_pid_starttime(const char *name, char *buf, size_t bufsz);
 /* a process's start time, field 22 of /proc/<pid>/stat, as digits: 0, or -1 */
 [[nodiscard]] int proc_starttime(int pid, char *buf, size_t bufsz);
+/* A box waiting to be restarted (ROADMAP M.2): record it, with its monitor's
+ * pid, how the box ended, "exited" or "failed", and its restarts in a row: 0,
+ * or -1. Read the monitor and the end back: false for none on record. The
+ * restarts in a row, 0 for none. Forget both. */
+[[nodiscard]] int container_record_restart(const char *name, int pid, const char *ended, int restarts);
+[[nodiscard]] bool container_restart_waiter(const char *name, int *pid, char started[32], char ended[16]);
+int container_restarts(const char *name);
+void container_forget_restart(const char *name);
+/* The monitor on record that waits, alive with the start time on record: its
+ * pid, or 0 for none; how the box ended in ended, "failed" where unknown. */
+int container_restart_monitor(const char *name, char ended[16]);
+/* <container_dir>/<name>/.boot: a box of restart=always that boot starts */
+void container_boot_path(char *buf, const char *name);
 /* record a running init, its start time before its PID: 0, or -1 */
 [[nodiscard]] int container_record_pid(const char *name, int pid);
 /* forget which process init was and what it said when it ended */
@@ -1106,7 +1186,39 @@ typedef struct {
     uint32_t broadcast;     /* the last, which is everybody's */
     uint32_t gateway;       /* the bridge's */
     int      prefix;        /* how many bits of an address name the subnet */
+    bool     has6;          /* ipv6 = true: the /64 of subnet6 (ROADMAP N.3) */
+    uint8_t  prefix6[16];   /* its 64 bits, and 64 of 0 */
 } container_network;
+
+#define IPV6_TEXT_MAX      40       /* eight groups of four, seven colons, and its end */
+#define CIDR6_TEXT_MAX     44       /* with "/64" */
+/* subnet6's length, the one an IPv6 subnet has that its hosts make their
+ * own addresses in; a box's and the bridge's IPv6 address have it */
+#define SUBNET6_PREFIX 64
+
+/* An IPv6 address as RFC 4291 writes it: up to eight groups of one to four
+ * hex digits, with one "::" for a run of groups of 0. Not the forms with an
+ * IPv4 address or a zone in them. */
+[[nodiscard]] bool parse_ipv6(const char *text, uint8_t addr[16]);
+/* As RFC 5952 writes it: lowercase, no 0 in front of a group, and the first
+ * longest run of two groups of 0 or more as "::". */
+void format_ipv6(char out[IPV6_TEXT_MAX], const uint8_t addr[16]);
+/* NULL, or what is wrong with subnet6: a /64 of fd00::/8, nothing after its
+ * 64 bits. */
+const char *subnet6_parse(const char *text, uint8_t prefix[16]);
+/* "<network>/64" */
+void subnet6_text(char out[CIDR6_TEXT_MAX], const container_network *net);
+/* The IPv6 address of whoever has the IPv4 address addr on the network: its
+ * /64, and the part of addr that the IPv4 subnet does not name, so that the
+ * bridge is ::1 where its IPv4 address ends in 1. */
+void address6_of(const container_network *net, uint32_t addr, uint8_t out[16]);
+/* The MAC address of lightbox's of a box's interface, and of the bridge by
+ * the gateway's address: 02:6c and the four bytes of the IPv4 address, a
+ * locally administered one (ROADMAP N.4). */
+#define MAC_LEN 6
+#define MAC_TEXT_MAX 18
+void mac_of(uint32_t addr, uint8_t out[MAC_LEN]);
+void format_mac(char out[MAC_TEXT_MAX], const uint8_t mac[MAC_LEN]);
 
 /* Four numbers of 0 to 255 with dots between them and nothing else. A number
  * with a zero in front of it is refused. */
@@ -1181,28 +1293,53 @@ typedef struct {
 void rtnl_close(rtnl *nl);
 /* The interface's index; with alias, its alias as well, "" when it has none. */
 [[nodiscard]] int rtnl_link_get(rtnl *nl, const char *ifname, char *alias, size_t alias_max);
+/* The interface's index, and its hardware address into mac. */
+[[nodiscard]] int rtnl_link_address(rtnl *nl, const char *ifname, uint8_t mac[MAC_LEN]);
+[[nodiscard]] int rtnl_link_set_address(rtnl *nl, int index, const uint8_t mac[MAC_LEN]);
 [[nodiscard]] int rtnl_link_name(rtnl *nl, int index, char out[IFNAME_TEXT_MAX]);
-/* A veth pair, its peer made in the network namespace of process peer_pid. */
-[[nodiscard]] int rtnl_veth_add(rtnl *nl, const char *ifname, const char *peer, int peer_pid);
-[[nodiscard]] int rtnl_bridge_add(rtnl *nl, const char *ifname);
+/* A veth pair, its peer made in the network namespace of process peer_pid,
+ * with the hardware address peer_mac where it is not NULL. */
+[[nodiscard]] int rtnl_veth_add(rtnl *nl, const char *ifname, const char *peer, int peer_pid,
+                                const uint8_t *peer_mac);
+/* A bridge, with the hardware address mac where it is not NULL. */
+[[nodiscard]] int rtnl_bridge_add(rtnl *nl, const char *ifname, const uint8_t *mac);
 /* The alias, and then the bridge of that index as the interface's master. */
 [[nodiscard]] int rtnl_link_attach(rtnl *nl, const char *ifname, const char *alias, int master);
 /* A bridge's port that does not reach its other isolated ports. */
 [[nodiscard]] int rtnl_port_isolate(rtnl *nl, const char *ifname);
+/* A bridge's port pinned to a box's MAC address: a static and sticky entry
+ * of it, no learning and no flooding of unknown addresses to it, locked from
+ * Linux 5.18 (ROADMAP N.4). */
+[[nodiscard]] int rtnl_port_pin(rtnl *nl, const char *ifname, const uint8_t mac[MAC_LEN]);
+/* A permanent neighbour of the interface of index: addr of IPv4, or with six
+ * of IPv6, at mac. */
+[[nodiscard]] int rtnl_neigh_pin(rtnl *nl, int index, bool six, const uint8_t *addr, const uint8_t mac[MAC_LEN]);
+/* Every neighbour of the interface of index at mac, taken out. */
+[[nodiscard]] int rtnl_neigh_forget(rtnl *nl, int index, const uint8_t mac[MAC_LEN]);
 [[nodiscard]] int rtnl_link_up(rtnl *nl, const char *ifname);
 [[nodiscard]] int rtnl_link_delete(rtnl *nl, const char *ifname);
 [[nodiscard]] int rtnl_addr_add(rtnl *nl, int index, uint32_t addr, int prefix);
 [[nodiscard]] int rtnl_default_route_add(rtnl *nl, uint32_t gateway, int index);
+[[nodiscard]] int rtnl_addr6_add(rtnl *nl, int index, const uint8_t addr[16], int prefix);
+[[nodiscard]] int rtnl_default_route6_add(rtnl *nl, const uint8_t gateway[16], int index);
 /* The index of the interface of the main table's default route, 0 for none. */
 [[nodiscard]] int rtnl_default_route_index(rtnl *nl);
 /* Init, in the container's network namespace: eth0 up, with its address and
- * the default route through the gateway. 0, or -1 once it has said why not. */
-[[nodiscard]] int container_interface_up(uint32_t addr, int prefix, uint32_t gateway);
+ * the default route through the gateway, and the gateway's and its links'
+ * addresses as permanent neighbours, of IPv6 too with addr6 (ROADMAP N.4).
+ * 0, or -1 once it has said why not. */
+[[nodiscard]] int container_interface_up(uint32_t addr, int prefix, uint32_t gateway, const uint8_t *addr6,
+                                         const uint8_t *gateway6, const uint32_t *peers,
+                                         const uint8_t (*peers6)[16], int npeers);
 #define FIREWALL_TEXT_MAX 4096
+/* setup's nftables text: both families and the bridge's (ROADMAP N.3) */
+#define NFT_SETUP_TEXT_MAX 8192
 /* What iptables-restore is given: for a container's links, or for setup.
  * False when it does not fit. */
 [[nodiscard]] bool firewall_links_text(const char *name, const container_config *config, char *out, size_t outsz);
 [[nodiscard]] bool firewall_setup_text(const container_network *net, char *out, size_t outsz);
+/* The same for ip6tables, with ipv6 = true (ROADMAP N.3). */
+[[nodiscard]] bool firewall_setup_text6(const container_network *net, char *out, size_t outsz);
 /* A container's link rules put in, with one process: 0, or -1 once said. */
 int firewall_add_links(const char *name, const container_config *config);
 /* What firewall_add_links put in, taken out: 0 when nothing of it is left. */
@@ -1213,11 +1350,24 @@ int firewall_remove_links(const char *name);
  * out. False when it does not fit, or for another --net. */
 [[nodiscard]] bool firewall_egress_text(const char *name, const char *ip, const char *gw,
                                         const container_config *config, char *out, size_t outsz);
+/* The same for ip6tables, of a box of --net outside at ip6 (ROADMAP N.3). */
+[[nodiscard]] bool firewall_egress_text6(const char *name, const char *ip6, const container_config *config,
+                                         char *out, size_t outsz);
 [[nodiscard]] bool nft_egress_record(const char *name, const char *ip, const char *gw,
                                      const container_config *config, char *out, size_t outsz);
-[[nodiscard]] bool nft_egress_text(const char *record, bool removal, char *out, size_t outsz);
+[[nodiscard]] bool nft_egress_text(const char *record, bool removal, bool with6, char *out, size_t outsz);
 /* Whether a --net has rules of its own: outside and proxy. */
 bool net_has_rules(int mode);
+/* NULL where a box of --ipv6 can have IPv6 on this host, or why not
+ * (ROADMAP N.3). */
+const char *ipv6_unusable(void);
+/* Why the bridge's IPv6 and its rules cannot be made here, or NULL: the
+ * first of ipv6_unusable's reasons, without those that change while the
+ * host runs (ROADMAP N.3). */
+const char *ipv6_unmakeable(void);
+/* The IPv6 address of the box at the IPv4 address ip, where this host has
+ * subnet6; false where it has none, or ip is no address of its network. */
+bool box_ipv6_text(const char *ip, char out[IPV6_TEXT_MAX]);
 /* The rules of --net outside or proxy for the container at ip put in: 0, or
  * -1 once said. Nothing for another --net. */
 int firewall_add_egress(const char *name, const char *ip, const container_config *config);
@@ -1232,6 +1382,8 @@ int firewall_remove_egress(const char *name);
 int firewall_add_rules(const char *name, const char *ip, const container_config *config);
 /* does iptables see what the bridge switches between containers? */
 bool bridge_traffic_is_filtered(void);
+/* does ip6tables, over IPv6 (ROADMAP N.3)? */
+bool bridge_ipv6_traffic_is_filtered(void);
 
 /*
  * The host's side of lightbox's network, which lives in the kernel only and
@@ -1353,6 +1505,87 @@ size_t json_quote(char *out, const char *s, size_t len);
 /* "YYYY-MM-DDTHH:MM:SS.mmmZ" */
 #define UTC_TEXT_LEN 24
 void format_utc(char out[UTC_TEXT_LEN + 1], int64_t seconds, int64_t nanoseconds);
+
+/* ─── A box's log (ROADMAP M.3, lightbox_log.c) ─────────────────────────── */
+
+/* The stamp before each line: its time and a space. */
+#define LOG_STAMP_LEN       (UTC_TEXT_LEN + 1)
+/* What a box keeps of its log unless lightbox.conf or --log-size says
+ * otherwise: console.log and console.log.1 together. */
+#define LOG_SIZE_DEFAULT    "16M"
+/* The least a cap may be: half of it holds a buffer of the writer's whole. */
+#define LOG_SIZE_MIN        (1u << 20)
+#define LOG_SIZE_MIN_TEXT   "1M"
+/* What the writer passes to the file at once, at most. */
+#define LOG_BUFFER          16384
+/* The pipe a box writes its output into: how much it holds before a writer
+ * waits for the monitor. */
+#define LOG_PIPE_SIZE       (1 << 20)
+
+/* <number>[K|M|G|T] of LOG_SIZE_MIN or more, or max, which is UINT64_MAX. */
+[[nodiscard]] bool parse_log_size(const char *text, uint64_t *bytes);
+
+/*
+ * The one writer of a box's console.log: it stamps each line with the time
+ * it began to arrive, and keeps the file under half of the cap by copying it
+ * to console.log.1 and emptying it, in place, so that a descriptor of the
+ * file stays one of the file the log is in. half is 0 for no cap.
+ */
+struct log_writer {
+    int32_t fd;                     /* console.log, read-write and appending */
+    uint64_t size;                  /* what is in it */
+    uint64_t half;                  /* the most it holds; 0: no cap */
+    bool at_line_start;             /* the next byte begins a line */
+    const char *path;               /* console.log's, for console.log.1 beside it; NULL: no rotation */
+    const char *stamp;              /* the stamp to use, for the unit cases; NULL: the clock's */
+    bool said_rotation_failed;
+};
+
+void log_writer_open(struct log_writer *w, int32_t fd, const char *path, uint64_t half);
+/* Bytes a box wrote, stamped and passed to the file. */
+void log_write_stamped(struct log_writer *w, const char *data, size_t len);
+/* A line lightbox says itself, "lightbox: " and the text, stamped as the box's are. */
+void log_say(struct log_writer *w, const char *text);
+/* Read what is in a descriptor now and write it: a megabyte at most, and
+ * then LOG_RELAY_MORE where there is more; LOG_RELAY_WAIT where there is no
+ * more now, and LOG_RELAY_END at its end. The descriptor does not wait
+ * (O_NONBLOCK). */
+enum log_relay_result { LOG_RELAY_WAIT, LOG_RELAY_MORE, LOG_RELAY_END };
+enum log_relay_result log_relay(struct log_writer *w, int32_t fd);
+
+/* How long a command waits for a monitor to have written all that a box
+ * that ended wrote: stop, and logs of a box that does not run. */
+#define LOG_WRITTEN_WAIT_MS 2000
+
+/* Wait, at most ms, until the monitor has written what the box wrote: it
+ * holds console.log locked until the box's last writer is gone. True when it
+ * has, or when no monitor writes the file. */
+bool log_wait_written(const char *path, int64_t ms);
+
+/* "YYYY-MM-DDTHH:MM:SS.mmmZ " at the start of a line: the writer's stamp. */
+[[nodiscard]] bool log_has_stamp(const char *line, size_t len);
+/* --since: a time in RFC 3339, in UTC, such as 2026-12-04T22:00:00Z or with a
+ * fraction, a date alone, or a duration back from now_ms (the realtime
+ * clock, in ms), such as 10m: the stamp the lines shown begin at. */
+[[nodiscard]] bool log_since_parse(const char *text, int64_t now_ms, char since[UTC_TEXT_LEN + 1]);
+
+/* What logs shows of a log, read in pieces: the lines from since on (empty:
+ * all), with or without their stamps. A line without a stamp, as a log of
+ * 0.11 or an init that writes it alone has, is as old as the line before. */
+struct log_filter {
+    const char *since;
+    bool timestamps;
+    bool at_line_start;
+    bool show;                      /* the line read now */
+    char head[LOG_STAMP_LEN];       /* the start of the line, until it is known whether it is a stamp */
+    size_t head_len;
+    char last[UTC_TEXT_LEN + 1];    /* the stamp of the last line that had one */
+};
+void log_filter_start(struct log_filter *f, const char *since, bool timestamps);
+/* out holds len + LOG_STAMP_LEN bytes; what to print, its length. */
+size_t log_filter_feed(struct log_filter *f, const char *in, size_t len, char *out);
+/* what is left at the end of the log, a line cut short in its head; out holds LOG_STAMP_LEN */
+size_t log_filter_end(struct log_filter *f, char *out);
 
 /* What the line of an exec's start records: what was asked of the box */
 struct audit_start {

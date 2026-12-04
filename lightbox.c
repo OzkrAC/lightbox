@@ -150,45 +150,31 @@ bool name_is_valid(const char *name) {
 
 /* ─── Time ──────────────────────────────────────────────────────────────── */
 
-static int64_t monotonic_ms(void) {
-    lc_timespec now = { 0, 0 };
-    lc_kernel_get_clock(LC_CLOCK_MONOTONIC, &now);
-    return now.seconds * 1000 + now.nanoseconds / 1000000;
-}
-
-static void sleep_ms(int64_t ms) {
-    lc_timespec nap = { .seconds = ms / 1000, .nanoseconds = (ms % 1000) * 1000000 };
-    lc_kernel_sleep(&nap);
-}
-
-/* Wait until a descriptor has something to read, for at most ms milliseconds. */
+/* Wait until a descriptor has something to read, or has hung up, for at
+ * most ms milliseconds, by lightc's lc_wait_fd: again to the same deadline
+ * after each signal that ends the wait, as lightc leaves to its caller. */
 static bool readable_within(int32_t fd, int64_t ms) {
-    int64_t deadline = monotonic_ms() + ms;
-    for (;;) {
-        int64_t left = deadline - monotonic_ms();
-        if (left < 0)
-            left = 0;
-        lc_timespec limit = { .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
-        struct lb_pollfd one = { .fd = fd, .events = LB_POLLIN, .revents = 0 };
-        lc_sysret n = lb_sys_ppoll(&one, 1, &limit);
-        if (n == -LB_EINTR)
-            continue;
-        return n > 0;
-    }
+    int64_t deadline = lc_time_now_ns(LC_CLOCK_MONOTONIC) + ms * 1000000;
+    lc_result ready;
+    do
+        ready = lc_wait_fd(fd, LC_POLLIN, deadline);
+    while (ready.error == LC_ERR_INTR);
+    return !ready.error;
 }
 
 /* ─── Cgroup management ─────────────────────────────────────────────────── */
 
 [[nodiscard]] static bool cgroup_path(char *buf, const char *name) {
-    return path_join(buf, MAX_PATH, cfg_global.cgroup_base, name);
+    return !lc_path_join(buf, MAX_PATH, cfg_global.cgroup_base, name).error;
 }
 
-/* Write one of a cgroup's files: 0, or -1. */
+/* Write one of a cgroup's files, which is never made where it is missing,
+ * as for a controller that is not enabled: 0, or -1. */
 [[nodiscard]] static int cgroup_write(const char *cg, const char *file, const char *value) {
     char path[MAX_PATH];
-    if (!path_join(path, sizeof(path), cg, file))
+    if (lc_path_join(path, sizeof(path), cg, file).error)
         return -1;
-    return write_file(path, value);
+    return write_text(path, value, 0, LC_FILE_WRITE_EXISTING).error ? -1 : 0;
 }
 
 /* The controllers a container's cgroup can have, in the order they are enabled. */
@@ -310,13 +296,13 @@ static const char *device_filter_attach(const char *cg, const struct lb_dev_row 
         return text_with_number(err, sizeof(err), "cannot open the container's cgroup for its device program (errno ",
                                 (int)-cgfd, ")");
     }
-    struct lb_bpf_prog_attach attach = {
-        .target_fd = (uint32_t)cgfd,
-        .attach_bpf_fd = (uint32_t)prog,
+    lc_bpf_prog_attach attach = {
+        .target_fd = (int32_t)cgfd,
+        .program_fd = (int32_t)prog,
         .attach_type = LB_BPF_CGROUP_DEVICE,
-        .attach_flags = 0,
+        .flags = 0,
     };
-    lc_sysret rc = lb_sys_bpf(LB_BPF_PROG_ATTACH, &attach, sizeof(attach));
+    lc_sysret rc = lc_kernel_bpf(LB_BPF_PROG_ATTACH, &attach, sizeof(attach));
     lc_kernel_close_file((int32_t)cgfd);
     lc_kernel_close_file((int32_t)prog);
     if (rc < 0)
@@ -329,7 +315,7 @@ static const char *device_filter_attach(const char *cg, const struct lb_dev_row 
 static const char *cgroup_create(const char *name, int pid, const container_config *config,
                                  const struct lb_dev_row *given) {
     char cg[MAX_PATH], path[MAX_PATH];
-    if (!cgroup_path(cg, name) || !path_join(path, sizeof(path), cg, "cgroup.controllers"))
+    if (!cgroup_path(cg, name) || lc_path_join(path, sizeof(path), cg, "cgroup.controllers").error)
         return "the path of the container's cgroup is too long";
 
     /* The controllers one at a time, at the root and below it: one that a
@@ -359,7 +345,7 @@ static const char *cgroup_create(const char *name, int pid, const container_conf
          * limit a process is killed, and does not go on in swap. */
         if (cgroup_write(cg, "memory.swap.max", config->swap[0] ? config->swap : "0") < 0) {
             char swap_path[MAX_PATH];
-            if (!path_join(swap_path, sizeof(swap_path), cg, "memory.swap.max") || path_exists(swap_path))
+            if (lc_path_join(swap_path, sizeof(swap_path), cg, "memory.swap.max").error || lc_file_exists(swap_path).value)
                 return "failed to set the swap limit";
             if (config->swap[0] && !streq(config->swap, "max"))
                 return "this kernel does not count swap for cgroups, and the container has a swap limit";
@@ -459,7 +445,7 @@ static void kill_pid(int pid) {
 /* Does the cgroup's own account say that no process is left in it? */
 static bool cgroup_is_empty(const char *cg) {
     char path[MAX_PATH], events[256];
-    if (!path_join(path, MAX_PATH, cg, "cgroup.events") ||
+    if (lc_path_join(path, MAX_PATH, cg, "cgroup.events").error ||
         read_file(path, events, sizeof(events)) <= 0)
         return false;
     for (const char *line = events; *line; ) {
@@ -512,7 +498,7 @@ static void each_cgroup_below(const char *cg, int depth, void (*fn)(const char *
             pos += reclen;
             bool dot = entry[0] == '.' && (entry[1] == '\0' || (entry[1] == '.' && entry[2] == '\0'));
             char path[MAX_PATH];
-            if (dot || type != CG_DIRENT_DIR || !path_join(path, sizeof(path), cg, entry))
+            if (dot || type != CG_DIRENT_DIR || lc_path_join(path, sizeof(path), cg, entry).error)
                 continue;
             each_cgroup_below(path, depth - 1, fn);
             fn(path, entry);
@@ -524,7 +510,7 @@ static void each_cgroup_below(const char *cg, int depth, void (*fn)(const char *
 static void kill_listed_in(const char *path, const char *entry) {
     (void)entry;
     char procs[MAX_PATH];
-    if (path_join(procs, sizeof(procs), path, "cgroup.procs"))
+    if (!lc_path_join(procs, sizeof(procs), path, "cgroup.procs").error)
         (void)each_listed_pid(procs, kill_pid);
 }
 
@@ -542,7 +528,7 @@ static bool cgroup_kill_all(const char *cg) {
     if (cgroup_write(cg, "cgroup.kill", "1") == 0)
         return true;
     char procs[MAX_PATH];
-    if (path_join(procs, sizeof(procs), cg, "cgroup.procs"))
+    if (!lc_path_join(procs, sizeof(procs), cg, "cgroup.procs").error)
         (void)each_listed_pid(procs, kill_pid);
     each_cgroup_below(cg, CGROUP_DEPTH_MAX, kill_listed_in);
     return false;
@@ -555,8 +541,8 @@ static bool cgroup_kill_all(const char *cg) {
  */
 static bool cgroup_end_all(const char *cg, int64_t deadline) {
     bool at_once = cgroup_kill_all(cg);
-    while (!cgroup_is_empty(cg) && monotonic_ms() < deadline) {
-        sleep_ms(10);
+    while (!cgroup_is_empty(cg) && lc_time_monotonic_ms() < deadline) {
+        lc_time_sleep_milliseconds(10);
         if (!at_once)
             (void)cgroup_kill_all(cg);
     }
@@ -573,9 +559,9 @@ static lc_sysret cgroup_remove_all(const char *cg, int64_t deadline) {
     for (;;) {
         each_cgroup_below(cg, CGROUP_DEPTH_MAX, remove_cgroup_dir);
         lc_sysret rc = lc_kernel_unlinkat(AT_FDCWD, cg, AT_REMOVEDIR);
-        if (rc != -LB_EBUSY || monotonic_ms() >= deadline)
+        if (rc != -LC_ERR_BUSY || lc_time_monotonic_ms() >= deadline)
             return rc;
-        sleep_ms(10);
+        lc_time_sleep_milliseconds(10);
         if (!cgroup_is_empty(cg))
             (void)cgroup_kill_all(cg);
     }
@@ -594,12 +580,12 @@ static int cgroup_destroy(const char *name) {
         return -1;
     }
 
-    if (!path_exists(cg)) return 0;
+    if (!lc_file_exists(cg).value) return 0;
 
-    int64_t deadline = monotonic_ms() + CGROUP_EMPTY_MS;
+    int64_t deadline = lc_time_monotonic_ms() + CGROUP_EMPTY_MS;
     (void)cgroup_end_all(cg, deadline);
     lc_sysret rc = cgroup_remove_all(cg, deadline);
-    if (rc < 0 && rc != -LB_ENOENT) {
+    if (rc < 0 && rc != -LC_ERR_NOENT) {
         char digits[16];
         fmt_int(digits, (int)-rc);
         print_str(STDERR, "Error: cannot remove the cgroup ");
@@ -659,19 +645,28 @@ static void remove_exec_cgroup_left(const char *path, const char *entry) {
     (void)lc_kernel_unlinkat(AT_FDCWD, path, AT_REMOVEDIR);     /* EBUSY while something is in it */
 }
 
-/* Make this process's exec cgroup below the container's: its path in cg. */
-static void exec_cgroup_make(const char *name, char cg[MAX_PATH]) {
-    char container_cg[MAX_PATH], self[16], started[32], entry[64];
+/* This process's exec, as its cgroup and the audit log name it:
+ * EXEC_CGROUP_PREFIX<pid>-<start time>. */
+static void exec_entry_name(char entry[64]) {
+    char self[16], started[32];
     int pid = lc_kernel_get_process_id();
     fmt_int(self, pid);
     if (proc_starttime(pid, started, sizeof(started)) < 0)
         die("Error: cannot read the start time of this process for the cgroup of the exec");
     bool cut = false;
-    size_t at = str_append(entry, 0, EXEC_CGROUP_PREFIX, sizeof(entry), &cut);
-    at = str_append(entry, at, self, sizeof(entry), &cut);
-    at = str_append(entry, at, "-", sizeof(entry), &cut);
-    (void)str_append(entry, at, started, sizeof(entry), &cut);
-    if (cut || !cgroup_path(container_cg, name) || !path_join(cg, MAX_PATH, container_cg, entry))
+    size_t at = str_append(entry, 0, EXEC_CGROUP_PREFIX, 64, &cut);
+    at = str_append(entry, at, self, 64, &cut);
+    at = str_append(entry, at, "-", 64, &cut);
+    (void)str_append(entry, at, started, 64, &cut);
+    if (cut)
+        die("Error: the path of the exec's cgroup is too long");
+}
+
+/* Make this process's exec cgroup below the container's: its path in cg. */
+static void exec_cgroup_make(const char *name, char cg[MAX_PATH]) {
+    char container_cg[MAX_PATH], entry[64];
+    exec_entry_name(entry);
+    if (!cgroup_path(container_cg, name) || lc_path_join(cg, MAX_PATH, container_cg, entry).error)
         die("Error: the path of the exec's cgroup is too long");
     lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, cg, 0755);
     if (rc < 0) {
@@ -692,9 +687,9 @@ static void exec_cgroup_make(const char *name, char cg[MAX_PATH]) {
  */
 static void exec_cgroup_end(const char *name, const char *cg, bool limited) {
     if (limited)
-        (void)cgroup_end_all(cg, monotonic_ms() + CGROUP_EMPTY_MS);
+        (void)cgroup_end_all(cg, lc_time_monotonic_ms() + CGROUP_EMPTY_MS);
     if (cgroup_is_empty(cg))
-        (void)cgroup_remove_all(cg, monotonic_ms() + 1000);
+        (void)cgroup_remove_all(cg, lc_time_monotonic_ms() + 1000);
     char container_cg[MAX_PATH];
     if (cgroup_path(container_cg, name))
         each_cgroup_below(container_cg, 1, remove_exec_cgroup_left);
@@ -711,11 +706,11 @@ static void exec_cgroup_end(const char *name, const char *cg, bool limited) {
  * it is kept as the monitors come and go; setup --teardown takes it away.
  */
 static void monitor_cgroup_make(char cg[MAX_PATH]) {
-    if (!path_join(cg, MAX_PATH, cfg_global.cgroup_base, MONITOR_CGROUP))
+    if (lc_path_join(cg, MAX_PATH, cfg_global.cgroup_base, MONITOR_CGROUP).error)
         die("Error: the path of the containers' monitors' cgroup is too long");
     (void)lc_kernel_mkdirat(AT_FDCWD, cfg_global.cgroup_base, 0755);
     lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, cg, 0755);
-    if (rc < 0 && rc != -LB_EEXIST) {
+    if (rc < 0 && rc != -LC_ERR_EXIST) {
         char digits[16];
         fmt_int(digits, (int)-rc);
         print_str(STDERR, "Error: cannot make the cgroup of the containers' monitors ");
@@ -732,8 +727,8 @@ static void monitor_cgroup_make(char cg[MAX_PATH]) {
  * has no cgroup.procs to write to. */
 static lc_sysret cgroup_enter(const char *cg) {
     char path[MAX_PATH], self[16];
-    if (!path_join(path, sizeof(path), cg, "cgroup.procs"))
-        return -LB_ENAMETOOLONG;
+    if (lc_path_join(path, sizeof(path), cg, "cgroup.procs").error)
+        return -LC_ERR_NAMETOOLONG;
     lc_sysret fd = lc_kernel_open_file(path, O_WRONLY | O_CLOEXEC, 0);
     if (fd < 0)
         return fd;
@@ -741,7 +736,7 @@ static lc_sysret cgroup_enter(const char *cg) {
     size_t len = lc_string_length(self);
     lc_sysret n = lc_kernel_write_bytes((int32_t)fd, self, len);
     lc_kernel_close_file((int32_t)fd);
-    return n == (lc_sysret)len ? 0 : n < 0 ? n : -LB_EIO;
+    return n == (lc_sysret)len ? 0 : n < 0 ? n : -LC_ERR_IO;
 }
 
 /* Move this process into a cgroup, the one of its exec. */
@@ -764,10 +759,10 @@ static void cgroup_join_self(const char *cg) {
  *   nothing, as no_new_privs keeps an execve from granting it.
  */
 static const int ALLOWED_CAPS[] = {
-    LB_CAP_CHOWN, LB_CAP_DAC_OVERRIDE, LB_CAP_FOWNER, LB_CAP_FSETID,
-    LB_CAP_KILL, LB_CAP_SETGID, LB_CAP_SETUID, LB_CAP_SETPCAP,
-    LB_CAP_NET_BIND_SERVICE, LB_CAP_SYS_CHROOT,
-    LB_CAP_AUDIT_WRITE,
+    CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_FSETID,
+    CAP_KILL, CAP_SETGID, CAP_SETUID, CAP_SETPCAP,
+    CAP_NET_BIND_SERVICE, CAP_SYS_CHROOT,
+    CAP_AUDIT_WRITE,
 };
 #define N_ALLOWED_CAPS (sizeof(ALLOWED_CAPS) / sizeof(ALLOWED_CAPS[0]))
 
@@ -790,29 +785,29 @@ static void drop_capabilities(void) {
 
     /* PR_CAPBSET_READ fails past the last capability this kernel knows */
     for (int cap = 0; cap < 64; cap++) {
-        lc_sysret held = lc_kernel_prctl(LB_PR_CAPBSET_READ, (uint64_t)cap, 0, 0, 0);
+        lc_sysret held = lc_kernel_prctl(PR_CAPBSET_READ, (uint64_t)cap, 0, 0, 0);
         if (held < 0)
             break;
         if (held == 1 && !(allowed & (1ULL << cap)) &&
-            lc_kernel_prctl(LB_PR_CAPBSET_DROP, (uint64_t)cap, 0, 0, 0) < 0)
+            lc_kernel_prctl(PR_CAPBSET_DROP, (uint64_t)cap, 0, 0, 0) < 0)
             die("Error: failed to drop a capability from the bounding set");
     }
 
     /* never more than the process has: capset cannot add to permitted */
-    struct lb_cap_header hdr = { LB_CAPABILITY_VERSION_3, 0 };
-    struct lb_cap_data sets[LB_CAPABILITY_WORDS];
-    if (lb_sys_capget(&hdr, sets) < 0)
+    lc_cap_header hdr = { LC_CAPABILITY_VERSION_3, 0 };
+    lc_cap_data sets[LC_CAPABILITY_U32S_3];
+    if (lc_kernel_capget(&hdr, sets) < 0)
         die("Error: failed to read the capability sets");
-    for (int word = 0; word < LB_CAPABILITY_WORDS; word++) {
+    for (int word = 0; word < LC_CAPABILITY_U32S_3; word++) {
         uint32_t keep = sets[word].permitted & (uint32_t)(allowed >> (32 * word));
         sets[word].effective = keep;
         sets[word].permitted = keep;
         sets[word].inheritable = 0;
     }
-    if (lb_sys_capset(&hdr, sets) < 0)
+    if (lc_kernel_capset(&hdr, sets) < 0)
         die("Error: failed to reduce the capability sets");
 
-    if (lc_kernel_prctl(LB_PR_CAP_AMBIENT, LB_PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0)
+    if (lc_kernel_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0)
         die("Error: failed to clear the ambient capability set");
 }
 
@@ -833,7 +828,7 @@ static void apply_seccomp(bool allow) {
 
     if (prog.len != (allow ? LB_SECCOMP_ALLOW_PROG_LEN : LB_SECCOMP_PROG_LEN))
         die("Error: seccomp program has an unexpected length");
-    if (lc_kernel_prctl(LB_PR_SET_SECCOMP, LB_SECCOMP_MODE_FILTER, (uint64_t)&prog, 0, 0) < 0)
+    if (lc_kernel_prctl(PR_SET_SECCOMP, LB_SECCOMP_MODE_FILTER, (uint64_t)&prog, 0, 0) < 0)
         die("Error: failed to install seccomp filter");
 }
 
@@ -845,71 +840,9 @@ static void apply_seccomp(bool allow) {
  */
 static void apply_sandbox(bool allow_list) {
     drop_capabilities();
-    if (lc_kernel_prctl(LB_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+    if (lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
         die("Error: failed to enable no_new_privs");
     apply_seccomp(allow_list);
-}
-
-/*
- * What a host tool runs under that is given bytes from somewhere else to
- * read, as gzip is a layer of an image (ROADMAP I.6): a fault in it that
- * such bytes reach is then a fault in a process that can do little.
- *
- *   - a network and an IPC namespace of its own, with nothing in them;
- *   - nobody's uid and gid and no supplementary group, so that no file of
- *     root's is its own;
- *   - no capability, in any set, and none to be had: the bounding set is
- *     emptied and no_new_privs is set;
- *   - a seccomp filter of gzip's calls (ROADMAP I.12), with execve of
- *     program alone, which is then run, and every other call answered
- *     ENOSYS: tighter than the allow-list a container has, which this was
- *     before.
- *
- * In a user namespace that maps no id for nobody, as one that an ordinary
- * user made for a test has none, the ids stay: its root is that user, and
- * the rest is done all the same. Any step that fails ends the process.
- */
-
-void sandbox_host_tool(const char *program) {
-    if (lc_kernel_unshare(CLONE_NEWNET | CLONE_NEWIPC) < 0)
-        die("Error: cannot give a host tool a network of its own, with nothing in it");
-    for (int cap = 0; cap < 64; cap++) {
-        lc_sysret held = lc_kernel_prctl(LB_PR_CAPBSET_READ, (uint64_t)cap, 0, 0, 0);
-        if (held < 0)
-            break;
-        if (held == 1 && lc_kernel_prctl(LB_PR_CAPBSET_DROP, (uint64_t)cap, 0, 0, 0) < 0)
-            die("Error: failed to drop a capability from a host tool's bounding set");
-    }
-    /* setgroups is refused in a user namespace that an ordinary user made;
-     * the groups there are that user's own */
-    lc_sysret rc = lc_kernel_setgroups(0, NULL);
-    if (rc < 0 && rc != -LB_EPERM)
-        die("Error: failed to drop a host tool's groups");
-    rc = lc_kernel_setgid(NOBODY_ID);
-    if (rc < 0 && rc != -LB_EINVAL)
-        die("Error: failed to make a host tool's group nobody's");
-    rc = lc_kernel_setuid(NOBODY_ID);
-    if (rc < 0 && rc != -LB_EINVAL)
-        die("Error: failed to make a host tool's user nobody");
-
-    struct lb_cap_header hdr = { LB_CAPABILITY_VERSION_3, 0 };
-    struct lb_cap_data sets[LB_CAPABILITY_WORDS] = { 0 };
-    if (lb_sys_capset(&hdr, sets) < 0)
-        die("Error: failed to empty a host tool's capability sets");
-    if (lc_kernel_prctl(LB_PR_CAP_AMBIENT, LB_PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0)
-        die("Error: failed to clear a host tool's ambient capability set");
-    if (lc_kernel_prctl(LB_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
-        die("Error: failed to enable no_new_privs for a host tool");
-    /* the calls of gzip, and of no other program: tighter than the allow-list
-     * a container has, which was this filter before I.12 */
-    static struct lb_sock_filter filter[LB_SECCOMP_GZIP_PROG_LEN];
-    struct lb_sock_fprog prog = {
-        .len = (uint16_t)lb_seccomp_build_gzip(filter, (uint64_t)(uintptr_t)program),
-        .filter = filter,
-    };
-    if (prog.len != LB_SECCOMP_GZIP_PROG_LEN ||
-        lc_kernel_prctl(LB_PR_SET_SECCOMP, LB_SECCOMP_MODE_FILTER, (uint64_t)&prog, 0, 0) < 0)
-        die("Error: failed to install the seccomp filter of a host tool");
 }
 
 /* ─── Security: /proc masking ───────────────────────────────────────────── */
@@ -917,14 +850,14 @@ void sandbox_host_tool(const char *program) {
 /* Cover a path: a directory with an empty read-only tmpfs, anything else
  * with /dev/null. What this kernel does not have is left out. */
 static void mask_path(const char *path) {
-    struct lb_statx stx;
-    lc_sysret rc = lb_sys_statx(AT_FDCWD, path, 0, LB_STATX_TYPE, &stx);
-    if (rc == -LB_ENOENT)
+    lc_file_info stx;
+    lc_sysret rc = -lc_file_stat_at(AT_FDCWD, path, 0, &stx).error;
+    if (rc == -LC_ERR_NOENT)
         return;
     if (rc < 0)
         die2("Error: cannot examine a path that must be masked: ", path);
 
-    if ((stx.stx_mode & LB_S_IFMT) == LB_S_IFDIR)
+    if (stx.type == LC_DT_DIR)
         require_mount("tmpfs", path, "tmpfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=555");
     else
         require_mount("/dev/null", path, NULL, MS_BIND, NULL);
@@ -950,7 +883,7 @@ static void mask_proc_paths(void) {
         "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys",
     };
     for (size_t i = 0; i < sizeof(read_only) / sizeof(read_only[0]); i++) {
-        if (!path_exists(read_only[i]))
+        if (!lc_file_exists(read_only[i]).value)
             continue;
         require_mount(read_only[i], read_only[i], NULL, MS_BIND, NULL);
         require_mount(NULL, read_only[i], NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
@@ -991,10 +924,10 @@ static const char *io_disk_problem(const char *limit) {
     while (limit[i] && limit[i] != ' ' && pos + 1 < sizeof(path))
         path[pos++] = limit[i++];
     path[pos] = '\0';
-    if (!path_exists(path))
+    if (!lc_file_exists(path).value)
         return "there is no block device with that number on this host";
     char partition[80];
-    if (!path_join(partition, sizeof(partition), path, "partition") || path_exists(partition))
+    if (lc_path_join(partition, sizeof(partition), path, "partition").error || lc_file_exists(partition).value)
         return "that is a partition, and the kernel limits only whole disks";
     return NULL;
 }
@@ -1170,7 +1103,7 @@ static const char *write_etc_files(const char *root, const char *name, const cha
 static bool overlay_dirs(const char *name, char work[MAX_PATH], char merged[MAX_PATH]) {
     char cdir[MAX_PATH];
     container_dir_path(cdir, name);
-    return path_join(work, MAX_PATH, cdir, ".work") && path_join(merged, MAX_PATH, cdir, ".merged");
+    return !lc_path_join(work, MAX_PATH, cdir, ".work").error && !lc_path_join(merged, MAX_PATH, cdir, ".merged").error;
 }
 
 #define OVERLAY_CANNOT_MOUNT 3
@@ -1281,19 +1214,17 @@ static int in_overlay(const struct overlay_job *job) {
         }
         lc_kernel_exit(0);
     }
-    int32_t status = 0;
-    lc_sysret got;
-    do {
-        got = lc_kernel_wait_for_child((int32_t)child, &status, 0);
-    } while (got == -LB_EINTR);
-    return got == child ? exit_code_from_status(status) : 1;
+    lc_wait_status status;
+    return wait_child((int32_t)child, &status) == 0 ? lc_wait_status_exit_code(&status) : 1;
 }
 
 static bool overlay_mounts_here(const char *name, const container_config *userns) {
     char cdir[MAX_PATH], lower[MAX_PATH], upper[MAX_PATH], work[MAX_PATH], merged[MAX_PATH], options[4 * MAX_PATH];
     container_dir_path(cdir, name);
-    if (!path_join(lower, sizeof(lower), cdir, ".try-lower") || !path_join(upper, sizeof(upper), cdir, ".try-upper") ||
-        !path_join(work, sizeof(work), cdir, ".try-work") || !path_join(merged, sizeof(merged), cdir, ".try-root"))
+    if (lc_path_join(lower, sizeof(lower), cdir, ".try-lower").error ||
+        lc_path_join(upper, sizeof(upper), cdir, ".try-upper").error ||
+        lc_path_join(work, sizeof(work), cdir, ".try-work").error ||
+        lc_path_join(merged, sizeof(merged), cdir, ".try-root").error)
         return false;
     const char *dirs[] = { lower, upper, work, merged };
     bool made = true;
@@ -1314,7 +1245,7 @@ static bool overlay_mounts_here(const char *name, const container_config *userns
     };
     bool mounts = made && !cut && in_overlay(&job) == 0;
     for (size_t i = 0; i < 4; i++)
-        if (path_exists(dirs[i]))
+        if (lc_file_exists(dirs[i]).value)
             require_rm_rf(dirs[i]);
     return mounts;
 }
@@ -1337,7 +1268,7 @@ static int overlay_etc(const char *name, const container_config *cfg, const char
         return 1;
     /* the upper layer is there already when import unpacked a layer into it */
     lc_sysret made = lc_kernel_mkdirat(AT_FDCWD, upper, 0755);
-    if ((made < 0 && !(former && made == -LB_EEXIST)) || lc_kernel_mkdirat(AT_FDCWD, work, MODE_PRIVATE_DIR) < 0 ||
+    if ((made < 0 && !(former && made == -LC_ERR_EXIST)) || lc_kernel_mkdirat(AT_FDCWD, work, MODE_PRIVATE_DIR) < 0 ||
         lc_kernel_mkdirat(AT_FDCWD, merged, MODE_PRIVATE_DIR) < 0)
         return 1;
     /* the root of the merged tree is the upper layer's: the container's root's */
@@ -1357,7 +1288,7 @@ static int overlay_etc(const char *name, const container_config *cfg, const char
     if (code == OVERLAY_CANNOT_MOUNT) {
         /* nothing was written: the copy goes where the upper layer was */
         (void)lc_kernel_unlinkat(AT_FDCWD, merged, AT_REMOVEDIR);
-        if (path_exists(work))
+        if (lc_file_exists(work).value)
             require_rm_rf(work);
     }
     return code;
@@ -1423,8 +1354,9 @@ static const char *make_resolv(container_config *cfg, char dns[MAX_DNS][16], int
 static const char *const create_value_options[] = {
     "--mem", "--swap", "--pids", "--cpu", "--io-max", "--vol", "--rootfs", "--base", "--seccomp", "--net",
     "--oom-score", "--ttl", "--link", "--dns", "--profile", "--workspace", "--device", "-p", "--publish",
+    "--restart", "--log-size",
 };
-static const char *const create_flag_options[] = { "--userns", "--read-only", "--copy", "--privileged", "--gpu" };
+static const char *const create_flag_options[] = { "--userns", "--read-only", "--copy", "--privileged", "--gpu", "--ipv6" };
 
 /*
  * --profile agent (ROADMAP 8.10): what this phase built, with one switch. A
@@ -1441,6 +1373,9 @@ static void agent_profile(container_config *cfg, bool net_given, bool full_copy)
         die("Error: --profile agent refuses --link");
     if (net_given && cfg->net == NET_NAT)
         die("Error: --profile agent refuses --net nat");
+    /* by the maintainer's word of 2026-11-25: its rules are IPv4's (N.3) */
+    if (cfg->ipv6)
+        die("Error: --profile agent refuses --ipv6: an agent's box has IPv4 alone");
     if (!cfg->seccomp_allow)
         die("Error: --profile agent refuses --seccomp deny");
     if (full_copy)
@@ -1488,7 +1423,7 @@ static void add_workspace(container_config *cfg, const char *dir) {
         if (*c == ':')
             die2("Error: --workspace takes a directory whose path has no ':', as a volume's has none: ", dir);
     }
-    if (!path_is_directory(dir))
+    if (!lc_file_is_directory(dir).value)
         die2("Error: --workspace takes a directory that is there: ", dir);
     char spec[MAX_PATH + sizeof(WORKSPACE_DIR) + 1];
     size_t at = 0;
@@ -1569,7 +1504,7 @@ static int upper_whole_keep(const char *name);
 enum { LIMIT_MEM, LIMIT_SWAP, LIMIT_PIDS, LIMIT_CPU };
 
 static bool limit_amount(int kind, const char *text, uint64_t *amount) {
-    int64_t count;
+    int count;
     int quota;
     switch (kind) {
     case LIMIT_MEM:
@@ -1580,7 +1515,7 @@ static bool limit_amount(int kind, const char *text, uint64_t *amount) {
             *amount = UINT64_MAX;
             return true;
         }
-        if (!pids_limit_ok(text) || !parse_number(text, 1, PIDS_LIMIT_MAX, &count))
+        if (!pids_limit_ok(text) || !parse_int_in(text, 1, PIDS_LIMIT_MAX, &count))
             return false;
         *amount = (uint64_t)count;
         return true;
@@ -1742,6 +1677,8 @@ static void cmd_create(int argc, char **argv) {
             cfg.read_only = true;
         } else if (streq(opt, "--gpu")) {
             cfg.gpu = true;
+        } else if (streq(opt, "--ipv6")) {
+            cfg.ipv6 = true;
         } else if (streq(opt, "--oom-score")) {
             const char *value = option_value(argc, argv, &i);
             if (!parse_oom_score(value, &cfg.oom_score))
@@ -1750,6 +1687,16 @@ static void cmd_create(int argc, char **argv) {
             const char *value = option_value(argc, argv, &i);
             if (!parse_duration_ms(value, &cfg.ttl_ms) || !str_copy(cfg.ttl, value, sizeof(cfg.ttl)))
                 die2("Error: --ttl takes a duration above 0 and up to 365d, such as 30m or 8h: ", value);
+        } else if (streq(opt, "--log-size")) {
+            const char *value = option_value(argc, argv, &i);
+            uint64_t bytes;
+            if (!parse_log_size(value, &bytes) || !str_copy(cfg.log_size, value, sizeof(cfg.log_size)))
+                die2("Error: --log-size takes a size of " LOG_SIZE_MIN_TEXT " or more, such as 16M, or max: ", value);
+        } else if (streq(opt, "--restart")) {
+            const char *value = option_value(argc, argv, &i);
+            if (!parse_restart_policy(value, &cfg.restart, &cfg.restart_tries))
+                die2("Error: --restart takes no, always, on-failure or on-failure:<n> of 1 to "
+                     STRINGIFY(RESTART_TRIES_MAX) ": ", value);
         } else if (streq(opt, "--vol")) {
             const char *value = option_value(argc, argv, &i);
             volume_spec vol = {0};
@@ -1802,9 +1749,9 @@ static void cmd_create(int argc, char **argv) {
         uint32_t major, minor, group;
         const char *refused = device_check(&cfg.devs[d], cfg.profile == PROFILE_AGENT, &major, &minor);
         /* and with --userns, one that it could open (ROADMAP G.2) */
-        struct lb_statx stx;
+        lc_file_info stx;
         if (!refused && cfg.userns &&
-            lb_sys_statx(AT_FDCWD, cfg.devs[d].host, 0, LB_STATX_TYPE | LB_STATX_MODE | LB_STATX_GID, &stx) == 0)
+            !lc_file_stat_at(AT_FDCWD, cfg.devs[d].host, 0, &stx).error)
             refused = device_userns_group(cfg.devs[d].host, &stx, cfg.devs[d].ro, &group);
         if (refused)
             die2("Error: --device: ", refused);
@@ -1846,12 +1793,22 @@ static void cmd_create(int argc, char **argv) {
             "firewall = false; create the container with --net nat or --net none");
     if (cfg.net == NET_PROXY && !cfg_global.firewall)
         die("Error: --net proxy needs lightbox's firewall rules, and lightbox.conf has firewall = false");
+    /* --ipv6 (ROADMAP N.3): with nat and outside, on a host that opted in */
+    if (cfg.ipv6) {
+        if (cfg.net == NET_NONE)
+            die("Error: a container with --net none has no network for --ipv6");
+        if (cfg.net == NET_PROXY)
+            die("Error: a container with --net proxy reaches its proxy over IPv4 and nothing else: no --ipv6");
+        const char *wrong = ipv6_unusable();
+        if (wrong)
+            die2("Error: --ipv6 cannot be given here: ", wrong);
+    }
 
     /* check if container already exists */
     char cdir[MAX_PATH], root[MAX_PATH];
     container_dir_path(cdir, name);
     container_root(root, name);
-    if (path_exists(cdir)) die2("Error: container already exists: ", name);
+    if (lc_file_exists(cdir).value) die2("Error: container already exists: ", name);
 
     /* The base must be a directory with something in it. A link to one is
      * followed. Checked before anything is created, so a refusal leaves
@@ -1859,18 +1816,18 @@ static void cmd_create(int argc, char **argv) {
     if (base_id) {
         /* the snapshot's files are the base, for a copy too; it is looked at
          * once more with the store locked, when no base rm can come between */
-        if (!base_rootfs_path(cfg_global.rootfs, base_id) || !path_is_directory(cfg_global.rootfs))
+        if (!base_rootfs_path(cfg_global.rootfs, base_id) || !lc_file_is_directory(cfg_global.rootfs).value)
             die2("Error: there is no base snapshot ", base_id);
     } else if (!create_image) {
-        struct lb_statx stx;
-        if (lb_sys_statx(AT_FDCWD, cfg_global.rootfs, 0, LB_STATX_TYPE, &stx) < 0)
+        lc_file_info stx;
+        if (lc_file_stat_at(AT_FDCWD, cfg_global.rootfs, 0, &stx).error)
             die2("Error: base rootfs does not exist: ", cfg_global.rootfs);
-        if ((stx.stx_mode & LB_S_IFMT) != LB_S_IFDIR)
+        if (stx.type != LC_DT_DIR)
             die2("Error: base rootfs is not a directory: ", cfg_global.rootfs);
-        int empty = dir_is_empty(cfg_global.rootfs);
-        if (empty < 0)
+        lc_result empty = lc_directory_is_empty(cfg_global.rootfs);
+        if (empty.error)
             die2("Error: base rootfs cannot be read: ", cfg_global.rootfs);
-        if (empty)
+        if (empty.value)
             die2("Error: base rootfs is empty: ", cfg_global.rootfs);
         if (image_layout_at(cfg_global.rootfs)) {
             print_str(STDERR, "Error: the base is an image and no root filesystem: ");
@@ -1884,7 +1841,7 @@ static void cmd_create(int argc, char **argv) {
     /* One create at a time: what one decides about names and addresses holds
      * until it is done. */
     store_lock();
-    if (base_id && !path_is_directory(cfg_global.rootfs))
+    if (base_id && !lc_file_is_directory(cfg_global.rootfs).value)
         die2("Error: there is no base snapshot ", base_id);
     /* A link to a container of --net proxy would be a way out of it. The
      * firewall drops what the bridge would switch to or from one, whatever
@@ -1893,7 +1850,7 @@ static void cmd_create(int argc, char **argv) {
         static container_config peer;
         char peer_dir[MAX_PATH];
         container_dir_path(peer_dir, cfg.links[i]);
-        if (path_exists(peer_dir) && container_config_load(cfg.links[i], &peer) == NULL && peer.net == NET_PROXY)
+        if (lc_file_exists(peer_dir).value && container_config_load(cfg.links[i], &peer) == NULL && peer.net == NET_PROXY)
             die2("Error: --link names a container of --net proxy, which reaches its proxy and nothing else: ",
                  cfg.links[i]);
     }
@@ -1945,14 +1902,14 @@ static void cmd_create(int argc, char **argv) {
     container_forget_run(name);
     char creating[MAX_PATH];
     container_creating_path(creating, name);
-    if (write_file_atomic(creating, "", MODE_PRIVATE_FILE) != 0) {
+    if (write_text(creating, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
         create_err = "failed to mark the container as being created";
         goto fail_create;
     }
     if (create_runner[0]) {
         char runner[MAX_PATH];
         container_runner_path(runner, name);
-        if (write_file_atomic(runner, create_runner, MODE_PRIVATE_FILE) != 0) {
+        if (write_text(runner, create_runner, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
             create_err = "failed to write which run the box is of";
             goto fail_create;
         }
@@ -2031,11 +1988,11 @@ static void cmd_create(int argc, char **argv) {
          * that link, and everything written to it would land in the base. A
          * reflink where the filesystem has them. */
         char base_contents[MAX_PATH + 4];
-        if (!path_join(base_contents, sizeof(base_contents), cfg_global.rootfs, ".")) {
+        if (lc_path_join(base_contents, sizeof(base_contents), cfg_global.rootfs, ".").error) {
             create_err = "the path of the base is too long";
             goto fail_create;
         }
-        if (path_exists(root))
+        if (lc_file_exists(root).value)
             require_rm_rf(root);
         /* a copy for a container with --userns is idmapped when it starts:
          * the filesystem has to have idmapped mounts, which is looked at
@@ -2046,8 +2003,8 @@ static void cmd_create(int argc, char **argv) {
                 lc_kernel_exit(lc_kernel_unshare(CLONE_NEWNS) == 0 &&
                                lc_kernel_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 &&
                                idmap_in_place(cdir, cfg.uid_start, cfg.gid_start, false) == 0 ? 0 : 1);
-            int32_t status = 1;
-            if (pid < 0 || wait_child((int32_t)pid, &status) < 0 || exit_code_from_status(status) != 0)
+            lc_wait_status status;
+            if (pid < 0 || wait_child((int32_t)pid, &status) < 0 || lc_wait_status_exit_code(&status) != 0)
                 goto fail_create;   /* said */
         }
         const char *reflink[] = { "cp", "-a", "--reflink=auto", base_contents, root, NULL };
@@ -2062,7 +2019,7 @@ static void cmd_create(int argc, char **argv) {
                 goto fail_create;
             }
         } else if (run_cmd_quiet(tool_path_cp(), reflink) != 0) {
-            if (path_exists(root))
+            if (lc_file_exists(root).value)
                 require_rm_rf(root);
             if (run_cmd(tool_path_cp(), plain) != 0) {
                 create_err = "failed to copy rootfs";
@@ -2077,7 +2034,7 @@ static void cmd_create(int argc, char **argv) {
     /* store IP: none for --net none */
     char ip_path[MAX_PATH];
     container_ip_path(ip_path, name);
-    if (ip[0] && write_file_atomic(ip_path, ip, MODE_PRIVATE_FILE) < 0) {
+    if (ip[0] && write_text(ip_path, ip, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
         create_err = "failed to write IP metadata";
         goto fail_create;
     }
@@ -2085,16 +2042,17 @@ static void cmd_create(int argc, char **argv) {
     /* what it was given to ask for names, for reset to write again */
     char resolv_path[MAX_PATH];
     container_resolv_path(resolv_path, name);
-    if (write_file_atomic(resolv_path, resolv, MODE_PRIVATE_FILE) < 0) {
+    if (write_text(resolv_path, resolv, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
         create_err = "failed to keep what the container's resolv.conf says";
         goto fail_create;
     }
 
     /* write config, with the id the audit log knows the box by */
-    if (!random_hex(cfg.id, BOX_ID_LEN / 2)) {
+    if (lc_random_hex(cfg.id, BOX_ID_LEN).error) {
         create_err = "cannot draw an id for the container";
         goto fail_create;
     }
+    cfg.id[BOX_ID_LEN] = '\0';
     create_err = container_config_save(name, &cfg);
     if (create_err)
         goto fail_create;
@@ -2112,7 +2070,7 @@ static void cmd_create(int argc, char **argv) {
     }
 
     /* made: and with no runtime record, stopped */
-    if (remove_file_durably(creating) != 0) {
+    if (lc_file_remove_durable(creating).error) {
         create_err = "failed to mark the container as created";
         goto fail_create;
     }
@@ -2178,11 +2136,6 @@ static void cmd_import(int argc, char **argv) {
                      "and its settings; nothing goes with it but --force, and this does not: ", argv[i]);
     image_open(argv[0], &img);
     require_root("import");
-    for (int i = 0; i < img.nlayers; i++)
-        if (img.layers[i].gzip) {
-            require_tool("gzip", tool_path_gzip());
-            break;
-        }
     if (replace) {
         import_replace(&img, argv[1], force);
         return;
@@ -2229,6 +2182,16 @@ struct child_args {
     int32_t      report_rd, report_wr;      /* init writes the second */
     int32_t      starter_signals;           /* the command's signalfd, or -1 */
     int32_t      null_fd, log_fd;           /* init's standard streams once it is built; -1: the command's */
+    /* With a monitor, the box's output is a pipe that the monitor writes the
+     * log from (ROADMAP M.3), and log_fd is init's to write the log with only
+     * where the monitor is gone. relay_fd is the monitor's own descriptor of
+     * the log, read-write, at log_path; -1: no relay, and init's streams are
+     * log_fd. The pipes' ends are filled in by init_spawn_monitored. */
+    int32_t      relay_fd;
+    const char  *log_path;
+    uint64_t     log_half;                  /* the most console.log holds, half the box's log_size; 0: no cap */
+    int32_t      out_rd, out_wr;            /* the pipe the box writes into; -1: none */
+    int32_t      life_rd, life_wr;          /* the monitor holds the second: the first hangs up when it is gone */
     int32_t      exit_fd;                   /* where init says how it ended; -1: nowhere */
     const char  *name;
     const container_config *config;         /* read by the command, before the clone */
@@ -2247,7 +2210,22 @@ struct child_args {
     uint32_t     address;                   /* eth0's, on the network of prefix bits */
     int          prefix;
     uint32_t     gateway;                   /* the bridge's, eth0's default route */
+    bool         has6;                      /* --ipv6: eth0 has address6/64 too, and the route through gateway6 */
+    uint8_t      address6[16];
+    uint8_t      gateway6[16];
+    /* the boxes of its links that have an address, as permanent neighbours,
+     * of IPv6 too with has6 (ROADMAP N.4) */
+    uint32_t     peers[MAX_LINKS];
+    uint8_t      peers6[MAX_LINKS][16];
+    int          npeers;
     int          stop_grace;                /* seconds the container gets to end, unless a stop says otherwise */
+    /* The mount namespace start was run in, where start made the root of a
+     * --userns box in one of its own: the monitor goes back to it once init
+     * is cloned (M.2); -1: start has no other. */
+    int32_t      host_mnt_fd;
+    bool         can_restart;               /* the monitor holds restart_fd, a sealed copy of lightbox (M.2) */
+    int32_t      restart_fd;
+    int          restarts;                  /* the restarts in a row this start is the last of */
     int          privileged;
     int          read_only;
     bool         seccomp_allow;             /* the allow-list profile; false: the deny-list */
@@ -2291,7 +2269,7 @@ static void close_all_but(const int32_t *keep, size_t count) {
                 next = keep[i];
         }
         uint32_t last = next < 0 ? ~0U : (uint32_t)next - 1;
-        if (last >= from && lb_sys_close_range(from, last, 0) < 0) {
+        if (last >= from && lc_kernel_close_range(from, last, 0) < 0) {
             /* no close_range here: one at a time, as far as descriptors
              * usually go */
             for (uint32_t fd = from; fd <= last && fd < 4096; fd++)
@@ -2304,9 +2282,23 @@ static void close_all_but(const int32_t *keep, size_t count) {
 }
 
 /*
+ * Every signal's action back to its default, but SIGKILL's and SIGSTOP's,
+ * which none can change. An ignored signal is the one action that outlives
+ * execve, and whoever ran lightbox may have ignored some: nohup ignores
+ * SIGHUP, and a CI runner may ignore SIGPIPE, under which `yes | head` does
+ * not end. A box's programs start as they would on a host of their own.
+ */
+static void signals_to_default(void) {
+    for (int32_t sig = 1; sig <= 64; sig++)
+        if (sig != LC_SIGKILL && sig != LC_SIGSTOP)
+            (void)lc_kernel_reset_signal(sig);
+}
+
+/*
  * The first thing init does.
  *
- * Its signals are blocked from here on and read from a signalfd later. The
+ * Its signals are blocked from here on and read from a signalfd later, each
+ * with its default action, whatever the command that started it ignored. The
  * kernel drops a signal sent to a namespace's init that init neither blocks
  * nor handles, and one that arrives while the container is being built, or
  * while its hook runs, has to be acted on. SIGPIPE is blocked so that writing
@@ -2323,16 +2315,17 @@ static void close_all_but(const int32_t *keep, size_t count) {
  * Then init waits for the command's first byte.
  */
 static void init_begin(const struct child_args *ca) {
-    uint64_t blocked = supervisor_signal_mask() | sigmask_from_signal(LB_SIGPIPE);
+    uint64_t blocked = supervisor_signal_mask() | sigmask_from_signal(LC_SIGPIPE);
     if (lc_kernel_set_signal_mask(LC_SIG_SETMASK, &blocked, NULL) < 0)
         die("Error: failed to block init's signals");
+    signals_to_default();
 
     /* Init holds descriptors of files on the host: its log, and the record
      * of how it ends. They are init's alone, and a process in the container
      * must not get at them by way of init. Not dumpable, init is nobody's to
      * trace or to look into under /proc but the host's root. Programs that
      * init starts are dumpable again once they are executed. */
-    if (lc_kernel_prctl(LB_PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+    if (lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
         die("Error: failed to close init to the processes it will start");
 
     if (lc_kernel_create_session() < 0)
@@ -2345,8 +2338,11 @@ static void init_begin(const struct child_args *ca) {
     if (ca->starter_signals >= 0)
         lc_kernel_close_file(ca->starter_signals);
     /* and the volumes the command took, which build_container attaches */
-    int32_t keep[5 + MAX_VOLS + MAX_DEVICES + NVIDIA_FILES_MAX] = { ca->go_rd, ca->report_wr, ca->null_fd, ca->log_fd, ca->exit_fd };
-    size_t nkeep = 5;
+    /* with a monitor, the pipe the box writes into, which it reads where the
+     * monitor is gone, and the pipe that says so (ROADMAP M.3) */
+    int32_t keep[8 + MAX_VOLS + MAX_DEVICES + NVIDIA_FILES_MAX] = { ca->go_rd, ca->report_wr, ca->null_fd, ca->log_fd,
+                                                                    ca->exit_fd, ca->out_rd, ca->out_wr, ca->life_rd };
+    size_t nkeep = 8;
     for (int i = 0; ca->volumes && i < ca->nvolumes; i++)
         keep[nkeep++] = ca->volumes[i].tree;
     /* and the devices', which build_container attaches */
@@ -2361,14 +2357,15 @@ static void init_begin(const struct child_args *ca) {
 }
 
 /* Reap every child that has ended. True when the hook was one of them, with
- * its wait status in *hook_status. */
-static bool reap_children(int32_t hook_pid, int32_t *hook_status) {
+ * how it ended in *hook_status. */
+static bool reap_children(int32_t hook_pid, lc_wait_status *hook_status) {
     bool hook_ended = false;
     for (;;) {
-        int32_t status;
-        lc_sysret pid = lc_kernel_wait_for_child(-1, &status, WNOHANG);
-        if (pid <= 0)
+        lc_wait_status status;
+        lc_result reaped = lc_process_wait_pid(-1, LC_WAIT_NOHANG, &status);
+        if (reaped.error || reaped.value <= 0)
             break;
+        int32_t pid = (int32_t)reaped.value;
         if (hook_pid > 0 && pid == hook_pid) {
             hook_ended = true;
             *hook_status = status;
@@ -2430,7 +2427,7 @@ static int proxy_environment(const container_config *config, uint32_t gateway,
 #define NVIDIA_PATH_ENV  BOX_PATH_ENV ":" NVIDIA_DIR "/bin"
 #define NVIDIA_LIB_ENV   "LD_LIBRARY_PATH=" NVIDIA_DIR "/lib"
 static bool nvidia_given(bool gpu) {
-    return gpu && path_is_directory(NVIDIA_DIR "/lib");
+    return gpu && lc_file_is_directory(NVIDIA_DIR "/lib").value;
 }
 
 /*
@@ -2473,8 +2470,80 @@ static void cleanup_old_root_or_die(void) {
         die("Error: failed to unmount /.old_root");
     if (lc_kernel_unlinkat(AT_FDCWD, "/.old_root", AT_REMOVEDIR) < 0)
         die("Error: failed to remove /.old_root");
-    if (path_exists("/.old_root"))
+    if (lc_file_exists("/.old_root").value)
         die("Error: /.old_root is still reachable after cleanup");
+}
+
+/*
+ * Where the box's output goes when its monitor is gone (ROADMAP M.3). The
+ * monitor writes the log from the pipe that the box writes into, and holds
+ * the write end of a pipe whose read end init holds. When that pipe hangs
+ * up, the monitor was killed, as root can: init writes the log from then on,
+ * from the same pipe, stamped as the monitor wrote it but without its cap,
+ * so that the box never waits on a pipe nobody reads. Init's own lines go
+ * into the log directly from then on, unstamped, so that init never waits on
+ * a pipe that it alone reads.
+ */
+static struct {
+    int32_t life_rd;            /* -1: none, or the monitor is gone */
+    int32_t out_rd;             /* -1: none, or at its end */
+    int32_t log_fd;
+    bool taken;                 /* init writes the log */
+    struct log_writer log;
+} init_relay = { .life_rd = -1, .out_rd = -1, .log_fd = -1 };
+
+static void init_take_relay(void) {
+    lc_kernel_close_file(init_relay.life_rd);
+    init_relay.life_rd = -1;
+    init_relay.taken = true;
+    (void)lc_kernel_duplicate_fd(init_relay.log_fd, STDOUT, 0);
+    (void)lc_kernel_duplicate_fd(init_relay.log_fd, STDERR, 0);
+    /* where the monitor's last line ended is not known to init, which cannot
+     * read the log: its note begins a line of its own */
+    init_relay.log = (struct log_writer){ .fd = init_relay.log_fd, .at_line_start = false };
+    log_say(&init_relay.log, "the container's monitor is gone; init writes its log from here on, without its cap");
+}
+
+static void init_relay_step(void) {
+    if (init_relay.taken && init_relay.out_rd >= 0 && log_relay(&init_relay.log, init_relay.out_rd) == LOG_RELAY_END) {
+        lc_kernel_close_file(init_relay.out_rd);
+        init_relay.out_rd = -1;
+    }
+}
+
+/* Init's wait: true when its signalfd has something to read, false when ms
+ * have gone by first (ms < 0: no limit). The box's output is written
+ * meanwhile, where init writes it. */
+static bool init_wait(int32_t sfd, int64_t ms) {
+    int64_t until = ms >= 0 ? lc_time_monotonic_ms() + ms : 0;
+    for (;;) {
+        lc_pollfd fds[2] = { { .fd = sfd, .events = POLLIN, .revents = 0 }, { .fd = -1, .events = POLLIN, .revents = 0 } };
+        if (init_relay.life_rd >= 0)
+            fds[1].fd = init_relay.life_rd;
+        else if (init_relay.taken)
+            fds[1].fd = init_relay.out_rd;
+        lc_timespec wait = { 0, 0 };
+        if (ms >= 0) {
+            int64_t left = until - lc_time_monotonic_ms();
+            if (left > 0)
+                wait = (lc_timespec){ .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
+        }
+        lc_sysret ready = lc_kernel_ppoll(fds, 2, ms >= 0 ? &wait : NULL, NULL, 0);
+        if (ready == -LC_ERR_INTR)
+            continue;
+        if (ready < 0)
+            die("Error: failed to wait for init's signals");
+        if (fds[1].revents) {
+            if (fds[1].fd == init_relay.life_rd)
+                init_take_relay();
+            else
+                init_relay_step();
+        }
+        if (fds[0].revents)
+            return true;
+        if (ms >= 0 && lc_time_monotonic_ms() >= until)
+            return false;
+    }
 }
 
 /*
@@ -2499,22 +2568,22 @@ static void shut_down(int32_t sfd, int grace_seconds) {
         return;
 
     lc_kernel_send_signal(-1, SIGTERM);
-    lc_kernel_send_signal(-1, LB_SIGCONT);
+    lc_kernel_send_signal(-1, LC_SIGCONT);
 
-    int64_t deadline = monotonic_ms() + (int64_t)grace_seconds * 1000;
+    int64_t deadline = lc_time_monotonic_ms() + (int64_t)grace_seconds * 1000;
     for (;;) {
-        int32_t unused = 0;
+        lc_wait_status unused;
         (void)reap_children(0, &unused);
-        if (lc_kernel_send_signal(-1, 0) == -LB_ESRCH)
+        if (lc_kernel_send_signal(-1, 0) == -LC_ERR_SRCH)
             return;
 
-        int64_t left = deadline - monotonic_ms();
+        int64_t left = deadline - lc_time_monotonic_ms();
         if (left <= 0) {
             say_with_number("lightbox: not everything in the container ended within ", grace_seconds,
                             " s of SIGTERM; killing what is left\n");
             return;
         }
-        if (readable_within(sfd, left < 100 ? left : 100)) {
+        if (init_wait(sfd, left < 100 ? left : 100)) {
             /* a child ended, or someone asks again: either way, look again */
             lc_signal_info si;
             (void)lc_kernel_read_retry(sfd, &si, sizeof(si));
@@ -2536,13 +2605,6 @@ static void shut_down(int32_t sfd, int grace_seconds) {
  *
  * hook_pid is 0 when there is no hook; report_fd is then not used.
  */
-/* Milliseconds since boot, suspended time included: what --ttl counts. */
-static int64_t boottime_ms(void) {
-    lc_timespec now = { 0, 0 };
-    lc_kernel_get_clock(LB_CLOCK_BOOTTIME, &now);
-    return now.seconds * 1000 + now.nanoseconds / 1000000;
-}
-
 /*
  * Init's loop: reap, see the hook end, and shut down when asked or, with
  * --ttl, at the deadline (0: none), when it returns INIT_EXPIRED. Init is
@@ -2552,21 +2614,17 @@ static int64_t boottime_ms(void) {
  */
 static int supervisor_loop(int32_t sfd, int32_t report_fd, int32_t hook_pid, int stop_grace, int64_t deadline) {
     for (;;) {
+        int64_t wait_ms = -1;
         if (deadline) {
-            int64_t left = deadline - boottime_ms();
-            if (left <= 0) {
+            wait_ms = deadline - lc_time_boottime_ms();
+            if (wait_ms <= 0) {
                 print_str(STDERR, "lightbox: the container's --ttl is over; it stops\n");
                 shut_down(sfd, stop_grace);
                 return INIT_EXPIRED;
             }
-            struct lb_pollfd one = { .fd = sfd, .events = LB_POLLIN, .revents = 0 };
-            lc_timespec wait = { .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
-            lc_sysret ready = lb_sys_ppoll(&one, 1, &wait);
-            if (ready < 0 && ready != -LB_EINTR)
-                die("Error: failed to wait for init's signals");
-            if (ready <= 0)
-                continue;
         }
+        if (!init_wait(sfd, wait_ms))
+            continue;
         lc_signal_info si;
         lc_sysret n = lc_kernel_read_retry(sfd, &si, sizeof(si));
         if (n != (lc_sysret)sizeof(si))
@@ -2574,12 +2632,12 @@ static int supervisor_loop(int32_t sfd, int32_t report_fd, int32_t hook_pid, int
 
         switch (si.signal) {
             case SIGCHLD: {
-                int32_t hook_status = 0;
+                lc_wait_status hook_status = { 0 };
                 if (!reap_children(hook_pid, &hook_status))
                     break;
                 hook_pid = 0;
 
-                int code = exit_code_from_status(hook_status);
+                int code = lc_wait_status_exit_code(&hook_status);
                 bool heard = report_to_starter(report_fd, START_HOOK_DONE, code);
                 lc_kernel_close_file(report_fd);
                 if (code != 0) {
@@ -2596,7 +2654,7 @@ static int supervisor_loop(int32_t sfd, int32_t report_fd, int32_t hook_pid, int
             case SIGQUIT:
             case SIGTERM: {
                 int grace = stop_grace;
-                if (si.signal == SIGTERM && si.code == LB_SI_QUEUE &&
+                if (si.signal == SIGTERM && si.code == SI_QUEUE &&
                     si.int_val >= 0 && si.int_val <= SECONDS_MAX)
                     grace = si.int_val;
                 shut_down(sfd, grace);
@@ -2620,8 +2678,9 @@ static int init_main(const struct child_args *ca) {
      * configures the network needs a privileged container. */
     if (!ca->privileged)
         apply_sandbox(ca->seccomp_allow);
-    /* a lifetime counts from the moment the container is built */
-    int64_t deadline = ca->config && ca->config->ttl_ms ? boottime_ms() + ca->config->ttl_ms : 0;
+    /* a lifetime counts from the moment the container is built, on the boot
+     * clock, which counts the time suspended too */
+    int64_t deadline = ca->config && ca->config->ttl_ms ? lc_time_boottime_ms() + ca->config->ttl_ms : 0;
 
     uint64_t mask = supervisor_signal_mask();
     lc_sysret sfd = lc_kernel_create_signal_fd(-1, &mask, SFD_CLOEXEC);
@@ -2632,8 +2691,20 @@ static int init_main(const struct child_args *ca) {
      * stderr. From here on init, and with it the hook and every service, has
      * nothing to read and writes to the container's log: the command's
      * terminal or pipe is the command's again, and a shell that captures its
-     * output gets it when the command ends, not when the container does. */
-    if (ca->log_fd >= 0 && ca->null_fd >= 0) {
+     * output gets it when the command ends, not when the container does.
+     * With a monitor the log is written by the monitor, from a pipe, and no
+     * process of the box but init holds the file (ROADMAP M.3). */
+    if (ca->out_wr >= 0 && ca->log_fd >= 0 && ca->null_fd >= 0) {
+        if (lc_kernel_duplicate_fd(ca->null_fd, STDIN, 0) < 0 ||
+            lc_kernel_duplicate_fd(ca->out_wr, STDOUT, 0) < 0 ||
+            lc_kernel_duplicate_fd(ca->out_wr, STDERR, 0) < 0)
+            die("Error: failed to send the container's output to its log");
+        lc_kernel_close_file(ca->null_fd);
+        lc_kernel_close_file(ca->out_wr);
+        init_relay.life_rd = ca->life_rd;
+        init_relay.out_rd = ca->out_rd;
+        init_relay.log_fd = ca->log_fd;
+    } else if (ca->log_fd >= 0 && ca->null_fd >= 0) {
         if (lc_kernel_duplicate_fd(ca->null_fd, STDIN, 0) < 0 ||
             lc_kernel_duplicate_fd(ca->log_fd, STDOUT, 0) < 0 ||
             lc_kernel_duplicate_fd(ca->log_fd, STDERR, 0) < 0)
@@ -2649,7 +2720,7 @@ static int init_main(const struct child_args *ca) {
     lc_kernel_close_file(ca->go_rd);
 
     int32_t hook_pid = 0;
-    if (ca->hook && path_exists(ca->hook)) {
+    if (ca->hook && lc_file_exists(ca->hook).value) {
         hook_pid = start_hook(ca->hook, ca->config, ca->gateway);
         if (hook_pid < 0) {
             (void)report_to_starter(ca->report_wr, START_HOOK_DONE, 126);
@@ -2660,7 +2731,9 @@ static int init_main(const struct child_args *ca) {
         lc_kernel_close_file(ca->report_wr);
     }
 
-    return supervisor_loop((int32_t)sfd, ca->report_wr, hook_pid, ca->stop_grace, deadline);
+    int code = supervisor_loop((int32_t)sfd, ca->report_wr, hook_pid, ca->stop_grace, deadline);
+    init_relay_step();      /* what is in the pipe when init writes the log and ends */
+    return code;
 }
 
 static int open_target_path(int target_pid, const char *suffix) {
@@ -2671,15 +2744,29 @@ static int open_target_path(int target_pid, const char *suffix) {
 }
 
 /*
- * Switch IPv6 off in the network namespace of a process, for the interfaces
- * it has and the ones it gets. A container gets an IPv4 address and IPv4
- * firewall rules; left on, IPv6 would give its interface a link-local address
- * by itself, and a way to its neighbours that none of those rules cover.
+ * IPv6 in the network namespace of a process, for the interfaces it has and
+ * the ones it gets, before eth0 is there.
  *
- * The setting is read and written through /proc/sys of whoever asks, so a
- * child joins the namespace and writes it there. 0, or -1.
+ * Off, for a box without --ipv6: it gets an IPv4 address and IPv4 firewall
+ * rules; left on, IPv6 would give its interface a link-local address by
+ * itself, and a way to its neighbours that none of those rules cover.
+ *
+ * On, for a box of --ipv6 (ROADMAP N.3): the address init gives eth0 and
+ * nothing else. No router advertisement is taken, so no other box, nor one
+ * of --privileged, can give it a route or a prefix; no address is made of a
+ * prefix or a temporary one; no redirect is taken; none is solicited; and
+ * no duplicate detection, which lightbox's addresses need none of and which
+ * would hold an address back for a second.
+ *
+ * And of IPv4, for every box: no redirect taken, as of IPv6, so that a box
+ * that it is linked to cannot send its packets another way in the gateway's
+ * name (ROADMAP N.4). The kernel takes a redirect where either the setting of
+ * all or that of the interface is on: both off, eth0's by default's.
+ *
+ * The settings are read and written through /proc/sys of whoever asks, so a
+ * child joins the namespace and writes them there. 0, or -1.
  */
-static int netns_disable_ipv6(int target_pid) {
+static int netns_ipv6(int target_pid, bool on) {
     lc_sysret child = lc_kernel_fork();
     if (child < 0)
         return -1;
@@ -2688,18 +2775,43 @@ static int netns_disable_ipv6(int target_pid) {
         int fd = open_target_path(target_pid, "/ns/net");
         if (fd < 0 || lc_kernel_setns(fd, CLONE_NEWNET) < 0)
             lc_kernel_exit(failure_status);
-        if (!path_exists("/proc/sys/net/ipv6/conf"))
-            lc_kernel_exit(0);      /* a kernel without IPv6 has nothing to switch off */
-        if (write_file("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1") < 0 ||
-            write_file("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1") < 0)
+        if (write_text("/proc/sys/net/ipv4/conf/all/accept_redirects", "0", 0, LC_FILE_WRITE_EXISTING).error ||
+            write_text("/proc/sys/net/ipv4/conf/default/accept_redirects", "0", 0, LC_FILE_WRITE_EXISTING).error)
             lc_kernel_exit(failure_status);
+        if (!lc_file_exists("/proc/sys/net/ipv6/conf").value)
+            lc_kernel_exit(on ? failure_status : 0);   /* without IPv6 there is nothing to switch off */
+        static const char *const off[] = { "disable_ipv6=1" };
+        static const char *const settings[] = {
+            "accept_ra=0", "autoconf=0", "accept_redirects=0", "router_solicitations=0", "accept_dad=0",
+            "use_tempaddr=0", "disable_ipv6=0",
+        };
+        const char *const *list = on ? settings : off;
+        size_t count = on ? sizeof(settings) / sizeof(settings[0]) : 1;
+        for (int which = 0; which < 2; which++) {
+            for (size_t i = 0; i < count; i++) {
+                char path[96], value[4];
+                size_t eq = 0;
+                while (list[i][eq] != '=')
+                    eq++;
+                bool cut = false;
+                size_t pos = str_append(path, 0, which ? "/proc/sys/net/ipv6/conf/default/"
+                                                       : "/proc/sys/net/ipv6/conf/all/", sizeof(path), &cut);
+                if (pos + eq >= sizeof(path))
+                    lc_kernel_exit(failure_status);
+                lc_bytes_copy(path + pos, list[i], eq);
+                path[pos + eq] = '\0';
+                str_append(value, 0, list[i] + eq + 1, sizeof(value), &cut);
+                if (cut || write_text(path, value, 0, LC_FILE_WRITE_EXISTING).error)
+                    lc_kernel_exit(failure_status);
+            }
+        }
         lc_kernel_exit(0);
     }
 
-    int32_t status;
+    lc_wait_status status;
     if (wait_child((int32_t)child, &status) < 0)
         return -1;
-    return exit_code_from_status(status) == 0 ? 0 : -1;
+    return lc_wait_status_exit_code(&status) == 0 ? 0 : -1;
 }
 
 static void require_setns_fd(int fd, int nstype, const char *name) {
@@ -2814,9 +2926,9 @@ static bool reader_open(struct reader *r, const char *path) {
     lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
     if (fd < 0)
         return false;
-    struct lb_statx stx;
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE, &stx) < 0 ||
-        (stx.stx_mode & LB_S_IFMT) != LB_S_IFREG) {
+    lc_file_info stx;
+    if (lc_file_stat_fd((int32_t)fd, &stx).error ||
+        stx.type != LC_DT_REG) {
         lc_kernel_close_file((int32_t)fd);
         return false;
     }
@@ -3076,8 +3188,8 @@ static bool same_variable(const char *a, const char *b) {
     }
     if (is_path) {
         lc_sysret failed = exec_program(command, argv, envp);
-        exec_failed(failed == -LB_ENOENT || failed == -LB_ENOTDIR ? "no such command: " : "cannot execute: ",
-                    command, failed == -LB_ENOENT || failed == -LB_ENOTDIR ? 127 : 126);
+        exec_failed(failed == -LC_ERR_NOENT || failed == -LC_ERR_NOTDIR ? "no such command: " : "cannot execute: ",
+                    command, failed == -LC_ERR_NOENT || failed == -LC_ERR_NOTDIR ? 127 : 126);
     }
 
     const char *path = "";
@@ -3101,7 +3213,7 @@ static bool same_variable(const char *a, const char *b) {
             candidate[dir_len] = '/';
             lc_bytes_copy(candidate + dir_len + 1, command, command_len + 1);
             lc_sysret failed = exec_program(candidate, argv, envp);
-            if (failed != -LB_ENOENT && failed != -LB_ENOTDIR)
+            if (failed != -LC_ERR_NOENT && failed != -LC_ERR_NOTDIR)
                 was_there = true;
         }
 
@@ -3269,7 +3381,7 @@ static bool term_is_plain(const char *term) {
  * runc has done the same since CVE-2019-5736. If neither can be had, exec
  * does not run.
  */
-#define SELF_SEALS (LB_F_SEAL_SEAL | LB_F_SEAL_SHRINK | LB_F_SEAL_GROW | LB_F_SEAL_WRITE)
+#define SELF_SEALS (F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE)
 
 /* what main was given: exec passes it on when it executes itself again */
 static char **caller_argv;
@@ -3280,15 +3392,15 @@ static bool runs_sealed(void) {
     lc_sysret fd = lc_kernel_open_file("/proc/self/exe", O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0)
         return false;
-    lc_sysret seals = lb_sys_fcntl((int32_t)fd, LB_F_GET_SEALS, 0);
+    lc_sysret seals = lc_kernel_fcntl((int32_t)fd, F_GET_SEALS, 0);
     lc_kernel_close_file((int32_t)fd);
     if (seals >= 0 && (seals & SELF_SEALS) == SELF_SEALS)
         return true;
 
     /* or through a read-only mount: what the path of the running binary
      * says about its mount is what holds for anyone who reaches it there */
-    struct lb_statfs fs;
-    return lb_sys_statfs("/proc/self/exe", &fs) >= 0 && (fs.f_flags & LB_ST_RDONLY);
+    lc_statfs fs;
+    return lc_kernel_statfs("/proc/self/exe", &fs) >= 0 && (fs.flags & ST_RDONLY);
 }
 
 /* A sealed copy of this binary in memory: a descriptor to execute, or a
@@ -3298,9 +3410,9 @@ static lc_sysret sealed_copy(void) {
     if (self < 0)
         return self;
 
-    lc_sysret copy = lb_sys_memfd_create("lightbox", LB_MFD_CLOEXEC | LB_MFD_ALLOW_SEALING | LB_MFD_EXEC);
-    if (copy == -LB_EINVAL)     /* a kernel from before the flag */
-        copy = lb_sys_memfd_create("lightbox", LB_MFD_CLOEXEC | LB_MFD_ALLOW_SEALING);
+    lc_sysret copy = lc_kernel_memfd_create("lightbox", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC);
+    if (copy == -LC_ERR_INVAL)     /* a kernel from before the flag */
+        copy = lc_kernel_memfd_create("lightbox", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 
     lc_sysret rc = copy;
     while (rc >= 0) {
@@ -3310,10 +3422,10 @@ static lc_sysret sealed_copy(void) {
             break;
         rc = n < 0 ? n : lc_kernel_write_all((int32_t)copy, block, (size_t)n);
         if (rc >= 0 && rc != n)
-            rc = -LB_EINVAL;
+            rc = -LC_ERR_INVAL;
     }
     if (rc >= 0)
-        rc = lb_sys_fcntl((int32_t)copy, LB_F_ADD_SEALS, SELF_SEALS);
+        rc = lc_kernel_fcntl((int32_t)copy, F_ADD_SEALS, SELF_SEALS);
     lc_kernel_close_file((int32_t)self);
     if (rc < 0) {
         if (copy >= 0)
@@ -3326,11 +3438,11 @@ static lc_sysret sealed_copy(void) {
 /* This binary on a mount of its own, made read-only: a descriptor to
  * execute, or a negative errno. */
 static lc_sysret readonly_clone(void) {
-    lc_sysret tree = lb_sys_open_tree(AT_FDCWD, "/proc/self/exe", LB_OPEN_TREE_CLONE | LB_OPEN_TREE_CLOEXEC);
+    lc_sysret tree = lc_kernel_open_tree(AT_FDCWD, "/proc/self/exe", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
     if (tree < 0)
         return tree;
-    struct lb_mount_attr attr = { .attr_set = LB_MOUNT_ATTR_RDONLY };
-    lc_sysret rc = lb_sys_mount_setattr((int32_t)tree, "", LB_AT_EMPTY_PATH, &attr);
+    lc_mount_attr attr = { .set = MOUNT_ATTR_RDONLY };
+    lc_sysret rc = lc_kernel_mount_setattr((int32_t)tree, "", AT_EMPTY_PATH, &attr, sizeof(attr));
     if (rc < 0) {
         lc_kernel_close_file((int32_t)tree);
         return rc;
@@ -3349,7 +3461,7 @@ static bool memfd_exec_refused(void) {
 }
 
 seal_method exec_seal_method(void) {
-    lc_sysret fd = memfd_exec_refused() ? -LB_EACCES : sealed_copy();
+    lc_sysret fd = memfd_exec_refused() ? -LC_ERR_ACCES : sealed_copy();
     if (fd >= 0) {
         lc_kernel_close_file((int32_t)fd);
         return SEAL_MEMFD;
@@ -3374,7 +3486,7 @@ static void run_sealed(void) {
     if (runs_sealed()) {
         /* executed through a descriptor, a process is named after the
          * descriptor's number: give it its name back */
-        lc_kernel_prctl(LB_PR_SET_NAME, (uint64_t)(uintptr_t)"lightbox", 0, 0, 0);
+        lc_kernel_prctl(PR_SET_NAME, (uint64_t)(uintptr_t)"lightbox", 0, 0, 0);
         return;
     }
 
@@ -3391,18 +3503,18 @@ static void run_sealed(void) {
     env[n++] = mark;
     env[n] = NULL;
 
-    lc_sysret failed = -LB_EACCES;
+    lc_sysret failed = -LC_ERR_ACCES;
     if (!memfd_exec_refused()) {
         lc_sysret copy = sealed_copy();
         failed = copy;
         if (copy >= 0) {
-            failed = lb_sys_execveat((int32_t)copy, "", caller_argv, env, LB_AT_EMPTY_PATH);
+            failed = lc_kernel_execveat((int32_t)copy, "", caller_argv, env, AT_EMPTY_PATH);
             lc_kernel_close_file((int32_t)copy);
         }
     }
     lc_sysret clone = readonly_clone();
     if (clone >= 0)
-        failed = lb_sys_execveat((int32_t)clone, "", caller_argv, env, LB_AT_EMPTY_PATH);
+        failed = lc_kernel_execveat((int32_t)clone, "", caller_argv, env, AT_EMPTY_PATH);
 
     say_with_number("Error: exec enters a container only from a copy of lightbox that the container cannot\n"
                     "write to, and could not make one here (errno ", (int)-failed,
@@ -3454,33 +3566,33 @@ struct exec_streams {
 };
 
 static bool is_terminal(int32_t fd) {
-    struct lb_termios modes;
-    return lc_kernel_device_control(fd, LB_TCGETS, &modes) >= 0;
+    lc_termios modes;
+    return lc_kernel_device_control(fd, TCGETS, &modes) >= 0;
 }
 
 /* The modes of a terminal that passes every byte on as it is and leaves
  * every key to the other side: what cfmakeraw makes of them. */
-static void make_raw(struct lb_termios *modes) {
-    modes->iflag &= ~(uint32_t)(LB_IGNBRK | LB_BRKINT | LB_PARMRK | LB_ISTRIP | LB_INLCR | LB_IGNCR |
-                                LB_ICRNL | LB_IXON);
-    modes->oflag &= ~(uint32_t)LB_OPOST;
-    modes->lflag &= ~(uint32_t)(LB_ECHO | LB_ECHONL | LB_ICANON | LB_ISIG | LB_IEXTEN);
-    modes->cflag &= ~(uint32_t)(LB_CSIZE | LB_PARENB);
-    modes->cflag |= LB_CS8;
-    modes->cc[LB_VMIN] = 1;
-    modes->cc[LB_VTIME] = 0;
+static void make_raw(lc_termios *modes) {
+    modes->input_flags &= ~(uint32_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR |
+                                      ICRNL | IXON);
+    modes->output_flags &= ~(uint32_t)OPOST;
+    modes->local_flags &= ~(uint32_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    modes->control_flags &= ~(uint32_t)(CSIZE | PARENB);
+    modes->control_flags |= CS8;
+    modes->control_characters[VMIN] = 1;
+    modes->control_characters[VTIME] = 0;
 }
 
 static void copy_window_size(int32_t from, int32_t to) {
-    struct lb_winsize size;
-    if (lc_kernel_device_control(from, LB_TIOCGWINSZ, &size) >= 0)
-        lc_kernel_device_control(to, LB_TIOCSWINSZ, &size);
+    lc_winsize size;
+    if (lc_kernel_device_control(from, TIOCGWINSZ, &size) >= 0)
+        lc_kernel_device_control(to, TIOCSWINSZ, &size);
 }
 
 static void set_nonblocking(int32_t fd, bool on) {
-    lc_sysret flags = lb_sys_fcntl(fd, LB_F_GETFL, 0);
+    lc_sysret flags = lc_kernel_fcntl(fd, F_GETFL, 0);
     if (flags >= 0)
-        lb_sys_fcntl(fd, LB_F_SETFL, on ? ((uint64_t)flags | O_NONBLOCK) : ((uint64_t)flags & ~(uint64_t)O_NONBLOCK));
+        (void)lc_kernel_fcntl(fd, F_SETFL, on ? ((uint64_t)flags | O_NONBLOCK) : ((uint64_t)flags & ~(uint64_t)O_NONBLOCK));
 }
 
 static struct channel *add_channel(struct exec_streams *st, int32_t from, int32_t to, bool close_at_end) {
@@ -3508,15 +3620,15 @@ static void prepare_streams(struct exec_streams *st, const char *ptmx, int uid, 
     bool tty[3] = { is_terminal(STDIN), is_terminal(STDOUT), is_terminal(STDERR) };
 
     if (tty[0] && tty[1]) {
-        lc_sysret master = lc_kernel_open_file(ptmx, O_RDWR | LB_O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
+        lc_sysret master = lc_kernel_open_file(ptmx, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
         int unlocked = 0;
-        if (master < 0 || lc_kernel_device_control((int32_t)master, LB_TIOCSPTLCK, &unlocked) < 0)
+        if (master < 0 || lc_kernel_device_control((int32_t)master, TIOCSPTLCK, &unlocked) < 0)
             die2("Error: the container has no pseudo-terminals to give the command one from: ", ptmx);
-        lc_sysret terminal = lc_kernel_device_control((int32_t)master, LB_TIOCGPTPEER,
-                                                      (void *)(uintptr_t)(O_RDWR | LB_O_NOCTTY | O_CLOEXEC));
+        lc_sysret terminal = lc_kernel_device_control((int32_t)master, TIOCGPTPEER,
+                                                      (void *)(uintptr_t)(O_RDWR | O_NOCTTY | O_CLOEXEC));
         if (terminal < 0)
             die("Error: failed to open the command's terminal");
-        (void)lc_kernel_fchownat((int32_t)terminal, "", (uint32_t)uid, (uint32_t)gid, LB_AT_EMPTY_PATH);
+        (void)lc_kernel_fchownat((int32_t)terminal, "", (uint32_t)uid, (uint32_t)gid, AT_EMPTY_PATH);
         copy_window_size(STDIN, (int32_t)master);
 
         st->master = (int32_t)master;
@@ -3548,18 +3660,19 @@ static void prepare_streams(struct exec_streams *st, const char *ptmx, int uid, 
 }
 
 /*
- * In the command's process, before anything else: no signal held back, a
- * session of its own, the terminal if it gets one as its controlling
+ * In the command's process, before anything else: no signal held back or
+ * ignored, a session of its own, the terminal if it gets one as its controlling
  * terminal, its three streams, and nothing else that was open in whoever ran
  * lightbox.
  */
 static void take_streams(const struct exec_streams *st) {
+    signals_to_default();
     uint64_t no_signals = 0;
     lc_kernel_set_signal_mask(LC_SIG_SETMASK, &no_signals, NULL);
 
     if (lc_kernel_create_session() < 0)
         die("Error: failed to give the command a session of its own");
-    if (st->terminal >= 0 && lc_kernel_device_control(st->terminal, LB_TIOCSCTTY, NULL) < 0)
+    if (st->terminal >= 0 && lc_kernel_device_control(st->terminal, TIOCSCTTY, NULL) < 0)
         die("Error: failed to make the terminal the command's own");
     for (int i = 0; i < 3; i++) {
         if (st->command_fd[i] >= 0 && lc_kernel_duplicate_fd(st->command_fd[i], i, 0) < 0)
@@ -3599,7 +3712,7 @@ static void channel_read(struct channel *c) {
     if (n > 0) {
         c->have = (size_t)n;
         c->sent = 0;
-    } else if (n != -LB_EAGAIN && n != -LB_EINTR) {
+    } else if (n != -LC_ERR_AGAIN && n != -LC_ERR_INTR) {
         channel_end_of_input(c);
     }
 }
@@ -3610,7 +3723,7 @@ static void channel_write(struct channel *c) {
     lc_sysret n = c->to >= 0 ? lc_kernel_write_bytes(c->to, c->buf + c->sent, c->have - c->sent) : -1;
     if (n > 0) {
         c->sent += (size_t)n;
-    } else if (n != -LB_EAGAIN && n != -LB_EINTR) {
+    } else if (n != -LC_ERR_AGAIN && n != -LC_ERR_INTR) {
         c->sent = c->have;
         c->reading = false;
         if (c->close_at_end && c->to >= 0) {
@@ -3627,13 +3740,14 @@ static void channel_write(struct channel *c) {
 
 /* The signals the process that carries a command's streams reads itself. */
 static uint64_t relay_signal_mask(void) {
-    return sigmask_from_signal(SIGCHLD) | sigmask_from_signal(LB_SIGWINCH) |
+    return sigmask_from_signal(SIGCHLD) | sigmask_from_signal(LC_SIGWINCH) |
            sigmask_from_signal(SIGINT) | sigmask_from_signal(SIGTERM) |
            sigmask_from_signal(SIGHUP) | sigmask_from_signal(SIGQUIT);
 }
 
 /*
- * Carry the command's streams until the command has ended: its wait status.
+ * Carry the command's streams until the command has ended: its exit status,
+ * as a shell gives it.
  *
  * A direction is read only when nothing of it is waiting to be written, and
  * written only when its descriptor takes something, so neither side can hold
@@ -3668,12 +3782,12 @@ static void keeper_open(struct exec_keeper *k, const char *cg, const struct exec
     k->caller_fd = req->caller_fd;
     k->deadline = req->keeper_deadline;
     k->kill_fd = -1;
-    if (path_join(path, sizeof(path), cg, "cgroup.kill")) {
+    if (!lc_path_join(path, sizeof(path), cg, "cgroup.kill").error) {
         lc_sysret fd = lc_kernel_open_file(path, O_WRONLY | O_CLOEXEC, 0);
         if (fd >= 0)
             k->kill_fd = (int32_t)fd;
     }
-    lc_sysret procs = path_join(path, sizeof(path), cg, "cgroup.procs")
+    lc_sysret procs = !lc_path_join(path, sizeof(path), cg, "cgroup.procs").error
                           ? lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0) : -1;
     if (procs < 0)
         die("Error: cannot open the cgroup.procs of the exec, to keep its --timeout with");
@@ -3692,33 +3806,33 @@ static void kill_unless_keeper(int pid) {
     if (k->kill_fd >= 0)
         (void)lc_kernel_write_bytes(k->kill_fd, "1", 1);   /* this process with the rest */
     keeper_self = lc_kernel_get_process_id();
-    int64_t until = monotonic_ms() + CGROUP_EMPTY_MS;
-    while (each_listed_pid_in(k->procs_fd, kill_unless_keeper) > 1 && monotonic_ms() < until)
-        sleep_ms(10);
+    int64_t until = lc_time_monotonic_ms() + CGROUP_EMPTY_MS;
+    while (each_listed_pid_in(k->procs_fd, kill_unless_keeper) > 1 && lc_time_monotonic_ms() < until)
+        lc_time_sleep_milliseconds(10);
     lc_kernel_send_signal(keeper_self, SIGKILL);
     lc_kernel_exit(EXEC_TIMED_OUT);
 }
 
-static int32_t relay_until_exit(struct exec_streams *st, int32_t command, int32_t signal_fd,
-                                const struct exec_keeper *keeper) {
-    int32_t status = 0;
+static int relay_until_exit(struct exec_streams *st, int32_t command, int32_t signal_fd,
+                            const struct exec_keeper *keeper) {
+    lc_wait_status status = { 0 };
     bool ended = false;
 
     while (!ended) {
-        struct lb_pollfd fds[5];
+        lc_pollfd fds[5];
         struct channel *of[5];
         bool writing[5];
         uint64_t count = 0;
 
-        fds[count] = (struct lb_pollfd){ .fd = signal_fd, .events = LB_POLLIN, .revents = 0 };
+        fds[count] = (lc_pollfd){ .fd = signal_fd, .events = POLLIN, .revents = 0 };
         of[count++] = NULL;
         /* the process that ran exec: readable once it has ended */
         lc_timespec left, *wait = NULL;
         if (keeper) {
-            fds[count] = (struct lb_pollfd){ .fd = keeper->caller_fd, .events = LB_POLLIN, .revents = 0 };
+            fds[count] = (lc_pollfd){ .fd = keeper->caller_fd, .events = POLLIN, .revents = 0 };
             writing[count] = false;
             of[count++] = NULL;
-            int64_t ms = keeper->deadline - monotonic_ms();
+            int64_t ms = keeper->deadline - lc_time_monotonic_ms();
             if (ms <= 0)
                 keeper_end(keeper);
             left.seconds = ms / 1000;
@@ -3728,31 +3842,31 @@ static int32_t relay_until_exit(struct exec_streams *st, int32_t command, int32_
         for (int i = 0; i < st->nchannels; i++) {
             struct channel *c = &st->channels[i];
             if (c->have > c->sent && c->to >= 0) {
-                fds[count] = (struct lb_pollfd){ .fd = c->to, .events = LB_POLLOUT, .revents = 0 };
+                fds[count] = (lc_pollfd){ .fd = c->to, .events = POLLOUT, .revents = 0 };
                 writing[count] = true;
                 of[count++] = c;
             } else if (c->reading) {
-                fds[count] = (struct lb_pollfd){ .fd = c->from, .events = LB_POLLIN, .revents = 0 };
+                fds[count] = (lc_pollfd){ .fd = c->from, .events = POLLIN, .revents = 0 };
                 writing[count] = false;
                 of[count++] = c;
             }
         }
 
-        lc_sysret ready = lb_sys_ppoll(fds, count, wait);
-        if (ready < 0 && ready != -LB_EINTR)
+        lc_sysret ready = lc_kernel_ppoll(fds, count, wait, NULL, 0);
+        if (ready < 0 && ready != -LC_ERR_INTR)
             die("Error: failed to wait on the command's streams");
         if (ready <= 0)
             continue;
         if (keeper && fds[1].revents)
             keeper_end(keeper);
 
-        if (fds[0].revents & LB_POLLIN) {
+        if (fds[0].revents & POLLIN) {
             lc_signal_info si;
             if (lc_kernel_read_retry(signal_fd, &si, sizeof(si)) == (lc_sysret)sizeof(si)) {
                 if (si.signal == SIGCHLD) {
-                    if (lc_kernel_wait_for_child(command, &status, WNOHANG) == command)
+                    if (child_ended(command, &status))
                         ended = true;
-                } else if (si.signal == LB_SIGWINCH) {
+                } else if (si.signal == LC_SIGWINCH) {
                     if (st->master >= 0)
                         copy_window_size(STDIN, st->master);
                 } else {
@@ -3785,7 +3899,7 @@ static int32_t relay_until_exit(struct exec_streams *st, int32_t command, int32_
             c->have = (size_t)n;
         }
     }
-    return status;
+    return lc_wait_status_exit_code(&status);
 }
 
 /*
@@ -3794,23 +3908,23 @@ static int32_t relay_until_exit(struct exec_streams *st, int32_t command, int32_
  * time, and gets its modes back at the end; the process that ran exec keeps
  * them too and puts them back once more, in case this one is killed.
  */
-static int32_t serve_command(struct exec_streams *st, int32_t command, int32_t signal_fd,
-                             const struct exec_keeper *keeper) {
+static int serve_command(struct exec_streams *st, int32_t command, int32_t signal_fd,
+                         const struct exec_keeper *keeper) {
     release_command_ends(st);
 
-    struct lb_termios saved, raw;
-    bool restore = st->master >= 0 && lc_kernel_device_control(STDIN, LB_TCGETS, &saved) >= 0;
+    lc_termios saved, raw;
+    bool restore = st->master >= 0 && lc_kernel_device_control(STDIN, TCGETS, &saved) >= 0;
     if (restore) {
         raw = saved;
         make_raw(&raw);
-        lc_kernel_device_control(STDIN, LB_TCSETS, &raw);
+        lc_kernel_device_control(STDIN, TCSETS, &raw);
     }
 
-    int32_t status = relay_until_exit(st, command, signal_fd, keeper);
+    int code = relay_until_exit(st, command, signal_fd, keeper);
 
     if (restore)
-        lc_kernel_device_control(STDIN, LB_TCSETS, &saved);
-    return status;
+        lc_kernel_device_control(STDIN, TCSETS, &saved);
+    return code;
 }
 
 /* Hold back the signals that a command's streams are carried around, and
@@ -3818,7 +3932,7 @@ static int32_t serve_command(struct exec_streams *st, int32_t command, int32_t s
  * descriptor to read the first from, or -1. */
 static int32_t hold_relay_signals(void) {
     uint64_t read_here = relay_signal_mask();
-    uint64_t blocked = read_here | sigmask_from_signal(LB_SIGPIPE) | sigmask_from_signal(LB_SIGTTOU);
+    uint64_t blocked = read_here | sigmask_from_signal(LC_SIGPIPE) | sigmask_from_signal(LC_SIGTTOU);
     if (lc_kernel_set_signal_mask(LC_SIG_BLOCK, &blocked, NULL) < 0)
         return -1;
     lc_sysret fd = lc_kernel_create_signal_fd(-1, &read_here, SFD_CLOEXEC);
@@ -3827,12 +3941,14 @@ static int32_t hold_relay_signals(void) {
 
 /*
  * A worker killed past the deadline was ended for its time limit, by its own
- * keeper when this process was held up: *timed_out says so.
+ * keeper when this process was held up: *timed_out says so. Its exit status,
+ * as a shell gives it.
  */
-static int32_t worker_status(int32_t status, int64_t deadline, bool *timed_out) {
-    if (deadline && (status & 0x7f) == SIGKILL && monotonic_ms() >= deadline)
+static int worker_code(const lc_wait_status *status, int64_t deadline, bool *timed_out) {
+    if (deadline && status->state == LC_CHILD_KILLED && status->signal == SIGKILL &&
+        lc_time_monotonic_ms() >= deadline)
         *timed_out = true;
-    return status;
+    return lc_wait_status_exit_code(status);
 }
 
 /*
@@ -3841,19 +3957,19 @@ static int32_t worker_status(int32_t status, int64_t deadline, bool *timed_out) 
  * itself, since both are in the terminal's foreground, so only the ones a
  * process sent are passed on. At the deadline, when there is one, everything
  * in the exec's cgroup is ended, the worker with it, and *timed_out is set.
- * The worker's wait status.
+ * The worker's exit status, as a shell gives it.
  */
-static int32_t attend_worker(int32_t worker, int32_t signal_fd, const char *cg, int64_t deadline,
-                             bool *timed_out) {
-    int32_t status = 0;
+static int attend_worker(int32_t worker, int32_t signal_fd, const char *cg, int64_t deadline,
+                         bool *timed_out) {
+    lc_wait_status status;
     for (;;) {
         lc_timespec left, *wait = NULL;
         if (deadline && !*timed_out) {
-            int64_t ms = deadline - monotonic_ms();
+            int64_t ms = deadline - lc_time_monotonic_ms();
             if (ms <= 0) {
                 /* a command that ended just now has its own status */
-                if (lc_kernel_wait_for_child(worker, &status, WNOHANG) == worker)
-                    return worker_status(status, deadline, timed_out);
+                if (child_ended(worker, &status))
+                    return worker_code(&status, deadline, timed_out);
                 *timed_out = true;
                 if (cg)
                     (void)cgroup_kill_all(cg);
@@ -3864,9 +3980,9 @@ static int32_t attend_worker(int32_t worker, int32_t signal_fd, const char *cg, 
             left.nanoseconds = (ms % 1000) * 1000000;
             wait = &left;
         }
-        struct lb_pollfd one = { .fd = signal_fd, .events = LB_POLLIN, .revents = 0 };
-        lc_sysret ready = lb_sys_ppoll(&one, 1, wait);
-        if (ready < 0 && ready != -LB_EINTR)
+        lc_pollfd one = { .fd = signal_fd, .events = POLLIN, .revents = 0 };
+        lc_sysret ready = lc_kernel_ppoll(&one, 1, wait, NULL, 0);
+        if (ready < 0 && ready != -LC_ERR_INTR)
             die("Error: failed to wait for the exec worker");
         if (ready <= 0)
             continue;
@@ -3874,9 +3990,9 @@ static int32_t attend_worker(int32_t worker, int32_t signal_fd, const char *cg, 
         if (lc_kernel_read_retry(signal_fd, &si, sizeof(si)) != (lc_sysret)sizeof(si))
             continue;
         if (si.signal == SIGCHLD) {
-            if (lc_kernel_wait_for_child(worker, &status, WNOHANG) == worker)
-                return worker_status(status, deadline, timed_out);
-        } else if (si.signal != LB_SIGWINCH && si.code <= 0) {
+            if (child_ended(worker, &status))
+                return worker_code(&status, deadline, timed_out);
+        } else if (si.signal != LC_SIGWINCH && si.code <= 0) {
             lc_kernel_send_signal(worker, (int32_t)si.signal);
         }
     }
@@ -3889,15 +4005,15 @@ static int32_t attend_worker(int32_t worker, int32_t signal_fd, const char *cg, 
  * status the worker had. modes is NULL when stdin is no terminal; cg is the
  * exec's cgroup, or NULL for none.
  */
-static int finish_exec(int32_t worker, int32_t signal_fd, const struct lb_termios *modes,
+static int finish_exec(int32_t worker, int32_t signal_fd, const lc_termios *modes,
                        const char *cg, int64_t deadline, bool *timed_out) {
     *timed_out = false;
-    int32_t status = attend_worker(worker, signal_fd, cg, deadline, timed_out);
+    int code = attend_worker(worker, signal_fd, cg, deadline, timed_out);
     if (modes) {
-        struct lb_termios back = *modes;
-        lc_kernel_device_control(STDIN, LB_TCSETS, &back);
+        lc_termios back = *modes;
+        lc_kernel_device_control(STDIN, TCSETS, &back);
     }
-    return exit_code_from_status(status);
+    return code;
 }
 
 /* ─── exec: entering the container ──────────────────────────────────────── */
@@ -3908,7 +4024,7 @@ static int exec_inside_container(const char *cg, int target_pid, int privileged,
      * forks, are lightbox inside a container. Not dumpable, their memory and
      * their descriptors are closed to the container's processes, whatever
      * uid those have. */
-    if (lc_kernel_prctl(LB_PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+    if (lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
         die("Error: failed to close the exec worker to other processes");
 
     int rootfd = open_target_path(target_pid, "/root");
@@ -3949,7 +4065,7 @@ static int exec_inside_container(const char *cg, int target_pid, int privileged,
     {
         char score[16];
         fmt_int(score, oom_score);
-        if (write_file("/proc/self/oom_score_adj", score) < 0)
+        if (write_text("/proc/self/oom_score_adj", score, 0, LC_FILE_WRITE_EXISTING).error)
             die("Error: failed to give the command the container's OOM score");
     }
 
@@ -3957,7 +4073,7 @@ static int exec_inside_container(const char *cg, int target_pid, int privileged,
      * join it whichever user namespace owns it: the container's, or the
      * host's for a container that a lightbox before 0.11 started (ROADMAP
      * U.4). The exec's cgroup, joined above, is then below its root. */
-    require_setns_fd(cgroupfd, LB_CLONE_NEWCGROUP, "cgroup");
+    require_setns_fd(cgroupfd, CLONE_NEWCGROUP, "cgroup");
 
     /* The user namespace first, whose root then joins the others, which it
      * owns, as the container's root: what it makes there is the container's,
@@ -3972,9 +4088,9 @@ static int exec_inside_container(const char *cg, int target_pid, int privileged,
     require_setns_fd(ipcfd, CLONE_NEWIPC, "ipc");
     require_setns_fd(netfd, CLONE_NEWNET, "net");
 
-    if (lb_sys_fchdir(rootfd) < 0)
+    if (lc_kernel_fchdir(rootfd) < 0)
         die("Error: failed to chdir to target root");
-    if (lb_sys_chroot(".") < 0)
+    if (lc_kernel_chroot(".") < 0)
         die("Error: failed to chroot into target root");
     if (lc_kernel_chdir("/") < 0)
         die("Error: failed to chdir to container root");
@@ -4036,8 +4152,9 @@ struct init_link {
     void   *stack;          /* MAP_FAILED: none */
     int32_t control_wr;     /* with a monitor: held until the command is done with init; -1: none */
     int32_t pidfd;          /* with a monitor, whose child init is: init's pidfd; -1: none */
+    int32_t written_rd;     /* with a monitor that writes the log: where it says it wrote it (M.3); -1: none */
 };
-#define INIT_LINK_NONE { -1, -1, -1, MAP_FAILED, -1, -1 }
+#define INIT_LINK_NONE { -1, -1, -1, MAP_FAILED, -1, -1, -1 }
 
 /*
  * While a container is being started, SIGINT, SIGTERM and SIGHUP do not end
@@ -4050,7 +4167,7 @@ struct init_link {
 static int32_t hold_signals(void) {
     uint64_t read_here = sigmask_from_signal(SIGINT) | sigmask_from_signal(SIGTERM) |
                          sigmask_from_signal(SIGHUP);
-    uint64_t blocked = read_here | sigmask_from_signal(LB_SIGPIPE);
+    uint64_t blocked = read_here | sigmask_from_signal(LC_SIGPIPE);
 
     if (lc_kernel_set_signal_mask(LC_SIG_BLOCK, &blocked, NULL) < 0)
         return -1;
@@ -4122,6 +4239,9 @@ static void close_container_streams(int32_t *null_fd, int32_t *log_fd) {
     ca->go_wr = go[1];
     ca->report_rd = report[0];
     ca->report_wr = report[1];
+    /* without a monitor there is nobody to relay the box's output: init's
+     * streams are log_fd */
+    ca->out_rd = ca->out_wr = ca->life_rd = ca->life_wr = -1;
 
     const char *failed = NULL;
     link->stack = lc_kernel_map_memory(NULL, CHILD_STACK_SIZE, PROT_READ | PROT_WRITE,
@@ -4144,20 +4264,235 @@ static void close_container_streams(int32_t *null_fd, int32_t *log_fd) {
     return failed;
 }
 
+/* How a box's init ended, as its monitor saw it (ROADMAP M.1, M.2). */
+struct monitor_end {
+    const char *name;
+    int32_t pid;                        /* init's */
+    const char *started;                /* and its start time */
+    const lc_wait_status *status;
+    bool expired;                       /* the monitor ended it, past its --ttl */
+    struct log_writer *log;             /* the box's log, which the monitor writes (M.3); its fd -1: none */
+    const container_config *config;
+    bool can_restart;                   /* with a sealed copy to restart from (M.2) */
+    int restarts;                       /* in a row, before this start; and after, when one is due */
+    int64_t ran_ms;                     /* since the start was done */
+    int64_t wait_ms;                    /* before the restart, when one is due */
+};
+
+/* What a monitor does when init ended: true when the box is to be started
+ * again, as end->wait_ms and end->restarts then say. */
+typedef bool (*init_ended_fn)(struct monitor_end *end);
+
+/* The mark in the environment of a start that a monitor runs (ROADMAP M.2):
+ * the monitor's pid. Such a start starts the box only where the record says
+ * that this monitor waits to restart it. */
+#define RESTART_MARK "LIGHTBOX_RESTART_BY="
+
+/* Is this process, by its pid and start time, the monitor that the record
+ * says waits to restart the box? */
+static bool restart_waiter_is(const char *name, int pid) {
+    char ended[16];
+    return container_restart_monitor(name, ended) == pid;
+}
+
+/* "lightbox: <what> again in <n> s, restart <m> in a row of its --restart <policy>", in the box's log */
+static void say_restart(struct log_writer *log, const char *what, const struct monitor_end *end) {
+    char policy[RESTART_TEXT_MAX], line[256];
+    restart_policy_text(policy, end->config->restart, end->config->restart_tries);
+    if (!LC_FORMAT(line, sizeof(line), what, " again in ", end->wait_ms / 1000, " s, restart ", end->restarts,
+                   " in a row of its --restart ", policy).error)
+        log_say(log, line);
+}
+
+/*
+ * Run the start of a restart, with what it says going into the box's log
+ * (ROADMAP M.3), stamped: through a pipe that the monitor reads until the
+ * start has ended, and then empties of what is in it. What the start left
+ * running, as the relay of the box's ports, has nothing of the pipe's, or
+ * gets an end that nobody reads no longer than that. True when it started
+ * the box.
+ */
+static bool monitor_run_start(const struct child_args *ca, struct log_writer *log, char **argv, char **env) {
+    int32_t out[2] = { -1, -1 };
+    if (log->fd >= 0 && lc_kernel_create_pipe(out, O_CLOEXEC) < 0)
+        out[0] = out[1] = -1;
+    lc_sysret child = lc_kernel_fork();
+    if (child == 0) {
+        if (out[1] >= 0) {
+            (void)lc_kernel_duplicate_fd(out[1], STDOUT, 0);
+            (void)lc_kernel_duplicate_fd(out[1], STDERR, 0);
+        }
+        (void)lc_kernel_execveat(ca->restart_fd, "", argv, env, AT_EMPTY_PATH);
+        lc_kernel_exit(failure_status);
+    }
+    if (out[1] >= 0)
+        lc_kernel_close_file(out[1]);
+    if (child < 0) {
+        if (out[0] >= 0)
+            lc_kernel_close_file(out[0]);
+        return false;
+    }
+    lc_sysret pidfd = lc_kernel_pidfd_open((int32_t)child, 0);
+    if (out[0] >= 0) {
+        lc_sysret flags = lc_kernel_fcntl(out[0], F_GETFL, 0);
+        if (flags >= 0)
+            (void)lc_kernel_fcntl(out[0], F_SETFL, (uint64_t)flags | O_NONBLOCK);
+        for (;;) {
+            lc_pollfd fds[2] = { { .fd = out[0], .events = POLLIN, .revents = 0 },
+                                 { .fd = (int32_t)pidfd, .events = POLLIN, .revents = 0 } };
+            lc_sysret ready = lc_kernel_ppoll(fds, 2, NULL, NULL, 0);
+            if (ready == -LC_ERR_INTR)
+                continue;
+            if (ready < 0)
+                break;
+            if (fds[0].revents && log_relay(log, out[0]) == LOG_RELAY_END)
+                break;
+            if (fds[1].revents) {
+                (void)log_relay(log, out[0]);
+                break;
+            }
+        }
+        lc_kernel_close_file(out[0]);
+    }
+    if (pidfd >= 0)
+        lc_kernel_close_file((int32_t)pidfd);
+    lc_wait_status status;
+    return wait_child((int32_t)child, &status) == 0 && lc_wait_status_exit_code(&status) == 0;
+}
+
+/*
+ * A monitor whose box is to be started again (ROADMAP M.2): it waits, and
+ * then runs start of the box from the sealed copy of the binary that started
+ * the box, so that what runs as root then is what root ran, whatever became
+ * of the file since; with the configuration and the environment that start
+ * had, and the mark of this monitor. A start that did not start the box is
+ * tried again after the next wait, while the policy lets it and the record
+ * still names this monitor. A stop, an rm or a start ends the wait with a
+ * SIGTERM, which this process does not hold back, and takes the record
+ * away, under the box's lock: a start that this monitor ran after that finds
+ * the record gone, and leaves the box as that command left it.
+ */
+/* The settings a restart is run with, --config's and LIGHTBOX_CONFIG's,
+ * made absolute against the directory start was run in, which the monitor
+ * leaves (ROADMAP M.4); empty: as given. */
+static char restart_config[MAX_PATH];
+static char restart_config_env[sizeof("LIGHTBOX_CONFIG=") + MAX_PATH];
+
+/* Before the monitor goes to /: a relative path of the settings is made one
+ * from /, by the directory it leaves. One that cannot be is left as it was
+ * given, and the restart then says it cannot read the settings. */
+static void monitor_settings_from_root(void) {
+    const char *given = caller_argv && caller_argv[0] && caller_argv[1] && streq(caller_argv[1], "--config")
+                        ? caller_argv[2] : NULL;
+    const char *from_env = env_get(caller_env, "LIGHTBOX_CONFIG");
+    if ((!given || given[0] == '/') && (!from_env || !from_env[0] || from_env[0] == '/'))
+        return;
+    char cwd[MAX_PATH];
+    lc_sysret n = lc_kernel_readlinkat(AT_FDCWD, "/proc/self/cwd", cwd, sizeof(cwd) - 1);
+    if (n <= 0 || cwd[0] != '/')
+        return;
+    cwd[n] = '\0';
+    /* joined as written, .. too, which the kernel then resolves from cwd */
+    char path[MAX_PATH];
+    if (given && given[0] != '/' && !LC_FORMAT(path, sizeof(path), cwd, "/", given).error)
+        (void)str_copy(restart_config, path, sizeof(restart_config));
+    if (from_env && from_env[0] && from_env[0] != '/' && !LC_FORMAT(path, sizeof(path), cwd, "/", from_env).error &&
+        LC_FORMAT(restart_config_env, sizeof(restart_config_env), "LIGHTBOX_CONFIG=", path).error)
+        restart_config_env[0] = '\0';
+}
+
+[[noreturn]] static void monitor_restart(const struct child_args *ca, struct monitor_end *end) {
+    static char *argv[6], *env[256];
+    static char mark[sizeof(RESTART_MARK) + 16];
+    static char lightbox[] = "lightbox", config_option[] = "--config", start[] = "start";
+    int self = lc_kernel_get_process_id();
+    int a = 0;
+    argv[a++] = lightbox;
+    if (caller_argv && caller_argv[0] && caller_argv[1] && streq(caller_argv[1], "--config") && caller_argv[2]) {
+        argv[a++] = config_option;
+        argv[a++] = restart_config[0] ? restart_config : caller_argv[2];
+    }
+    argv[a++] = start;
+    argv[a++] = (char *)(uintptr_t)end->name;
+    argv[a] = NULL;
+    size_t n = 0, head = sizeof(RESTART_MARK) - 1, config_head = sizeof("LIGHTBOX_CONFIG=") - 1;
+    for (size_t i = 0; caller_env && caller_env[i] && n < 254; i++) {
+        size_t len = lc_string_length(caller_env[i]);
+        if (lc_string_starts_with(caller_env[i], len, RESTART_MARK, head))
+            continue;
+        env[n++] = restart_config_env[0] && lc_string_starts_with(caller_env[i], len, "LIGHTBOX_CONFIG=", config_head)
+                   ? restart_config_env : caller_env[i];
+    }
+    if (LC_FORMAT(mark, sizeof(mark), RESTART_MARK, self).error)
+        lc_kernel_exit(failure_status);
+    env[n++] = mark;
+    env[n] = NULL;
+
+    for (;;) {
+        lc_time_sleep_milliseconds(end->wait_ms);
+        if (monitor_run_start(ca, end->log, argv, env))
+            lc_kernel_exit(0);      /* started, with a monitor of its own; or taken over by a command */
+
+        /* a start that did not start the box: once more, while the policy
+         * lets it and no command took the box over */
+        for (;;) {
+            if (!restart_waiter_is(end->name, self))
+                lc_kernel_exit(0);
+            int32_t lock = container_lock_try(end->name);
+            if (lock < 0) {
+                char dir[MAX_PATH];
+                container_dir_path(dir, end->name);
+                if (!lc_file_is_directory(dir).value)
+                    lc_kernel_exit(0);      /* removed: nothing is left to start */
+                lc_time_sleep_milliseconds(20);
+                continue;
+            }
+            if (!restart_waiter_is(end->name, self)) {
+                lc_kernel_close_file(lock);
+                lc_kernel_exit(0);
+            }
+            end->restarts = container_restarts(end->name);
+            int got = restart_backoff(end->config, true, false, 0, &end->restarts, &end->wait_ms);
+            if (got == 0 && container_record_restart(end->name, self, "failed", end->restarts + 1) == 0 &&
+                record_container_state(end->name, "restarting\n") == 0) {
+                end->restarts++;
+                say_restart(end->log, "the start did not start the container; its monitor tries", end);
+                lc_kernel_close_file(lock);
+                break;
+            }
+            container_forget_restart(end->name);
+            (void)record_container_state(end->name, "failed\n");
+            log_say(end->log, got == -2 ? "the start did not start the container, and its "
+                                          "--restart has no tries left; it stays stopped"
+                                        : "the start did not start the container, and its "
+                                          "monitor cannot record another restart; it stays stopped");
+            lc_kernel_close_file(lock);
+            lc_kernel_exit(0);
+        }
+    }
+}
+
 /*
  * The monitor of a container (ROADMAP M.1): a process of the host's, forked
  * by start, that clones init, so that init is its child and the kernel tells
  * it how init ended, however it ends; and then does what ended says of it,
  * once start is done with init, which it says by closing the control pipe.
  * Until then init is not reaped, and its pid is init's for start to use. It
- * keeps nothing of start's but the container's log: no lock, no descriptor
- * of a volume or a device, no terminal. It is a session of its own, not
- * dumpable, and holds no signal back, so that a SIGTERM ends it; the
- * container then goes on, and the next command clears away what it leaves,
- * as before the monitor.
+ * keeps nothing of start's but the container's log, and for a box with a
+ * --restart the sealed copy of lightbox a restart runs from (ROADMAP M.2):
+ * no lock, no descriptor of a volume or a device, no terminal. It is a
+ * session of its own, not dumpable, and holds no signal back, so that a
+ * SIGTERM ends it; the container then goes on, and the next command clears
+ * away what it leaves, as before the monitor.
+ *
+ * It writes the box's log (ROADMAP M.3): what the box writes into its pipe,
+ * stamped, and rotated at half of its log_size. Until start is done, a byte
+ * LOG_FLUSH on the control pipe asks it to write what is in the pipe now,
+ * and it answers with a byte on the pipe it said init's pid on. It holds the
+ * log locked from before init is cloned until it has written all the box
+ * wrote, once init has ended: a command that reads the log, or stop, waits
+ * for that (log_wait_written). Killed, it leaves the log to init.
  */
-typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started, int32_t status, bool expired,
-                              int32_t log_fd);
 
 /* How long past its --ttl and its grace the monitor lets init go on before
  * it ends it from the host; init ends the container at the deadline itself. */
@@ -4166,6 +4501,67 @@ typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started
 /* What the monitor says in the place of init's pid where it could not go
  * into its cgroup, followed by the errno. */
 #define MONITOR_NO_CGROUP 0
+
+/* start's byte on the control pipe: write what the box has written. */
+#define LOG_FLUSH 'F'
+/* How long start waits for the monitor to have written it. */
+#define LOG_FLUSH_WAIT_MS   2000
+/* How long the monitor reads the box's pipe once init has ended: what is
+ * left of the box is ending with it. */
+#define MONITOR_DRAIN_MS    2000
+
+/* The pipe the box writes into, as the monitor reads it */
+struct monitor_relay {
+    struct log_writer log;
+    int32_t out_rd;             /* -1: none, or at its end */
+};
+
+static enum log_relay_result monitor_relay_step(struct monitor_relay *relay) {
+    if (relay->out_rd < 0)
+        return LOG_RELAY_END;
+    enum log_relay_result got = log_relay(&relay->log, relay->out_rd);
+    if (got == LOG_RELAY_END) {
+        lc_kernel_close_file(relay->out_rd);
+        relay->out_rd = -1;
+    }
+    return got;
+}
+
+/* What is in the pipe now; a box that writes without end gets a few
+ * megabytes of it written. */
+static void monitor_relay_flush(struct monitor_relay *relay) {
+    for (int i = 0; i < 4 && monitor_relay_step(relay) == LOG_RELAY_MORE; i++)
+        ;
+}
+
+/* Until start is done with init, which it says by closing the control pipe:
+ * what the box writes is written, and start's LOG_FLUSH answered. */
+static void monitor_until_start_done(struct monitor_relay *relay, int32_t control_rd, int32_t written_wr) {
+    for (;;) {
+        lc_pollfd fds[2] = { { .fd = control_rd, .events = POLLIN, .revents = 0 },
+                             { .fd = relay->out_rd, .events = POLLIN, .revents = 0 } };
+        lc_sysret ready = lc_kernel_ppoll(fds, 2, NULL, NULL, 0);
+        if (ready == -LC_ERR_INTR)
+            continue;
+        if (ready < 0)
+            break;
+        if (fds[1].revents)
+            (void)monitor_relay_step(relay);
+        if (!fds[0].revents)
+            continue;
+        char byte;
+        if (lc_kernel_read_retry(control_rd, &byte, 1) <= 0)
+            return;
+        if (byte == LOG_FLUSH && written_wr >= 0) {
+            monitor_relay_flush(relay);
+            (void)lc_kernel_write_bytes(written_wr, "W", 1);
+        }
+    }
+    /* the wait cannot be polled: start is waited for alone */
+    char byte;
+    while (lc_kernel_read_retry(control_rd, &byte, 1) > 0)
+        ;
+}
 
 [[noreturn]] static void monitor_main(struct child_args *ca, int flags, int (*fn)(void *), init_ended_fn ended,
                                       const char *cgroup, int32_t pid_wr, int32_t control_rd, const int32_t ends[4]) {
@@ -4177,8 +4573,14 @@ typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started
         (void)lc_kernel_write_all(pid_wr, said, sizeof(said));
         lc_kernel_exit(failure_status);
     }
+    /* the log is held until all the box wrote is in it: from before there
+     * is a box */
+    if (ca->relay_fd >= 0) {
+        while (lc_kernel_flock(ca->relay_fd, LOCK_EX) == -LC_ERR_INTR)
+            ;
+    }
     void *stack = lc_kernel_map_memory(NULL, CHILD_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    lc_sysret pid = stack == MAP_FAILED ? -LB_ENOMEM
+    lc_sysret pid = stack == MAP_FAILED ? -LC_ERR_NOMEM
                                         : lc_kernel_clone(flags | SIGCHLD, (char *)stack + CHILD_STACK_SIZE, fn, ca);
     int32_t said = (int32_t)pid;
     (void)lc_kernel_write_all(pid_wr, &said, sizeof(said));
@@ -4188,32 +4590,67 @@ typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started
     static char started[32];
     if (proc_starttime((int)pid, started, sizeof(started)) < 0)
         started[0] = '\0';
-    lc_sysret pidfd = lb_sys_pidfd_open((int32_t)pid, 0);
+    lc_sysret pidfd = lc_kernel_pidfd_open((int32_t)pid, 0);
+
+    /* Init is cloned: the monitor goes back to the mount namespace start was
+     * run in. A --userns box's root is made in one of start's own, which
+     * init's is a copy of: a restart run from there would find the root
+     * idmapped already, which the kernel does not idmap again (M.2), and the
+     * monitor would hold the box's mounts there as long as it runs. And it
+     * goes to /, where it holds no file system busy (M.4), as setns puts it
+     * there in any case: the settings a restart reads are found from there. */
+    if (ca->can_restart)
+        monitor_settings_from_root();
+    bool left_start_ns = true;
+    if (ca->host_mnt_fd >= 0) {
+        left_start_ns = lc_kernel_setns(ca->host_mnt_fd, CLONE_NEWNS) >= 0;
+        lc_kernel_close_file(ca->host_mnt_fd);
+    }
+    (void)lc_kernel_chdir("/");
 
     /* its standard streams nobody's, and of start's descriptors the control
-     * pipe and the container's log alone */
+     * pipe and the container's log alone: its own of the log, with the read
+     * end of the box's pipe and the pipe whose end init holds; init's
+     * descriptor of the log is init's */
     lc_sysret null = lc_kernel_open_file("/dev/null", O_RDWR, 0);
     for (int32_t i = 0; null >= 0 && i < 3; i++)
         (void)lc_kernel_duplicate_fd((int32_t)null, i, 0);
     for (int i = 0; i < 4; i++)
         lc_kernel_close_file(ends[i]);
-    int32_t keep[6] = { 0, 1, 2, control_rd };
+    int32_t keep[10] = { 0, 1, 2, control_rd };
     size_t nkeep = 4;
     if (pidfd >= 0)
         keep[nkeep++] = (int32_t)pidfd;
-    if (ca->log_fd >= 0)
-        keep[nkeep++] = ca->log_fd;
+    if (ca->relay_fd >= 0) {
+        keep[nkeep++] = ca->relay_fd;
+        keep[nkeep++] = ca->out_rd;
+        keep[nkeep++] = ca->life_wr;
+        keep[nkeep++] = pid_wr;
+    }
+    if (ca->can_restart)
+        keep[nkeep++] = ca->restart_fd;
     close_all_but(keep, nkeep);
+    static struct monitor_relay relay = { .out_rd = -1 };
+    if (ca->relay_fd >= 0) {
+        log_writer_open(&relay.log, ca->relay_fd, ca->log_path, ca->log_half);
+        relay.out_rd = ca->out_rd;
+    } else {
+        relay.log = (struct log_writer){ .fd = -1, .at_line_start = true };
+    }
+    if (!left_start_ns)
+        log_say(&relay.log, "the container's monitor cannot leave the mount namespace of its start: "
+                            "a restart of it will not find its root");
     uint64_t no_signals = 0;
     lc_kernel_set_signal_mask(LC_SIG_SETMASK, &no_signals, NULL);
-    (void)lc_kernel_prctl(LB_PR_SET_DUMPABLE, 0, 0, 0, 0);
-    (void)lc_kernel_prctl(LB_PR_SET_NAME, (uint64_t)(uintptr_t)"lightbox-mon", 0, 0, 0);
+    (void)lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    (void)lc_kernel_prctl(PR_SET_NAME, (uint64_t)(uintptr_t)"lightbox-mon", 0, 0, 0);
 
     /* until start is done with init */
-    char byte;
-    while (lc_kernel_read_retry(control_rd, &byte, 1) > 0)
-        ;
+    monitor_until_start_done(&relay, control_rd, ca->relay_fd >= 0 ? pid_wr : -1);
     lc_kernel_close_file(control_rd);
+    if (ca->relay_fd >= 0)
+        lc_kernel_close_file(pid_wr);
+    int64_t start_done = lc_time_monotonic_ms();
 
     /* --ttl, kept from the host as well: init ends the container at its
      * deadline, and where init has not ended its grace and a margin after
@@ -4222,30 +4659,82 @@ typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started
      * here, when start is done, which is after init began to count. */
     bool expired = false;
     int64_t deadline = ca->config && ca->config->ttl_ms && pidfd >= 0
-                       ? boottime_ms() + ca->config->ttl_ms + (int64_t)ca->stop_grace * 1000 + MONITOR_TTL_MARGIN_MS : 0;
-    while (deadline) {
-        int64_t left = deadline - boottime_ms();
-        if (left <= 0) {
-            (void)lb_sys_pidfd_send_signal((int32_t)pidfd, SIGKILL, NULL, 0);
-            expired = true;
-            break;
+                       ? lc_time_boottime_ms() + ca->config->ttl_ms + (int64_t)ca->stop_grace * 1000 + MONITOR_TTL_MARGIN_MS : 0;
+    while (pidfd >= 0 && (deadline || relay.out_rd >= 0)) {
+        lc_timespec wait = { 0, 0 };
+        if (deadline) {
+            int64_t left = deadline - lc_time_boottime_ms();
+            if (left <= 0) {
+                (void)lc_kernel_pidfd_send_signal((int32_t)pidfd, SIGKILL, NULL, 0);
+                expired = true;
+                break;
+            }
+            wait = (lc_timespec){ .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
         }
-        struct lb_pollfd one = { .fd = (int32_t)pidfd, .events = LB_POLLIN, .revents = 0 };
-        lc_timespec wait = { .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
-        lc_sysret ready = lb_sys_ppoll(&one, 1, &wait);
-        if (ready > 0 || (ready < 0 && ready != -LB_EINTR))
-            break;                      /* init ended, or the wait cannot go on: it is waited for below */
+        lc_pollfd fds[2] = { { .fd = (int32_t)pidfd, .events = POLLIN, .revents = 0 },
+                             { .fd = relay.out_rd, .events = POLLIN, .revents = 0 } };
+        lc_sysret ready = lc_kernel_ppoll(fds, 2, deadline ? &wait : NULL, NULL, 0);
+        if (ready == -LC_ERR_INTR)
+            continue;
+        if (ready < 0)
+            break;                      /* the wait cannot go on: init is waited for below */
+        if (fds[1].revents)
+            (void)monitor_relay_step(&relay);
+        if (fds[0].revents)
+            break;                      /* init ended */
     }
 
     /* init's pidfd is held until init is reaped, with a --ttl or not: what
      * the monitor holds is the same for all of init's life */
-    int32_t status = 0;
+    lc_wait_status status;
     int waited = wait_child((int32_t)pid, &status);
     if (pidfd >= 0)
         lc_kernel_close_file((int32_t)pidfd);
     if (waited != 0)
         lc_kernel_exit(failure_status);
-    ended(ca->name, (int32_t)pid, started, status, expired, ca->log_fd);
+
+    /* What the box wrote before it ended: the kernel ends the rest of the
+     * box with init, and the pipe's last writers with it. Then what init
+     * could not say itself; and the log is all written. */
+    if (relay.out_rd >= 0) {
+        int64_t until = lc_time_monotonic_ms() + MONITOR_DRAIN_MS;
+        for (int64_t left = MONITOR_DRAIN_MS; relay.out_rd >= 0 && left > 0; left = until - lc_time_monotonic_ms()) {
+            if (readable_within(relay.out_rd, left))
+                (void)monitor_relay_step(&relay);
+        }
+        if (relay.out_rd >= 0) {
+            lc_kernel_close_file(relay.out_rd);
+            relay.out_rd = -1;
+        }
+    }
+    if (ca->relay_fd >= 0)
+        lc_kernel_close_file(ca->life_wr);
+    int killed_by = status.state == LC_CHILD_KILLED ? status.signal : 0;
+    if (expired) {
+        log_say(&relay.log, "the container was still running past its --ttl and its grace; its monitor ended it");
+    } else if (killed_by) {
+        char line[96];
+        if (!LC_FORMAT(line, sizeof(line), "the container's init was killed by signal ", killed_by,
+                       "; its monitor clears away what it left").error)
+            log_say(&relay.log, line);
+    }
+    if (ca->relay_fd >= 0)
+        (void)lc_kernel_flock(ca->relay_fd, LOCK_UN);
+
+    struct monitor_end end = {
+        .name = ca->name,
+        .pid = (int32_t)pid,
+        .started = started,
+        .status = &status,
+        .expired = expired,
+        .log = &relay.log,
+        .config = ca->config,
+        .can_restart = ca->can_restart,
+        .restarts = ca->restarts,
+        .ran_ms = lc_time_monotonic_ms() - start_done,
+    };
+    if (ended(&end) && ca->can_restart)
+        monitor_restart(ca, &end);
     lc_kernel_exit(0);
 }
 
@@ -4259,19 +4748,14 @@ static bool reconcile(const char *name);
  * by its lock. A stop clears away all of it itself, and the monitor then
  * finds nothing; a container that was removed meanwhile ends the monitor at
  * its lock. Without the monitor this waited for the next lightbox command.
+ *
+ * A box that ended by itself, and was not stopped, is then started again
+ * where its --restart says so (ROADMAP M.2): it is "restarting" on record,
+ * with this monitor, under the same lock, and true is returned. One that
+ * came to the end of its --ttl is not, and is not started at boot either.
  */
-static void monitor_cleanup(const char *name, int32_t pid, const char *started, int32_t status, bool expired,
-                            int32_t log_fd) {
-    int signal = status & 0x7f;
-    if (expired && log_fd >= 0) {
-        print_str(log_fd, "lightbox: the container was still running past its --ttl and its grace; its monitor ended it\n");
-    } else if (signal && log_fd >= 0) {
-        char digits[16];
-        fmt_int(digits, signal);
-        print_str(log_fd, "lightbox: the container's init was killed by signal ");
-        print_str(log_fd, digits);
-        print_str(log_fd, "; its monitor clears away what it left\n");
-    }
+static bool monitor_cleanup(struct monitor_end *end) {
+    const char *name = end->name;
     /* Only while the record says this init and no command has cleared it
      * away: a stop, an rm or a start after it does, under the lock, and then
      * the monitor takes none, which the next command would find taken and
@@ -4281,29 +4765,73 @@ static void monitor_cleanup(const char *name, int32_t pid, const char *started, 
     for (;;) {
         char recorded[32], state[32];
         int on_record = get_container_pid(name);
-        if (on_record > 0 && (on_record != pid || get_container_pid_starttime(name, recorded, sizeof(recorded)) < 0 ||
-                              !streq(recorded, started)))
-            return;                     /* another init's, since */
+        if (on_record > 0 && (on_record != end->pid || get_container_pid_starttime(name, recorded, sizeof(recorded)) < 0 ||
+                              !streq(recorded, end->started)))
+            return false;               /* another init's, since */
         if (on_record <= 0) {
             get_container_state(name, state, sizeof(state));
             if (!streq(state, "starting") && !streq(state, "running") && !streq(state, "stopping"))
-                return;                 /* cleared away by a command */
+                return false;           /* cleared away by a command */
         }
         int32_t lock = container_lock_try(name);
         if (lock >= 0) {
             /* what init would have said, had it ended the container itself */
             int said;
             char path[MAX_PATH];
-            if (expired && !container_exit_report(name, &said)) {
+            if (end->expired && !container_exit_report(name, &said)) {
                 container_exit_path(path, name);
-                (void)write_file(path, STRINGIFY(INIT_EXPIRED) "\n");
+                (void)write_text(path, STRINGIFY(INIT_EXPIRED) "\n", MODE_PRIVATE_FILE, WRITE_RECORD);
             }
-            (void)reconcile(name);
+            /* running, and not starting or stopping, which a command that
+             * died there left: it ended by itself */
+            char before[32], after[32];
+            get_container_state(name, before, sizeof(before));
+            bool cleared = reconcile(name);
+            get_container_state(name, after, sizeof(after));
+            bool restart = false;
+            if (streq(after, "expired")) {
+                container_boot_path(path, name);
+                lc_kernel_unlinkat(AT_FDCWD, path, 0);
+            }
+            if (cleared && streq(before, "running") && end->config) {
+                int got = restart_backoff(end->config, streq(after, "failed"), streq(after, "expired"),
+                                          end->ran_ms, &end->restarts, &end->wait_ms);
+                if (got == -2) {
+                    char policy[RESTART_TEXT_MAX], line[160];
+                    restart_policy_text(policy, end->config->restart, end->config->restart_tries);
+                    if (!LC_FORMAT(line, sizeof(line), "the container failed again, and its --restart ", policy,
+                                   " has no tries left; it stays stopped").error)
+                        log_say(end->log, line);
+                } else if (got == 0 && !end->can_restart) {
+                    log_say(end->log, "the container is not started again: its start could not "
+                                      "make the sealed copy of lightbox a restart runs from");
+                } else if (got == 0) {
+                    int self = lc_kernel_get_process_id();
+                    restart = container_record_restart(name, self, after, end->restarts + 1) == 0 &&
+                              record_container_state(name, "restarting\n") == 0;
+                    if (restart) {
+                        end->restarts++;
+                        say_restart(end->log, "the container ended by itself; its monitor starts it", end);
+                    } else {
+                        container_forget_restart(name);
+                        (void)record_container_state(name, streq(after, "exited") ? "exited\n" : "failed\n");
+                        log_say(end->log, "the container is not started again: its monitor cannot record the restart");
+                    }
+                }
+            }
             lc_kernel_close_file(lock);
-            return;
+            return restart;
         }
         lc_timespec moment = { .seconds = 0, .nanoseconds = 20000000 };
         lc_kernel_sleep(&moment);
+    }
+}
+
+static void close_pair(int32_t pair[2]) {
+    for (int i = 0; i < 2; i++) {
+        if (pair[i] >= 0)
+            lc_kernel_close_file(pair[i]);
+        pair[i] = -1;
     }
 }
 
@@ -4312,19 +4840,49 @@ static void monitor_cleanup(const char *name, int32_t pid, const char *started, 
  * monitor goes into cgroup first, where one is given. */
 static const char *init_spawn_monitored(struct init_link *link, struct child_args *ca, int flags, int (*fn)(void *),
                                         init_ended_fn ended, const char *cgroup) {
-    int32_t go[2], report[2], pids[2], control[2];
-    if (lc_kernel_create_pipe(go, O_CLOEXEC) < 0)
+    int32_t go[2], report[2], pids[2] = { -1, -1 }, control[2] = { -1, -1 };
+    /* With a log to relay to (ROADMAP M.3): the pipe the box writes into,
+     * whose read end does not wait, for the monitor, and init where the
+     * monitor is gone; and the pipe whose read end hangs up when it is. */
+    int32_t out[2] = { -1, -1 }, life[2] = { -1, -1 };
+    if (ca->relay_fd >= 0) {
+        if (lc_kernel_create_pipe(out, O_CLOEXEC) < 0)
+            return "failed to create the pipe of the container's output";
+        if (lc_kernel_create_pipe(life, O_CLOEXEC) < 0) {
+            lc_kernel_close_file(out[0]);
+            lc_kernel_close_file(out[1]);
+            return "failed to create the pipe of the container's output";
+        }
+        /* room for a burst; root may make it larger than pipe-max-size */
+        (void)lc_kernel_fcntl(out[1], F_SETPIPE_SZ, LOG_PIPE_SIZE);
+        lc_sysret fl = lc_kernel_fcntl(out[0], F_GETFL, 0);
+        if (fl < 0 || lc_kernel_fcntl(out[0], F_SETFL, (uint64_t)fl | O_NONBLOCK) < 0) {
+            close_pair(out);
+            close_pair(life);
+            return "failed to create the pipe of the container's output";
+        }
+    }
+    ca->out_rd = out[0];
+    ca->out_wr = out[1];
+    ca->life_rd = life[0];
+    ca->life_wr = life[1];
+    if (lc_kernel_create_pipe(go, O_CLOEXEC) < 0) {
+        close_pair(out);
+        close_pair(life);
         return "failed to create the pipe to the container's init";
+    }
     if (lc_kernel_create_pipe(report, O_CLOEXEC) < 0) {
-        lc_kernel_close_file(go[0]);
-        lc_kernel_close_file(go[1]);
+        close_pair(go);
+        close_pair(out);
+        close_pair(life);
         return "failed to create the pipe from the container's init";
     }
     if (lc_kernel_create_pipe(pids, O_CLOEXEC) < 0 || lc_kernel_create_pipe(control, O_CLOEXEC) < 0) {
-        for (int i = 0; i < 2; i++) {
-            lc_kernel_close_file(go[i]);
-            lc_kernel_close_file(report[i]);
-        }
+        close_pair(go);
+        close_pair(report);
+        close_pair(pids);
+        close_pair(out);
+        close_pair(life);
         return "failed to create the pipes of the container's monitor";
     }
     link->go_wr = go[1];
@@ -4346,6 +4904,8 @@ static const char *init_spawn_monitored(struct init_link *link, struct child_arg
     lc_kernel_close_file(report[1]);
     lc_kernel_close_file(pids[1]);
     lc_kernel_close_file(control[0]);
+    close_pair(out);
+    close_pair(life);
     link->control_wr = control[1];
     if (monitor < 0) {
         lc_kernel_close_file(pids[0]);
@@ -4367,11 +4927,16 @@ static const char *init_spawn_monitored(struct init_link *link, struct child_arg
         (void)str_append(failed, at, ")", sizeof(failed), &cut);
         return failed;
     }
-    lc_kernel_close_file(pids[0]);
+    /* where the monitor says, on start's asking, that it has written what
+     * the box wrote; without a relay it says nothing more */
+    if (ca->relay_fd >= 0)
+        link->written_rd = pids[0];
+    else
+        lc_kernel_close_file(pids[0]);
     if (got != (lc_sysret)sizeof(pid) || pid <= 0)
         return "clone failed";
     link->pid = pid;
-    lc_sysret pidfd = lb_sys_pidfd_open(pid, 0);
+    lc_sysret pidfd = lc_kernel_pidfd_open(pid, 0);
     if (pidfd < 0) {
         link->pid = -1;
         return "cannot open the pidfd of the container's init";
@@ -4385,9 +4950,24 @@ static bool init_go(const struct init_link *link) {
     return lc_kernel_write_bytes(link->go_wr, "x", 1) == 1;
 }
 
+/* Have the monitor write what the box has written so far, and wait for it
+ * a little (ROADMAP M.3): what the hook said is in the log when start says
+ * how it ended. */
+static void init_log_written(const struct init_link *link) {
+    if (link->control_wr < 0 || link->written_rd < 0)
+        return;
+    char flush = LOG_FLUSH, answer;
+    if (lc_kernel_write_bytes(link->control_wr, &flush, 1) == 1 && readable_within(link->written_rd, LOG_FLUSH_WAIT_MS))
+        (void)lc_kernel_read_retry(link->written_rd, &answer, 1);
+}
+
 /* Close the command's ends of the pipes and free the stack init was cloned
  * on. Each is marked, so this can be called at any point, and again. */
 static void init_link_close(struct init_link *link) {
+    if (link->written_rd >= 0) {
+        lc_kernel_close_file(link->written_rd);
+        link->written_rd = -1;
+    }
     /* the monitor's: from here on init is its own to wait for */
     if (link->control_wr >= 0) {
         lc_kernel_close_file(link->control_wr);
@@ -4422,14 +5002,14 @@ static void init_abandon(struct init_link *link) {
         /* the monitor's child, which it reaps only once the control pipe
          * closes, so that the pid is init's until then: ended through its
          * pidfd, and seen to end there */
-        (void)lb_sys_pidfd_send_signal(link->pidfd, SIGKILL, NULL, 0);
-        struct lb_pollfd one = { .fd = link->pidfd, .events = LB_POLLIN, .revents = 0 };
+        (void)lc_kernel_pidfd_send_signal(link->pidfd, SIGKILL, NULL, 0);
+        lc_pollfd one = { .fd = link->pidfd, .events = POLLIN, .revents = 0 };
         lc_timespec limit = { .seconds = 10, .nanoseconds = 0 };
-        while (lb_sys_ppoll(&one, 1, &limit) == -LB_EINTR)
+        while (lc_kernel_ppoll(&one, 1, &limit, NULL, 0) == -LC_ERR_INTR)
             ;
         link->pid = -1;
     } else if (link->pid > 0) {
-        int32_t status;
+        lc_wait_status status;
         lc_kernel_send_signal(link->pid, SIGKILL);
         (void)wait_child(link->pid, &status);
         link->pid = -1;
@@ -4453,39 +5033,107 @@ enum await_result {
  */
 static enum await_result await_report(int32_t report_fd, int32_t signal_fd, int seconds,
                                       struct start_report *report, int *signal) {
-    int64_t deadline = monotonic_ms() + (int64_t)seconds * 1000;
+    int64_t deadline = lc_time_monotonic_ms() + (int64_t)seconds * 1000;
 
     for (;;) {
-        int64_t left = deadline - monotonic_ms();
+        int64_t left = deadline - lc_time_monotonic_ms();
         if (left < 0)
             left = 0;
         lc_timespec limit = { .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
-        struct lb_pollfd fds[2] = {
-            { .fd = signal_fd, .events = LB_POLLIN, .revents = 0 },
-            { .fd = report_fd, .events = LB_POLLIN, .revents = 0 },
+        lc_pollfd fds[2] = {
+            { .fd = signal_fd, .events = POLLIN, .revents = 0 },
+            { .fd = report_fd, .events = POLLIN, .revents = 0 },
         };
 
-        lc_sysret n = lb_sys_ppoll(fds, 2, &limit);
-        if (n == -LB_EINTR)
+        lc_sysret n = lc_kernel_ppoll(fds, 2, &limit, NULL, 0);
+        if (n == -LC_ERR_INTR)
             continue;
         if (n < 0)
             return AWAIT_FAILED;
         if (n == 0)
             return AWAIT_TIMEOUT;
 
-        if (fds[0].revents & LB_POLLIN) {
+        if (fds[0].revents & POLLIN) {
             lc_signal_info si;
             if (lc_kernel_read_retry(signal_fd, &si, sizeof(si)) != (lc_sysret)sizeof(si))
                 return AWAIT_FAILED;
             *signal = (int)si.signal;
             return AWAIT_SIGNAL;
         }
-        if (fds[1].revents & (LB_POLLIN | LB_POLLHUP)) {
+        if (fds[1].revents & (POLLIN | POLLHUP)) {
             lc_sysret got = lc_kernel_read_retry(report_fd, report, sizeof(*report));
             return got == (lc_sysret)sizeof(*report) ? AWAIT_REPORT : AWAIT_CLOSED;
         }
         return AWAIT_FAILED;    /* a descriptor in a state this does not know */
     }
+}
+
+/*
+ * The host's permanent neighbours of a box that is gone, which its start
+ * pinned on the bridge (ROADMAP N.4): every entry there at its MAC address,
+ * of IPv4 and IPv6, whatever its addresses were then. Left, an entry would
+ * send what the host has for the address to a MAC address that no port has,
+ * which the bridge sends out by every port that floods. 0; or -1, said.
+ */
+static int forget_host_neighbours(const char *name) {
+    char ip[IPV4_TEXT_MAX];
+    uint32_t addr = 0;
+    if (read_container_ip(name, ip, sizeof(ip)) != 0 || !parse_ipv4(ip, &addr))
+        return 0;                   /* of --net none, or never given one */
+    rtnl nl;
+    int rc = rtnl_open(&nl);
+    if (rc == 0) {
+        int bridge = rtnl_link_get(&nl, cfg_global.bridge, NULL, 0);
+        uint8_t mac[MAC_LEN];
+        mac_of(addr, mac);
+        rc = bridge == -LC_ERR_NODEV ? 0 : bridge < 0 ? bridge : rtnl_neigh_forget(&nl, bridge, mac);
+        rtnl_close(&nl);
+    }
+    if (rc == 0)
+        return 0;
+    char digits[16];
+    fmt_int(digits, -rc);
+    print_str(STDERR, "Error: cannot take the container's addresses out of the host's neighbours, ");
+    print_str(STDERR, name);
+    print_str(STDERR, " (errno ");
+    print_str(STDERR, digits);
+    print_str(STDERR, ")\n");
+    return -1;
+}
+
+/*
+ * The bridge's index, the bridge with lightbox's MAC address, the gateway's
+ * (ROADMAP N.4), which it is given where an earlier lightbox made it with
+ * another: under the store's lock, as setup gives it, so that no two starts
+ * both set it, as the kernel forgets the bridge's neighbours each time, the
+ * ones a start has just pinned too. Or minus an errno.
+ */
+static int bridge_with_mac(rtnl *nl, uint32_t gateway) {
+    uint8_t want[MAC_LEN], has[MAC_LEN];
+    mac_of(gateway, want);
+    int bridge = rtnl_link_address(nl, cfg_global.bridge, has);
+    if (bridge < 0 || lc_bytes_compare(has, want, MAC_LEN) == 0)
+        return bridge;
+    bool mine = !store_lock_held();
+    int32_t lock = mine ? store_lock() : -1;
+    bridge = rtnl_link_address(nl, cfg_global.bridge, has);
+    if (bridge >= 0 && lc_bytes_compare(has, want, MAC_LEN) != 0) {
+        int rc = rtnl_link_set_address(nl, bridge, want);
+        if (rc < 0) {
+            bridge = rc;
+        } else {
+            char text[MAC_TEXT_MAX];
+            format_mac(text, want);
+            print_str(STDOUT, "The bridge ");
+            print_str(STDOUT, cfg_global.bridge);
+            print_str(STDOUT, " now has lightbox's MAC address, ");
+            print_str(STDOUT, text);
+            print_str(STDOUT, "\n");
+        }
+    }
+    if (mine)
+        store_unlock(lock);
+    return bridge;
 }
 
 /* What a start that failed leaves behind, removed. Init is gone by now. */
@@ -4505,6 +5153,7 @@ static void cleanup_start_failure(const char *name, const char *port, bool port_
     (void)cgroup_destroy(name);     /* it has said so if it could not */
     (void)firewall_remove_links(name);
     (void)firewall_remove_egress(name);
+    (void)forget_host_neighbours(name);
 
     container_forget_pid(name);
     (void)record_container_state(name, "failed\n");
@@ -4541,6 +5190,8 @@ static bool release_container(const char *name) {
             clean = false;
         }
     }
+    if (forget_host_neighbours(name) != 0)
+        clean = false;
     return clean;
 }
 
@@ -4567,6 +5218,19 @@ static bool reconcile(const char *name) {
 
     char state[32];
     get_container_state(name, state, sizeof(state));
+    /* waiting to be started again by a monitor that is gone (ROADMAP M.2):
+     * the box is as it ended */
+    char ended[16];
+    if (streq(state, "restarting")) {
+        if (container_restart_monitor(name, ended) > 0)
+            return false;
+        container_forget_restart(name);
+        (void)record_container_state(name, streq(ended, "exited") ? "exited\n" : "failed\n");
+        print_str(STDERR, "Note: container '");
+        print_str(STDERR, name);
+        print_str(STDERR, "' was to be started again by a monitor that is gone; it stays stopped\n");
+        return true;
+    }
     bool cut_short = streq(state, "starting") || streq(state, "running") || streq(state, "stopping");
     if (live != CONTAINER_DEAD && !cut_short)
         return false;
@@ -4594,11 +5258,11 @@ static bool reconcile(const char *name) {
  * container's sight. Ends the process when the volume cannot be had.
  */
 static void open_volume(const volume_spec *vol, struct volume_mount *out) {
-    lc_sysret tree = lb_sys_open_tree(AT_FDCWD, vol->src, LB_OPEN_TREE_CLONE | LB_OPEN_TREE_CLOEXEC);
-    if (tree == -LB_ENOENT)
+    lc_sysret tree = lc_kernel_open_tree(AT_FDCWD, vol->src, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+    if (tree == -LC_ERR_NOENT)
         die2("Error: volume source does not exist: ", vol->src);
-    struct lb_statx stx;
-    if (tree < 0 || lb_sys_statx((int32_t)tree, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE, &stx) < 0) {
+    lc_file_info stx;
+    if (tree < 0 || lc_file_stat_fd((int32_t)tree, &stx).error) {
         say_with_number("Error: cannot take the volume's source (errno ", (int)(tree < 0 ? -tree : 0), "): ");
         print_str(STDERR, vol->src);
         lc_print_char(STDERR, '\n');
@@ -4606,7 +5270,7 @@ static void open_volume(const volume_spec *vol, struct volume_mount *out) {
     }
 
     out->tree = (int32_t)tree;
-    out->is_dir = (stx.stx_mode & LB_S_IFMT) == LB_S_IFDIR;
+    out->is_dir = stx.type == LC_DT_DIR;
     out->ro = vol->ro;
     out->dst = vol->dst;
 }
@@ -4643,35 +5307,35 @@ static const char *volume_failure(const char *before, int rc, const char *after,
  */
 static const char *open_userns_volume(const volume_spec *vol, uint32_t uid_start, uint32_t gid_start,
                                       struct volume_mount *out) {
-    lc_sysret tree = lb_sys_open_tree(AT_FDCWD, vol->src, LB_OPEN_TREE_CLONE | LB_OPEN_TREE_CLOEXEC);
-    if (tree == -LB_ENOENT) {
+    lc_sysret tree = lc_kernel_open_tree(AT_FDCWD, vol->src, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+    if (tree == -LC_ERR_NOENT) {
         static char missing[MAX_PATH + 48];
         bool cut = false;
         str_append(missing, str_append(missing, 0, "volume source does not exist: ", sizeof(missing), &cut),
                    vol->src, sizeof(missing), &cut);
         return missing;
     }
-    struct lb_statx stx = {0};
+    lc_file_info stx = {0};
     lc_sysret rc = tree < 0 ? tree
-                 : lb_sys_statx((int32_t)tree, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE | LB_STATX_UID | LB_STATX_GID, &stx);
-    if (rc < 0 || (stx.stx_mask & (LB_STATX_TYPE | LB_STATX_UID | LB_STATX_GID)) != (LB_STATX_TYPE | LB_STATX_UID | LB_STATX_GID)) {
+                 : -lc_file_stat_fd((int32_t)tree, &stx).error;
+    if (rc < 0 || (stx.mask & (LC_STATX_TYPE | LC_STATX_UID | LC_STATX_GID)) != (LC_STATX_TYPE | LC_STATX_UID | LC_STATX_GID)) {
         if (tree >= 0)
             lc_kernel_close_file((int32_t)tree);
         return volume_failure("cannot take the volume's source (errno ", (int)rc, "): ", vol->src);
     }
 
-    id_map uids, gids;
-    if (volume_maps(stx.stx_uid, stx.stx_gid, uid_start, gid_start, &uids, &gids)) {
+    lc_id_range uids, gids;
+    if (volume_maps(stx.uid, stx.gid, uid_start, gid_start, &uids, &gids)) {
         int ns = userns_fd_mapped(&uids, &gids);
         if (ns < 0) {
             lc_kernel_close_file((int32_t)tree);
             return volume_failure("cannot make a user namespace for the volume's owner (errno ", ns, "): ", vol->src);
         }
-        struct lb_mount_attr attr = {
-            .attr_set = LB_MOUNT_ATTR_IDMAP | LB_MOUNT_ATTR_NODEV | LB_MOUNT_ATTR_NOSUID,
+        lc_mount_attr attr = {
+            .set = MOUNT_ATTR_IDMAP | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID,
             .userns_fd = (uint64_t)ns,
         };
-        rc = lb_sys_mount_setattr((int32_t)tree, "", LB_AT_EMPTY_PATH, &attr);
+        rc = lc_kernel_mount_setattr((int32_t)tree, "", AT_EMPTY_PATH, &attr, sizeof(attr));
         lc_kernel_close_file(ns);
         if (rc < 0) {
             lc_kernel_close_file((int32_t)tree);
@@ -4682,7 +5346,7 @@ static const char *open_userns_volume(const volume_spec *vol, uint32_t uid_start
     }
 
     out->tree = (int32_t)tree;
-    out->is_dir = (stx.stx_mode & LB_S_IFMT) == LB_S_IFDIR;
+    out->is_dir = stx.type == LC_DT_DIR;
     out->ro = vol->ro;
     out->dst = vol->dst;
     return NULL;
@@ -4726,7 +5390,7 @@ static void attach_volumes(const struct volume_mount *vols, int count) {
                 lc_kernel_exit(failure_status);
         } else {
             char parent[MAX_PATH];
-            if (!parent_dir(parent, sizeof(parent), dst))
+            if (lc_path_parent(parent, sizeof(parent), dst).error)
                 die2("Error: invalid path: ", dst);
             if (make_dirs(parent) != 0)
                 lc_kernel_exit(failure_status);
@@ -4736,8 +5400,8 @@ static void attach_volumes(const struct volume_mount *vols, int count) {
             lc_kernel_close_file((int32_t)fd);
         }
 
-        lc_sysret rc = lb_sys_move_mount(vols[i].tree, "", AT_FDCWD, dst,
-                                         LB_MOVE_MOUNT_F_EMPTY_PATH | LB_MOVE_MOUNT_T_SYMLINKS);
+        lc_sysret rc = lc_kernel_move_mount(vols[i].tree, "", AT_FDCWD, dst,
+                                         MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_SYMLINKS);
         if (rc < 0) {
             say_with_number("Error: cannot mount the volume (errno ", (int)-rc, ") at ");
             print_str(STDERR, dst);
@@ -4763,7 +5427,7 @@ static void build_container(const struct child_args *ca) {
      * which the command put init in before its first byte: the container
      * sees its cgroup as / and nothing of the host's paths above it
      * (ROADMAP U.4). What init starts is in it, and exec joins it. */
-    if (lc_kernel_unshare(LB_CLONE_NEWCGROUP) < 0)
+    if (lc_kernel_unshare(CLONE_NEWCGROUP) < 0)
         die("Error: failed to give the container a cgroup namespace of its own");
 
     /* make all mounts private — prevents host mount events (including
@@ -4817,7 +5481,7 @@ static void build_container(const struct child_args *ca) {
     if (ca->userns && (lc_kernel_setgroups((size_t)ca->ndev_groups, device_groups) < 0 || lc_kernel_setgid(0) < 0 ||
                        lc_kernel_setuid(0) < 0))
         die("Error: failed to become the root of the container's user namespace");
-    if (lb_sys_fchdir((int32_t)rootfd) < 0)
+    if (lc_kernel_fchdir((int32_t)rootfd) < 0)
         die2("Error: chdir to rootfs failed: ", ca->root);
     lc_kernel_close_file((int32_t)rootfd);
 
@@ -4876,10 +5540,10 @@ static void build_container(const struct child_args *ca) {
             if (!ca->privileged)
                 require_mount(NULL, in_root, NULL, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NOEXEC | (dev->ro ? MS_RDONLY : 0),
                               NULL);
-            struct lb_statx bound;
-            if (lb_sys_statx(AT_FDCWD, in_root, AT_SYMLINK_NOFOLLOW, LB_STATX_TYPE, &bound) < 0 ||
-                (bound.stx_mode & LB_S_IFMT) != LB_S_IFCHR || bound.stx_rdev_major != ca->dev_rows[d].major_first ||
-                bound.stx_rdev_minor != ca->dev_rows[d].minor_first)
+            lc_file_info bound;
+            if (lc_file_stat_at(AT_FDCWD, in_root, AT_SYMLINK_NOFOLLOW, &bound).error ||
+                bound.type != LC_DT_CHR || bound.rdev_major != ca->dev_rows[d].major_first ||
+                bound.rdev_minor != ca->dev_rows[d].minor_first)
                 die2("Error: the device bound into the container is not the one start looked at: ", dev->host);
         }
 
@@ -4941,7 +5605,7 @@ static void build_container(const struct child_args *ca) {
     if (ca->nnvidia > 0) {
         static const char *const dirs[] = { "/run/lightbox", NVIDIA_DIR, NVIDIA_DIR "/lib", NVIDIA_DIR "/bin" };
         for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
-            if (lc_kernel_mkdirat(AT_FDCWD, dirs[i], 0755) < 0 && !path_is_directory(dirs[i]))
+            if (lc_kernel_mkdirat(AT_FDCWD, dirs[i], 0755) < 0 && !lc_file_is_directory(dirs[i]).value)
                 die2("Error: cannot make the directory of NVIDIA's libraries: ", dirs[i]);
         for (int i = 0; i < ca->nnvidia; i++) {
             char at[MAX_PATH];
@@ -4982,7 +5646,8 @@ static void build_container(const struct child_args *ca) {
      * of the image is run: its tools are not needed, and not trusted with
      * what init may do. */
     if (loopback_up() != 0 ||
-        (ca->address && container_interface_up(ca->address, ca->prefix, ca->gateway) != 0))
+        (ca->address && container_interface_up(ca->address, ca->prefix, ca->gateway, ca->has6 ? ca->address6 : NULL,
+                                                ca->gateway6, ca->peers, ca->peers6, ca->npeers) != 0))
         lc_kernel_exit(failure_status);
 }
 
@@ -5068,12 +5733,8 @@ typedef void (*per_container)(const char *name, int seconds);
             one(names[i], seconds);
             lc_kernel_exit(0);
         }
-        int32_t status = 0;
-        lc_sysret got;
-        do {
-            got = lc_kernel_wait_for_child((int32_t)pid, &status, 0);
-        } while (got == -LB_EINTR);
-        int code = got == pid ? exit_code_from_status(status) : 1;
+        lc_wait_status status;
+        int code = wait_child((int32_t)pid, &status) == 0 ? lc_wait_status_exit_code(&status) : 1;
         if (code != 0) {
             if (!first)
                 first = code;
@@ -5104,19 +5765,21 @@ typedef void (*per_container)(const char *name, int seconds);
 static bool upper_whole_path(char out[MAX_PATH], const char *name) {
     char cdir[MAX_PATH];
     container_dir_path(cdir, name);
-    return path_join(out, MAX_PATH, cdir, ".overlay-whole");
+    return !lc_path_join(out, MAX_PATH, cdir, ".overlay-whole").error;
 }
 
 static int upper_whole_keep(const char *name) {
     char path[MAX_PATH];
-    return upper_whole_path(path, name) ? write_file_atomic(path, "", MODE_PRIVATE_FILE) : -1;
+    if (!upper_whole_path(path, name))
+        return -1;
+    return write_text(path, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error ? -1 : 0;
 }
 
 static void require_upper_whole(const char *name, const char *root) {
     char path[MAX_PATH], found[MAX_PATH];
     if (!upper_whole_path(path, name))
         die2("Error: the path of the container's directory is too long: ", name);
-    if (path_exists(path))
+    if (lc_file_exists(path).value)
         return;
     int whole = overlay_upper_whole(root, found, sizeof(found));
     if (whole < 0)
@@ -5126,7 +5789,7 @@ static void require_upper_whole(const char *name, const char *root) {
         print_str(STDERR, name);
         print_str(STDERR, "' has in its own files what an overlay leaves when it moves a directory of the\n"
                           "snapshot by a mark or keeps a file's bytes there, which lightbox's overlays no longer do:\n  ");
-        print_str(STDERR, has_control_chars(found) ? "(a name with control characters)" : found);
+        print_str(STDERR, lc_string_has_control(found, lc_string_length(found)) ? "(a name with control characters)" : found);
         print_str(STDERR, "\nMounted as lightbox mounts it now, that would be empty or holes, so it is not started.\n"
                           "It was made by a lightbox before 0.10 on a host with redirect_dir or metacopy on; copy\n"
                           "out what it has with a lightbox of that version, or create it again.\n");
@@ -5155,7 +5818,7 @@ static bool gpu_root_is_musl(const char *name, const container_config *config) {
 /* The relay's cgroup, which a start that failed may have left */
 static bool relay_cgroup_made(const char *cg) {
     lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, cg, 0755);
-    return rc == 0 || rc == -LB_EEXIST;
+    return rc == 0 || rc == -LC_ERR_EXIST;
 }
 
 /* A socket of the host's that listens on a port the box publishes, as root:
@@ -5172,11 +5835,11 @@ static const char *port_listen(const port_spec *port, int32_t *fd) {
     }
     bool cut = false;
     size_t at = 0;
-    if (rc == -LB_EADDRINUSE) {
+    if (rc == -LC_ERR_ADDRINUSE) {
         at = str_append(why, at, "the host's port of -p ", sizeof(why), &cut);
         at = str_append(why, at, text, sizeof(why), &cut);
         (void)str_append(why, at, " is in use", sizeof(why), &cut);
-    } else if (rc == -LB_EADDRNOTAVAIL) {
+    } else if (rc == -LC_ERR_ADDRNOTAVAIL) {
         at = str_append(why, at, addr, sizeof(why), &cut);
         at = str_append(why, at, ", of -p ", sizeof(why), &cut);
         at = str_append(why, at, text, sizeof(why), &cut);
@@ -5206,7 +5869,7 @@ static const char *relay_start(const char *name, int pid, const container_config
     int32_t ready[2] = { -1, -1 };
     const char *failed = NULL;
     int netns = -1;
-    if (!cgroup_path(cg, name) || !path_join(relay_cg, sizeof(relay_cg), cg, RELAY_CGROUP))
+    if (!cgroup_path(cg, name) || lc_path_join(relay_cg, sizeof(relay_cg), cg, RELAY_CGROUP).error)
         failed = "the path of the cgroup of the box's relay is too long";
     else if (!relay_cgroup_made(relay_cg))
         failed = "cannot make the cgroup of the relay of the box's ports";
@@ -5252,6 +5915,31 @@ static const char *relay_start(const char *name, int pid, const container_config
     return failed;
 }
 
+/*
+ * End the wait of a monitor that is to start the box again (ROADMAP M.2), for
+ * a command that takes the box over, with its lock held: the monitor is sent
+ * SIGTERM, through a pidfd opened before its start time is looked at, and
+ * the record of the wait is taken away, with the box's state as it ended.
+ * True when a monitor waited.
+ */
+static bool end_restart_wait(const char *name) {
+    int pid;
+    char started[32], ended[16], now[32];
+    if (!container_restart_waiter(name, &pid, started, ended)) {
+        container_forget_restart(name);     /* a record that is not one */
+        return false;
+    }
+    lc_sysret pidfd = lc_kernel_pidfd_open(pid, 0);
+    if (pidfd >= 0) {
+        if (proc_starttime(pid, now, sizeof(now)) == 0 && streq(now, started))
+            (void)lc_kernel_pidfd_send_signal((int32_t)pidfd, SIGTERM, NULL, 0);
+        lc_kernel_close_file((int32_t)pidfd);
+    }
+    container_forget_restart(name);
+    (void)record_container_state(name, streq(ended, "exited") ? "exited\n" : "failed\n");
+    return true;
+}
+
 static void start_one(const char *name, int hook_wait) {
     require_root("start");
 
@@ -5263,13 +5951,31 @@ static void start_one(const char *name, int hook_wait) {
     {
         char creating[MAX_PATH];
         container_creating_path(creating, name);
-        if (path_exists(creating))
+        if (lc_file_exists(creating).value)
             die2("Error: the container was not created completely; remove it and create it again: ", name);
     }
 
     char root[MAX_PATH];
     container_root(root, name);
-    if (!path_exists(root)) die2("Error: container does not exist: ", name);
+    if (!lc_file_exists(root).value) die2("Error: container does not exist: ", name);
+
+    /* A monitor that waits to start it again (ROADMAP M.2): this is the
+     * start that monitor runs, which goes on only while the record names
+     * that monitor; or another, which ends the wait and takes the box over. */
+    int restarts = 0;
+    const char *restart_by = env_get(caller_env, "LIGHTBOX_RESTART_BY");
+    if (restart_by) {
+        int monitor;
+        if (!parse_int_in(restart_by, 1, PIDS_LIMIT_MAX, &monitor) || !restart_waiter_is(name, monitor)) {
+            print_str(STDOUT, "Note: no monitor waits to start container '");
+            print_str(STDOUT, name);
+            print_str(STDOUT, "' again: a command took it over\n");
+            lc_kernel_exit(0);
+        }
+        restarts = container_restarts(name);
+    } else {
+        (void)end_restart_wait(name);
+    }
 
     if (is_running(name)) die2("Error: container is already running: ", name);
     /* cgroup v2 at cgroup_root, which a reboot took where setup mounted it;
@@ -5335,10 +6041,10 @@ static void start_one(const char *name, int hook_wait) {
                               "it has the GPU's nodes, and not NVIDIA's libraries\n");
         } else if (found > 0) {
             for (int i = 0; i < nvidia.nfiles; i++) {
-                lc_sysret tree = lb_sys_open_tree(AT_FDCWD, nvidia.files[i].host, LB_OPEN_TREE_CLONE | LB_OPEN_TREE_CLOEXEC);
-                struct lb_statx stx;
-                if (tree < 0 || lb_sys_statx((int32_t)tree, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE, &stx) < 0 ||
-                    (stx.stx_mode & LB_S_IFMT) != LB_S_IFREG)
+                lc_sysret tree = lc_kernel_open_tree(AT_FDCWD, nvidia.files[i].host, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+                lc_file_info stx;
+                if (tree < 0 || lc_file_stat_fd((int32_t)tree, &stx).error ||
+                    stx.type != LC_DT_REG)
                     die2("Error: cannot take one of NVIDIA's libraries: ", nvidia.files[i].host);
                 nvidia_trees[nnvidia++] = (int32_t)tree;
             }
@@ -5355,24 +6061,23 @@ static void start_one(const char *name, int hook_wait) {
     int ndev_groups = 0;
     for (int d = 0; d < config.ndevs; d++) {
         const device_spec *dev = &config.devs[d];
-        lc_sysret tree = lb_sys_open_tree(AT_FDCWD, dev->host, LB_OPEN_TREE_CLONE | LB_OPEN_TREE_CLOEXEC);
-        struct lb_statx stx;
-        if (tree == -LB_ENOENT) {
+        lc_sysret tree = lc_kernel_open_tree(AT_FDCWD, dev->host, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+        lc_file_info stx;
+        if (tree == -LC_ERR_NOENT) {
             print_str(STDERR, "Error: a device of the container's cannot be given: ");
             print_str(STDERR, dev->host);
             print_str(STDERR, " is not there\n");
             lc_kernel_exit(failure_status);
         }
-        if (tree < 0 || lb_sys_statx((int32_t)tree, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE | LB_STATX_MODE | LB_STATX_GID,
-                                     &stx) < 0) {
+        if (tree < 0 || lc_file_stat_fd((int32_t)tree, &stx).error) {
             say_with_number("Error: cannot take a device of the container's (errno ", (int)(tree < 0 ? -tree : 0), "): ");
             print_str(STDERR, dev->host);
             lc_print_char(STDERR, '\n');
             lc_kernel_exit(failure_status);
         }
         const char *refused = device_refused(dev->host, &stx, config.profile == PROFILE_AGENT);
-        struct lb_statfs sfs;
-        if (!refused && lb_sys_fstatfs((int32_t)tree, &sfs) == 0 && (sfs.f_flags & LB_ST_NODEV))
+        lc_statfs sfs;
+        if (!refused && lc_kernel_fstatfs((int32_t)tree, &sfs) == 0 && (sfs.flags & ST_NODEV))
             refused = device_on_nodev(dev->host);
         uint32_t group = 0;
         if (!refused && config.userns)
@@ -5385,8 +6090,8 @@ static void start_one(const char *name, int hook_wait) {
         if (!have)
             dev_groups[ndev_groups++] = group;
         dev_trees[d] = (int32_t)tree;
-        dev_rows[d] = (struct lb_dev_row){ stx.stx_rdev_major, stx.stx_rdev_major, stx.stx_rdev_minor,
-                                           stx.stx_rdev_minor, dev->ro ? LB_DEV_R : LB_DEV_RW };
+        dev_rows[d] = (struct lb_dev_row){ stx.rdev_major, stx.rdev_major, stx.rdev_minor,
+                                           stx.rdev_minor, dev->ro ? LB_DEV_R : LB_DEV_RW };
     }
     /* --net none: loopback, and no address, interface or rule (ROADMAP 8.5) */
     bool networked = config.net != NET_NONE;
@@ -5410,6 +6115,43 @@ static void start_one(const char *name, int hook_wait) {
         const char *why = address_unusable(&net, addr);
         if (why)
             die_about_address(ip, why);
+    }
+    /* --ipv6 (ROADMAP N.3): its address is its IPv4 one's in subnet6 */
+    bool has6 = networked && config.ipv6;
+    uint8_t address6[16] = { 0 }, gateway6[16] = { 0 };
+    if (has6) {
+        const char *why6 = ipv6_unusable();
+        if (why6) {
+            print_str(STDERR, "Error: container '");
+            print_str(STDERR, name);
+            print_str(STDERR, "' has --ipv6, and IPv6 cannot be given it here: ");
+            print_str(STDERR, why6);
+            lc_print_char(STDERR, '\n');
+            lc_kernel_exit(failure_status);
+        }
+        address6_of(&net, addr, address6);
+        address6_of(&net, net.gateway, gateway6);
+    }
+    /* the boxes of its links, by the addresses they have now: one not
+     * created yet, or of --net none, has none, and none is pinned for it */
+    uint32_t peers[MAX_LINKS];
+    uint8_t peers6[MAX_LINKS][16];
+    int npeers = 0;
+    for (int i = 0; networked && i < config.nlinks && npeers < MAX_LINKS; i++) {
+        char peer_ip[IPV4_TEXT_MAX];
+        uint32_t peer = 0;
+        if (streq(config.links[i], name) || read_container_ip(config.links[i], peer_ip, sizeof(peer_ip)) != 0 ||
+            !parse_ipv4(peer_ip, &peer) || address_unusable(&net, peer) != NULL || peer == addr)
+            continue;
+        bool again = false;
+        for (int j = 0; j < npeers && !again; j++)
+            again = peers[j] == peer;
+        if (again)
+            continue;
+        peers[npeers] = peer;
+        if (has6)
+            address6_of(&net, peer, peers6[npeers]);
+        npeers++;
     }
 
     /* --net outside and proxy are lightbox's firewall rules, which it is not
@@ -5437,7 +6179,7 @@ static void start_one(const char *name, int hook_wait) {
     const char *start_root = root;
     if (config.base[0]) {
         char lower[MAX_PATH], work[MAX_PATH];
-        if (!base_rootfs_path(lower, config.base) || !path_is_directory(lower))
+        if (!base_rootfs_path(lower, config.base) || !lc_file_is_directory(lower).value)
             die2("Error: the base snapshot that the container overlays is not there: ", config.base);
         if (!overlay_dirs(name, work, merged) || !overlay_options(overlay, sizeof(overlay), config.base, root, work))
             die2("Error: the paths of the container's overlay cannot go into its options: ", name);
@@ -5479,6 +6221,21 @@ static void start_one(const char *name, int hook_wait) {
             "or set firewall_backend = nftables in lightbox.conf, which needs no br_netfilter\n");
         lc_kernel_exit(failure_status);
     }
+    /* and with ipv6 = true, IPv6 through ip6tables: its port reaches the
+     * boxes of --ipv6 too, those without links among them (ROADMAP N.3) */
+    if (linked && !nftables && ipv6_unmakeable() == NULL && !bridge_ipv6_traffic_is_filtered()) {
+        print_str(STDERR, "Error: container '");
+        print_str(STDERR, name);
+        print_str(STDERR,
+            "' has links, and ipv6 = true in lightbox.conf, and on this host\n"
+            "bridged IPv6 does not pass through ip6tables. A linked container shares the\n"
+            "bridge with the others, the boxes of --ipv6 among them, and only the firewall\n"
+            "keeps it to its links. Let the firewall see that traffic, then start the\n"
+            "container again:\n"
+            "  modprobe br_netfilter && sysctl -w net.bridge.bridge-nf-call-ip6tables=1\n"
+            "or set firewall_backend = nftables in lightbox.conf, which needs no br_netfilter\n");
+        lc_kernel_exit(failure_status);
+    }
 
     int32_t signal_fd = hold_signals();
     if (signal_fd < 0)
@@ -5498,7 +6255,7 @@ static void start_one(const char *name, int hook_wait) {
     char err_buf[96];
     int exit_code = 1;
     bool hook_failed = false;
-    int32_t null_fd = -1, log_fd = -1, exit_fd = -1;
+    int32_t null_fd = -1, log_fd = -1, exit_fd = -1, relay_fd = -1, host_mnt_fd = -1;
     struct init_link init = INIT_LINK_NONE;
     struct start_report report = { 0, 0 };
     int stop_signal = 0;
@@ -5532,12 +6289,28 @@ static void start_one(const char *name, int hook_wait) {
         }
     }
 
-    /* what the container reads from and writes to, once it is built */
+    /* what the container reads from and writes to, once it is built: a
+     * pipe, from which its monitor writes the log, with a descriptor of its
+     * own, and holds it to the box's log_size (ROADMAP M.3) */
     char log_path[MAX_PATH];
     container_log_path(log_path, name);
+    uint64_t log_cap = 0;
+    const char *log_size = config.log_size[0] ? config.log_size : cfg_global.log_size;
+    if (!log_size[0] || !parse_log_size(log_size, &log_cap)) {
+        start_err = "log_size in lightbox.conf cannot be used, and the container has no --log-size of its own";
+        goto fail_start;
+    }
     if (!open_container_streams(log_path, &null_fd, &log_fd)) {
         start_err = "failed to open the container's log";
         goto fail_start;
+    }
+    {
+        lc_sysret fd = lc_kernel_open_file(log_path, O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (fd < 0) {
+            start_err = "failed to open the container's log";
+            goto fail_start;
+        }
+        relay_fd = (int32_t)fd;
     }
     /* and where init says how it ended, for the command that comes after */
     {
@@ -5556,6 +6329,13 @@ static void start_one(const char *name, int hook_wait) {
      * overlay on it. Init finds it mounted; nothing changes on the host. */
     if (config.userns) {
         char lower[MAX_PATH];
+        /* the one it was run in, for the monitor to go back to */
+        lc_sysret mnt = lc_kernel_open_file("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC, 0);
+        if (mnt < 0) {
+            start_err = "failed to open the start's mount namespace";
+            goto fail_start;
+        }
+        host_mnt_fd = (int32_t)mnt;
         if (lc_kernel_unshare(CLONE_NEWNS) < 0 || lc_kernel_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) {
             start_err = "failed to give the start a mount namespace of its own";
             goto fail_start;
@@ -5594,11 +6374,26 @@ static void start_one(const char *name, int hook_wait) {
         goto fail_start;
     }
 
+    /* --restart (ROADMAP M.2): the sealed copy of lightbox that the monitor
+     * starts the box again from, which it holds as long as it runs */
+    lc_sysret restart_copy = -1;
+    if (config.restart != RESTART_NO) {
+        restart_copy = memfd_exec_refused() ? -LC_ERR_ACCES : sealed_copy();
+        if (restart_copy < 0)
+            say_with_number("Warning: this start of the container is not followed by a restart: lightbox cannot "
+                            "make the\nsealed copy of itself a restart runs from (errno ", (int)-restart_copy,
+                            "); lightbox doctor says why\n");
+    }
+
     /* clone init; it waits for its first byte */
     struct child_args ca = {
         .starter_signals = signal_fd,
         .null_fd = null_fd,
         .log_fd = log_fd,
+        .relay_fd = relay_fd,
+        .host_mnt_fd = host_mnt_fd,
+        .log_path = log_path,
+        .log_half = log_cap == UINT64_MAX ? 0 : log_cap / 2,
         .exit_fd = exit_fd,
         .name = name,
         .config = &config,
@@ -5617,16 +6412,33 @@ static void start_one(const char *name, int hook_wait) {
         .address = addr,
         .prefix = net.prefix,
         .gateway = net.gateway,
+        .has6 = has6,
         .stop_grace = cfg_global.stop_timeout,
+        .can_restart = restart_copy >= 0,
+        .restart_fd = (int32_t)restart_copy,
+        .restarts = restarts,
         .privileged = privileged,
         .read_only = read_only,
         .seccomp_allow = config.seccomp_allow,
     };
+    lc_bytes_copy(ca.address6, address6, sizeof(ca.address6));
+    lc_bytes_copy(ca.gateway6, gateway6, sizeof(ca.gateway6));
+    lc_bytes_copy(ca.peers, peers, sizeof(peers[0]) * (size_t)npeers);
+    lc_bytes_copy(ca.peers6, peers6, sizeof(peers6[0]) * (size_t)npeers);
+    ca.npeers = npeers;
     int clone_flags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET |
                       (config.userns ? CLONE_NEWUSER : 0);
 
     start_err = init_spawn_monitored(&init, &ca, clone_flags, container_child, monitor_cleanup, monitor_cg);
+    if (restart_copy >= 0)
+        lc_kernel_close_file((int32_t)restart_copy);     /* the monitor's alone */
     close_container_streams(&null_fd, &log_fd);     /* init has its own copies */
+    lc_kernel_close_file(relay_fd);                 /* and the monitor its own */
+    relay_fd = -1;
+    if (host_mnt_fd >= 0) {
+        lc_kernel_close_file(host_mnt_fd);          /* the monitor's alone */
+        host_mnt_fd = -1;
+    }
     close_volumes(userns_volumes, nuserns_volumes);
     lc_kernel_close_file(exit_fd);
     exit_fd = -1;
@@ -5664,8 +6476,9 @@ static void start_one(const char *name, int hook_wait) {
         goto fail_start;
 
     /* before the namespace has an interface that could come up with it */
-    if (netns_disable_ipv6(child_pid) != 0) {
-        start_err = "failed to switch IPv6 off in the container";
+    if (netns_ipv6(child_pid, config.ipv6 && networked) != 0) {
+        start_err = config.ipv6 && networked ? "failed to set IPv6 up in the container"
+                                             : "failed to switch IPv6 off in the container";
         goto fail_start;
     }
 
@@ -5688,16 +6501,21 @@ static void start_one(const char *name, int hook_wait) {
         char alias[64];
         bool cut = false;
         str_append(alias, str_append(alias, 0, "lightbox:", sizeof(alias), &cut), name, sizeof(alias), &cut);
-        int bridge = rtnl_link_get(&nl, cfg_global.bridge, NULL, 0);
+        /* the box's MAC address and the bridge's are lightbox's, so that
+         * the neighbours pinned on either side are known without asking
+         * (ROADMAP N.4) */
+        uint8_t box_mac[MAC_LEN];
+        mac_of(addr, box_mac);
+        int bridge = bridge_with_mac(&nl, net.gateway);
         if (bridge < 0) {
             rc = bridge;
-            failed = "failed to find the bridge (errno ";
-        } else if ((rc = rtnl_veth_add(&nl, port, CONTAINER_IFNAME, child_pid)) < 0) {
+            failed = "failed to find the bridge, or to give it its MAC address (errno ";
+        } else if ((rc = rtnl_veth_add(&nl, port, CONTAINER_IFNAME, child_pid, box_mac)) < 0) {
             failed = "failed to create the container's interface (errno ";
         } else {
             port_made = true;
             if (cut)
-                rc = -LB_EINVAL;
+                rc = -LC_ERR_INVAL;
             else
                 rc = rtnl_link_attach(&nl, port, alias, bridge);
             if (rc < 0) {
@@ -5705,8 +6523,18 @@ static void start_one(const char *name, int hook_wait) {
             } else if (!linked && (rc = rtnl_port_isolate(&nl, port)) < 0) {
                 /* isolated ports do not reach each other, whatever the firewall does */
                 failed = "failed to isolate the container's port on the bridge (errno ";
+            } else if ((rc = rtnl_port_pin(&nl, port, box_mac)) < 0) {
+                /* no box takes the bridge's way to another (ROADMAP N.4) */
+                failed = "failed to pin the container's MAC address to its port (errno ";
             } else if ((rc = rtnl_link_up(&nl, port)) < 0) {
                 failed = "failed to bring the container's interface up on the host (errno ";
+            } else {
+                /* and no box the host's (ROADMAP N.4) */
+                uint8_t v4[4] = { (uint8_t)(addr >> 24), (uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr };
+                if ((rc = rtnl_neigh_pin(&nl, bridge, false, v4, box_mac)) == 0 && has6)
+                    rc = rtnl_neigh_pin(&nl, bridge, true, address6, box_mac);
+                if (rc < 0)
+                    failed = "failed to pin the container's addresses as the host's neighbours (errno ";
             }
         }
         rtnl_close(&nl);
@@ -5721,7 +6549,10 @@ static void start_one(const char *name, int hook_wait) {
         char oom_path[64], oom_buf[16];
         fmt_int(oom_buf, oom_score);
         if (!proc_pid_path(oom_path, sizeof(oom_path), child_pid, "/oom_score_adj") ||
-            write_file(oom_path, oom_buf) < 0) { start_err = "failed to set oom_score_adj"; goto fail_start; }
+            write_text(oom_path, oom_buf, 0, LC_FILE_WRITE_EXISTING).error) {
+            start_err = "failed to set oom_score_adj";
+            goto fail_start;
+        }
     }
 
     /* First byte: init builds the container, and says when it is built. */
@@ -5772,7 +6603,11 @@ static void start_one(const char *name, int hook_wait) {
     }
     bool hook_still_running = false;
     if (hook_wait > 0) {
-        switch (await_report(init.report_rd, signal_fd, hook_wait, &report, &stop_signal)) {
+        enum await_result awaited = await_report(init.report_rd, signal_fd, hook_wait, &report, &stop_signal);
+        /* what the hook said is in the log by the time this says how it went */
+        if (awaited != AWAIT_SIGNAL && awaited != AWAIT_FAILED)
+            init_log_written(&init);
+        switch (awaited) {
             case AWAIT_REPORT:
                 if (report.what != START_HOOK_DONE) {
                     start_err = "the container's init sent a report that makes no sense";
@@ -5808,6 +6643,18 @@ static void start_one(const char *name, int hook_wait) {
         goto fail_start;
     }
     init_link_close(&init);
+    /* the restart, if this was one, is done; with --restart always the box
+     * is started at boot, until a stop (ROADMAP M.2) */
+    container_forget_restart(name);
+    if (config.restart == RESTART_ALWAYS) {
+        char boot[MAX_PATH];
+        container_boot_path(boot, name);
+        lc_sysret mark = lc_kernel_open_file(boot, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, MODE_PRIVATE_FILE);
+        if (mark < 0)
+            print_str(STDERR, "Warning: the container is not started at boot: cannot record that it runs\n");
+        else
+            lc_kernel_close_file((int32_t)mark);
+    }
 
     print_str(STDOUT,"Container '");
     print_str(STDOUT,name);
@@ -5845,6 +6692,10 @@ interrupted:
 fail_start:
     init_abandon(&init);
     close_container_streams(&null_fd, &log_fd);
+    if (relay_fd >= 0)
+        lc_kernel_close_file(relay_fd);
+    if (host_mnt_fd >= 0)
+        lc_kernel_close_file(host_mnt_fd);
     if (exit_fd >= 0)
         lc_kernel_close_file(exit_fd);
     if (start_err) {
@@ -5881,23 +6732,39 @@ static void cmd_start(int argc, char **argv) {
  * it may take sent along as the signal's value. False when init is gone.
  */
 static bool ask_init_to_stop(int32_t pidfd, int seconds) {
-    struct lb_siginfo_queue info = {
-        .signo = SIGTERM,
-        .code = LB_SI_QUEUE,
+    lc_queued_signal info = {
+        .signal = SIGTERM,
+        .code = SI_QUEUE,
         .pid = lc_kernel_get_process_id(),
         .uid = (uint32_t)lc_kernel_getuid(),
-        .value = seconds,
+        .value = (uint64_t)seconds,
     };
-    lc_sysret rc = lb_sys_pidfd_send_signal(pidfd, SIGTERM, &info, 0);
-    if (rc < 0 && rc != -LB_ESRCH)
-        rc = lb_sys_pidfd_send_signal(pidfd, SIGTERM, NULL, 0);   /* without the value, then */
+    lc_sysret rc = lc_kernel_pidfd_send_signal(pidfd, SIGTERM, &info, 0);
+    if (rc < 0 && rc != -LC_ERR_SRCH)
+        rc = lc_kernel_pidfd_send_signal(pidfd, SIGTERM, NULL, 0);   /* without the value, then */
     return rc >= 0;
+}
+
+/* A box of restart=always is not started at boot once a command stopped it
+ * (ROADMAP M.2). */
+static void forget_boot(const char *name) {
+    char boot[MAX_PATH];
+    container_boot_path(boot, name);
+    lc_kernel_unlinkat(AT_FDCWD, boot, 0);
 }
 
 static void stop_one(const char *name, int seconds) {
     require_root("stop");
     container_lock(name);
+    forget_boot(name);
 
+    /* one that waits to be started again stays stopped (ROADMAP M.2) */
+    if (end_restart_wait(name)) {
+        print_str(STDOUT, "Container '");
+        print_str(STDOUT, name);
+        print_str(STDOUT, "' stopped: it was waiting to be started again\n");
+        return;
+    }
     if (!is_running(name)) {
         (void)reconcile(name);      /* one that ended without a stop is cleared away here */
         die2("Error: container is not running: ", name);
@@ -5907,7 +6774,7 @@ static void stop_one(const char *name, int seconds) {
      * record is init's: from here on it is that process and no other,
      * whatever becomes of the number. It reads as ready when init has ended. */
     int pid = get_container_pid(name);
-    lc_sysret pidfd = lb_sys_pidfd_open(pid, 0);
+    lc_sysret pidfd = lc_kernel_pidfd_open(pid, 0);
     if (pidfd < 0 || !is_running(name)) {
         if (pidfd >= 0)
             lc_kernel_close_file((int32_t)pidfd);
@@ -5927,10 +6794,16 @@ static void stop_one(const char *name, int seconds) {
                  readable_within((int32_t)pidfd, (int64_t)seconds * 1000 + STOP_MARGIN_MS);
     if (!ended) {
         print_str(STDERR, "Warning: the container's init did not stop when asked; killing it\n");
-        lb_sys_pidfd_send_signal((int32_t)pidfd, SIGKILL, NULL, 0);
+        (void)lc_kernel_pidfd_send_signal((int32_t)pidfd, SIGKILL, NULL, 0);
         ended = readable_within((int32_t)pidfd, CGROUP_EMPTY_MS);
     }
     lc_kernel_close_file((int32_t)pidfd);
+    /* what the box said as it ended is in its log when stop is done */
+    if (ended) {
+        char log_path[MAX_PATH];
+        container_log_path(log_path, name);
+        (void)log_wait_written(log_path, LOG_WRITTEN_WAIT_MS);
+    }
 
     bool clean = ended;
     if (!ended)
@@ -5976,12 +6849,8 @@ static bool stop_if_running(const char *name, int seconds) {
         stop_one(name, seconds);
         lc_kernel_exit(0);
     }
-    int32_t status = 0;
-    lc_sysret got;
-    do {
-        got = lc_kernel_wait_for_child((int32_t)pid, &status, 0);
-    } while (got == -LB_EINTR);
-    return got == pid && exit_code_from_status(status) == 0;
+    lc_wait_status status;
+    return wait_child((int32_t)pid, &status) == 0 && lc_wait_status_exit_code(&status) == 0;
 }
 
 /* restart: stopped, with -t as stop has it, if it runs, and started. */
@@ -6047,12 +6916,14 @@ static void reset_one(const char *name, int seconds) {
     container_lock(name);
     if (is_running(name))
         die2("Error: the container was started again before it could be reset: ", name);
+    if (end_restart_wait(name))     /* it stays stopped, as stop leaves it (ROADMAP M.2) */
+        forget_boot(name);
     (void)reconcile(name);      /* one that ended without a stop is cleared away first */
     container_config_load_or_die(name, &cfg);
     if (!cfg.base[0])
         die2("Error: the container is a copy of its base, and has nothing to be reset to: ", name);
     char lower[MAX_PATH];
-    if (!base_rootfs_path(lower, cfg.base) || !path_is_directory(lower))
+    if (!base_rootfs_path(lower, cfg.base) || !lc_file_is_directory(lower).value)
         die2("Error: the base snapshot that the container overlays is not there: ", cfg.base);
     /* nothing is taken away before an overlay is known to mount */
     if (!overlay_mounts_here(name, cfg.userns ? &cfg : NULL))
@@ -6072,11 +6943,11 @@ static void reset_one(const char *name, int seconds) {
     print_str(STDOUT, "Resetting container '");
     print_str(STDOUT, name);
     print_str(STDOUT, "'...\n");
-    if (write_file_atomic(creating, "", MODE_PRIVATE_FILE) != 0)
+    if (write_text(creating, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error)
         die("Error: failed to mark the container as being reset");
     const char *dirs[] = { root, work, merged };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
-        if (path_exists(dirs[i]))
+        if (lc_file_exists(dirs[i]).value)
             require_rm_rf(dirs[i]);
     if (overlay_etc(name, &cfg, ip, resolv, NULL) != 0)
         die2("Error: failed to write the container's files in /etc; it is left half made, and reset\n"
@@ -6087,7 +6958,7 @@ static void reset_one(const char *name, int seconds) {
     /* it is not what its generation was written of any more (ROADMAP I.10) */
     if (generation_started(name) != 0)
         print_str(STDERR, "Warning: could not record that the container was reset since its generation was written\n");
-    if (remove_file_durably(creating) != 0)
+    if (lc_file_remove_durable(creating).error)
         die("Error: failed to mark the container as reset");
     print_str(STDOUT, "Container '");
     print_str(STDOUT, name);
@@ -6133,14 +7004,14 @@ static void import_replace(const image *img, const char *name, bool force) {
     container_creating_path(creating, name);
     container_dir_path(cdir, name);
     container_root(root, name);
-    if (path_exists(creating))
+    if (lc_file_exists(creating).value)
         die2("Error: the container was not created completely, and no image is put in its place; remove it with rm: ", name);
     if (is_running(name))
         die2("Error: container is running (stop it first): ", name);
     (void)reconcile(name);
     static container_config cfg;
     container_config_load_or_die(name, &cfg);
-    if (!path_is_directory(root))
+    if (!lc_file_is_directory(root).value)
         die2("Error: the container has no root filesystem to put an image in the place of: ", name);
 
     /* what the two are to each other */
@@ -6203,13 +7074,13 @@ static void import_replace(const image *img, const char *name, bool force) {
     /* nothing is taken away before an overlay is known to mount */
     if (overlay && !overlay_mounts_here(name, cfg.userns ? &cfg : NULL))
         die2("Error: no overlay can be mounted here, and the container is left as it was: ", name);
-    if (!overlay_dirs(name, work, merged) || !path_join(fresh, sizeof(fresh), cdir, ".rootfs.new") ||
-        !path_join(old, sizeof(old), cdir, ".rootfs.old"))
+    if (!overlay_dirs(name, work, merged) || lc_path_join(fresh, sizeof(fresh), cdir, ".rootfs.new").error ||
+        lc_path_join(old, sizeof(old), cdir, ".rootfs.old").error)
         die2("Error: the paths of the container are too long: ", name);
     /* what a replace that was killed left: files that were no container's yet, or no longer */
-    if (path_exists(fresh))
+    if (lc_file_exists(fresh).value)
         require_rm_rf(fresh);
-    if (path_exists(old))
+    if (lc_file_exists(old).value)
         require_rm_rf(old);
 
     print_str(STDOUT, "Replacing container '");
@@ -6238,7 +7109,7 @@ static void import_replace(const image *img, const char *name, bool force) {
         unpacked_whole = image_unpack(img, 0, img->nlayers, fresh, TAR_INTO_TREE, 0, 0, &unpacked) == 0;
     }
     if (!unpacked_whole) {
-        if (path_exists(fresh))
+        if (lc_file_exists(fresh).value)
             require_rm_rf(fresh);
         if (taken_base[0])
             base_discard(taken_base);
@@ -6246,7 +7117,7 @@ static void import_replace(const image *img, const char *name, bool force) {
     }
 
     /* and in their place: from here to the end the container is half made */
-    if (write_file_atomic(creating, "", MODE_PRIVATE_FILE) != 0) {
+    if (write_text(creating, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
         require_rm_rf(fresh);
         if (taken_base[0])
             base_discard(taken_base);
@@ -6254,9 +7125,9 @@ static void import_replace(const image *img, const char *name, bool force) {
     }
     const char *dirs[] = { work, merged };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
-        if (path_exists(dirs[i]))
+        if (lc_file_exists(dirs[i]).value)
             require_rm_rf(dirs[i]);
-    if (lb_sys_renameat(AT_FDCWD, root, AT_FDCWD, old) < 0 || lb_sys_renameat(AT_FDCWD, fresh, AT_FDCWD, root) < 0)
+    if (lc_kernel_renameat2(AT_FDCWD, root, AT_FDCWD, old, 0) < 0 || lc_kernel_renameat2(AT_FDCWD, fresh, AT_FDCWD, root, 0) < 0)
         replace_failed("failed to put the image's files in the place of the container's", name);
     if (overlay && !streq(cfg.base, base)) {
         lc_bytes_copy(cfg.base, base, sizeof(cfg.base));
@@ -6273,7 +7144,7 @@ static void import_replace(const image *img, const char *name, bool force) {
     container_forget_run(name);
     if (overlay && upper_whole_keep(name) != 0)
         replace_failed("failed to record that the container's own files are whole", name);
-    if (remove_file_durably(creating) != 0)
+    if (lc_file_remove_durable(creating).error)
         die("Error: failed to mark the container as replaced");
     require_rm_rf(old);
 
@@ -6393,7 +7264,7 @@ static void cmd_add_vol(int argc, char **argv) {
     /* read, add and write back as one step: a second add-vol waits for it */
     container_lock(name);
 
-    if (!path_exists(vol.src))
+    if (!lc_file_exists(vol.src).value)
         die2("Error: volume source does not exist: ", vol.src);
 
     static container_config config;
@@ -6475,6 +7346,7 @@ static void rm_one(const char *name, int force) {
     container_lock(name);
 
     if (is_running(name)) die2("Error: container is running (stop it first): ", name);
+    (void)end_restart_wait(name);   /* one that waits to be started again is not (ROADMAP M.2) */
 
     /* one that ended without a stop still has a cgroup and firewall rules:
      * cleared away, and the rules of a command that was cut short with them */
@@ -6544,7 +7416,7 @@ static void audit_failed(const char *what, int rc) {
 static void exec_audit_end(int status, bool timed_out) {
     on_failure(NULL);
     exec_audit.status = status;
-    exec_audit.duration_ms = monotonic_ms() - exec_audit_started;
+    exec_audit.duration_ms = lc_time_monotonic_ms() - exec_audit_started;
     exec_audit.timed_out = timed_out;
     int rc = audit_record_end(&exec_audit);
     if (rc < 0) {
@@ -6571,7 +7443,7 @@ static bool exec_audit_start(const char *name, const container_config *config, c
 
     struct audit_start a = {
         .box = name, .box_id = config->id, .exec_id = exec_id, .via = exec_via,
-        .uid = (int64_t)(uint32_t)lb_sys_getuid(), .loginuid = audit_loginuid(),
+        .uid = (int64_t)(uint32_t)lc_kernel_getuid(), .loginuid = audit_loginuid(),
         .user = req->user_text, .workdir = req->workdir_text, .timeout = req->timeout_text,
         .env = req->env, .nenv = req->nenv, .argv = req->argv,
     };
@@ -6589,7 +7461,7 @@ static bool exec_audit_start(const char *name, const container_config *config, c
 
 static void cmd_exec(int argc, char **argv) {
     /* from the first moment the time limit can be counted from */
-    int64_t started = monotonic_ms();
+    int64_t started = lc_time_monotonic_ms();
     if (argc < 1)
         die("Usage: lightbox exec <name> [--user <name|uid[:gid]>] [--env KEY=VALUE]... [--workdir <dir>] [--timeout <duration>] [--] [cmd [args...]]");
     const char *name = argv[0];
@@ -6636,13 +7508,13 @@ static void cmd_exec(int argc, char **argv) {
      * this process puts them back as well, because the worker is in the
      * container's cgroup and ends without a word when the container is
      * stopped. */
-    struct lb_termios modes;
-    bool restore = lc_kernel_device_control(STDIN, LB_TCGETS, &modes) >= 0;
+    lc_termios modes;
+    bool restore = lc_kernel_device_control(STDIN, TCGETS, &modes) >= 0;
 
     static char cg[MAX_PATH];
     exec_cgroup_make(name, cg);
     if (req.timeout_ms) {
-        lc_sysret self = lb_sys_pidfd_open(lc_kernel_get_process_id(), 0);
+        lc_sysret self = lc_kernel_pidfd_open(lc_kernel_get_process_id(), 0);
         if (self < 0) {
             exec_cgroup_end(name, cg, false);
             die("Error: --timeout needs a pidfd (Linux 5.3), for the worker to keep the limit with");
@@ -6673,9 +7545,8 @@ static void cmd_exec(int argc, char **argv) {
          * whose PID in the container's namespace says nothing */
         on_failure(NULL);
         lc_kernel_close_file(signal_fd);
-        int status = exec_inside_container(cg, pid, privileged, config.userns, config.seccomp_allow,
-                                           config.oom_score, &req);
-        lc_kernel_exit(exit_code_from_status(status));
+        lc_kernel_exit(exec_inside_container(cg, pid, privileged, config.userns, config.seccomp_allow,
+                                             config.oom_score, &req));
     }
 
     bool timed_out;
@@ -6695,15 +7566,18 @@ static void cmd_exec(int argc, char **argv) {
 /* ─── cmd_cp (ROADMAP C.1) ──────────────────────────────────────────────── */
 
 /*
- * lightbox cp: a file, a link or a tree between the host and a running box,
- * as a tar archive that I.2's writer writes and I.3's reader unpacks, in a
+ * lightbox cp: a file, a link or a tree between the host and a box, as a
+ * tar archive that I.2's writer writes and I.3's reader unpacks, in a
  * process of its own whose root is the directory it unpacks into. Nothing of
  * the box's is resolved on the host: the box's side of a copy is a process
- * that joins the box as exec does, its cgroup, user and mount namespaces and
- * its root, and finds names there, where a link of the box's leads nowhere
- * but into the box. Into a box what is copied is its root's, with -a its
- * owners'; out of one it is the owner's of the directory it goes into; no
- * setuid or setgid bit goes either way, and no device is made.
+ * that joins a running box as exec does, its cgroup, user and mount
+ * namespaces and its root (C.1), or mounts the root of one that does not
+ * run as start mounts it, in a mount namespace of its own, under the box's
+ * lock, and takes its ids (C.2); it finds names there, where a link of the
+ * box's leads nowhere but into the box. Into a box what is copied is its
+ * root's, with -a its owners'; out of one it is the owner's of the directory
+ * it goes into; no setuid or setgid bit goes either way, and no device is
+ * made.
  */
 struct cp_end {
     bool in_box;
@@ -6731,7 +7605,7 @@ static void cp_end_parse(const char *arg, struct cp_end *e) {
             path = colon + 1;
         }
     }
-    if (!path[0] || has_control_chars(path) || !str_copy(e->path, path, sizeof(e->path)))
+    if (!path[0] || lc_string_has_control(path, lc_string_length(path)) || !str_copy(e->path, path, sizeof(e->path)))
         die2("Error: cp takes a path of the host's, or <box>:<absolute path>, not: ", arg);
     size_t len = lc_string_length(e->path);
     while (len > 1 && e->path[len - 1] == '/')
@@ -6768,17 +7642,17 @@ static void cp_end_parse(const char *arg, struct cp_end *e) {
  * dst, in the directory above it, under dst's own name. With contents, into
  * dst, made where it is not there. The directory's descriptor, or -1 once
  * said; st has what that directory is. */
-static int32_t cp_target(const struct cp_end *dst, const struct cp_end *src, const char **top, struct lb_statx *st) {
-    struct lb_statx at;
-    bool is_dir = lb_sys_statx(AT_FDCWD, dst->path, 0, LB_STATX_TYPE, &at) == 0 && (at.stx_mode & LB_S_IFMT) == LB_S_IFDIR;
+static int32_t cp_target(const struct cp_end *dst, const struct cp_end *src, const char **top, lc_file_info *st) {
+    lc_file_info at;
+    bool is_dir = !lc_file_stat_at(AT_FDCWD, dst->path, 0, &at).error && at.type == LC_DT_DIR;
     const char *into = dst->path;
     *top = src->name;
     if (src->contents && !is_dir && !dst->contents) {
         /* made as its parent's owner's, as what goes into it will be */
-        struct lb_statx parent;
-        if (lb_sys_statx(AT_FDCWD, dst->dir, 0, LB_STATX_TYPE | LB_STATX_UID | LB_STATX_GID, &parent) < 0 ||
-            (parent.stx_mode & LB_S_IFMT) != LB_S_IFDIR || lc_kernel_mkdirat(AT_FDCWD, dst->path, 0755) < 0 ||
-            lc_kernel_fchownat(AT_FDCWD, dst->path, parent.stx_uid, parent.stx_gid, AT_SYMLINK_NOFOLLOW) < 0) {
+        lc_file_info parent;
+        if (lc_file_stat_at(AT_FDCWD, dst->dir, 0, &parent).error ||
+            parent.type != LC_DT_DIR || lc_kernel_mkdirat(AT_FDCWD, dst->path, 0755) < 0 ||
+            lc_kernel_fchownat(AT_FDCWD, dst->path, parent.uid, parent.gid, AT_SYMLINK_NOFOLLOW) < 0) {
             print_str(STDERR, "Error: cp cannot make the directory to copy into: ");
             print_str(STDERR, dst->path);
             lc_print_char(STDERR, '\n');
@@ -6795,7 +7669,7 @@ static int32_t cp_target(const struct cp_end *dst, const struct cp_end *src, con
         *top = dst->name;
     }
     lc_sysret fd = lc_kernel_open_file(into, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    if (fd < 0 || lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE | LB_STATX_UID | LB_STATX_GID, st) < 0) {
+    if (fd < 0 || lc_file_stat_fd((int32_t)fd, st).error) {
         print_str(STDERR, "Error: cp has no directory to copy into: ");
         print_str(STDERR, into);
         lc_print_char(STDERR, '\n');
@@ -6810,8 +7684,8 @@ static int32_t cp_target(const struct cp_end *dst, const struct cp_end *src, con
  * descriptor, or -1 once said. */
 static int32_t cp_source_dir(const struct cp_end *src) {
     lc_sysret fd = lc_kernel_open_file(src->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    struct lb_statx st;
-    if (fd < 0 || (!src->contents && lb_sys_statx((int32_t)fd, src->name, AT_SYMLINK_NOFOLLOW, LB_STATX_TYPE, &st) < 0)) {
+    lc_file_info st;
+    if (fd < 0 || (!src->contents && lc_file_stat_at((int32_t)fd, src->name, AT_SYMLINK_NOFOLLOW, &st).error)) {
         print_str(STDERR, "Error: cp has nothing to copy at ");
         print_str(STDERR, src->path);
         lc_print_char(STDERR, '\n');
@@ -6826,7 +7700,7 @@ static int32_t cp_source_dir(const struct cp_end *src) {
  * exec's cgroup, the box's cgroup, user and mount namespaces, as its root,
  * and the box's root as its own. Ends the process when it cannot. */
 static void cp_join(const char *cg, int target_pid, bool userns) {
-    if (lc_kernel_prctl(LB_PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+    if (lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
         die("Error: failed to close the copy to the box's processes");
     int rootfd = open_target_path(target_pid, "/root");
     int userfd = userns ? open_target_path(target_pid, "/ns/user") : -1;
@@ -6835,20 +7709,211 @@ static void cp_join(const char *cg, int target_pid, bool userns) {
     if (rootfd < 0 || mntfd < 0 || cgroupfd < 0 || (userns && userfd < 0))
         die("Error: failed to open the box's root and namespaces");
     cgroup_join_self(cg);
-    require_setns_fd(cgroupfd, LB_CLONE_NEWCGROUP, "cgroup");
+    require_setns_fd(cgroupfd, CLONE_NEWCGROUP, "cgroup");
     if (userns) {
         require_setns_fd(userfd, CLONE_NEWUSER, "user");
         if (lc_kernel_setgroups(0, NULL) < 0 || lc_kernel_setgid(0) < 0 || lc_kernel_setuid(0) < 0)
             die("Error: failed to become the root of the box's user namespace");
     }
     require_setns_fd(mntfd, CLONE_NEWNS, "mount");
-    if (lb_sys_fchdir(rootfd) < 0 || lb_sys_chroot(".") < 0 || lc_kernel_chdir("/") < 0)
+    if (lc_kernel_fchdir(rootfd) < 0 || lc_kernel_chroot(".") < 0 || lc_kernel_chdir("/") < 0)
         die("Error: failed to take the box's root as the copy's");
     lc_kernel_close_file(rootfd);
     lc_kernel_close_file(mntfd);
     lc_kernel_close_file(cgroupfd);
     if (userfd >= 0)
         lc_kernel_close_file(userfd);
+}
+
+/*
+ * This process into a box that does not run (ROADMAP C.2), with its root as
+ * start mounts it, in a mount namespace of its own: its snapshot with its
+ * own files over it, or its copy, and for --userns idmapped to its range;
+ * then, for --userns, the root of a user namespace of that range, and the
+ * box's root as its own. Ends the process when it cannot. The mounts go
+ * with the namespace, when the copy has ended.
+ */
+static void cp_enter_stopped(const char *name, const container_config *config) {
+    if (lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+        die("Error: failed to close the copy to other processes");
+    char root[MAX_PATH], at[MAX_PATH];
+    container_root(root, name);
+    str_copy_or_die(at, root, sizeof(at), "the container's root");
+    if (lc_kernel_unshare(CLONE_NEWNS) < 0 || lc_kernel_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0)
+        die("Error: failed to give the copy a mount namespace of its own");
+    if (config->base[0]) {
+        static char overlay[3 * MAX_PATH + 48];
+        char lower[MAX_PATH], work[MAX_PATH];
+        if (!base_rootfs_path(lower, config->base) || !overlay_dirs(name, work, at) ||
+            !overlay_options(overlay, sizeof(overlay), config->base, root, work))
+            die2("Error: the paths of the container's overlay cannot go into its options: ", name);
+        if (config->userns && idmap_in_place(lower, config->uid_start, config->gid_start, false) != 0)
+            lc_kernel_exit(failure_status);
+        if (do_mount("overlay", at, "overlay", MS_NODEV | MS_NOSUID, overlay) != 0)
+            die("Error: failed to mount the container's overlay for the copy");
+    } else if (config->userns && idmap_in_place(root, config->uid_start, config->gid_start, false) != 0) {
+        lc_kernel_exit(failure_status);
+    }
+    lc_sysret rootfd = lc_kernel_open_file(at, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (rootfd < 0)
+        die("Error: failed to open the container's root");
+    if (config->userns) {
+        int ns = userns_fd_with(config->uid_start, config->gid_start);
+        if (ns < 0 || lc_kernel_setns(ns, CLONE_NEWUSER) < 0 || lc_kernel_setgroups(0, NULL) < 0 ||
+            lc_kernel_setgid(0) < 0 || lc_kernel_setuid(0) < 0)
+            die("Error: failed to become the root of the box's user namespace");
+        lc_kernel_close_file(ns);
+    }
+    if (lc_kernel_fchdir((int32_t)rootfd) < 0 || lc_kernel_chroot(".") < 0 || lc_kernel_chdir("/") < 0)
+        die("Error: failed to take the box's root as the copy's");
+    lc_kernel_close_file((int32_t)rootfd);
+}
+
+static bool cp_same_file(const lc_file_info *a, const lc_file_info *b) {
+    return a->inode == b->inode && a->dev_major == b->dev_major && a->dev_minor == b->dev_minor;
+}
+
+/* What start mounts over a box's root, under which a copy of a box that
+ * does not run would reach the box's own files, hidden once it runs: its
+ * volumes, and the filesystems init mounts of its own. */
+struct cp_covered {
+    const char *at;             /* the mount point, in the box */
+    const char *volume;         /* the host's directory of a volume; NULL: init's own */
+};
+#define CP_COVERED_MAX (MAX_VOLS + 6)
+
+static int cp_covered_list(const container_config *config, struct cp_covered out[CP_COVERED_MAX]) {
+    static const char *const init_own[] = { "/dev", "/proc", "/sys", "/tmp", "/run" };
+    int n = 0;
+    for (size_t i = 0; i < sizeof(init_own) / sizeof(init_own[0]); i++)
+        out[n++] = (struct cp_covered){ init_own[i], NULL };
+    if (config->read_only)
+        out[n++] = (struct cp_covered){ "/var/tmp", NULL };
+    for (int i = 0; i < config->nvols && n < CP_COVERED_MAX; i++)
+        out[n++] = (struct cp_covered){ config->vols[i].dst, config->vols[i].src };
+    return n;
+}
+
+/*
+ * Which of them a copy reaches, in the box's root as this process has it:
+ * the entry name in dirfd, where it is a mount point, or dirfd or a
+ * directory above it; links followed where the copy follows them, as init
+ * follows them to a mount point. Its index, or -1.
+ */
+static int cp_covered_reached(const struct cp_covered *list, int n, int32_t dirfd, const char *name, bool follow) {
+    static lc_file_info points[CP_COVERED_MAX];
+    bool there[CP_COVERED_MAX];
+    for (int i = 0; i < n; i++)
+        there[i] = !lc_file_stat_at(AT_FDCWD, list[i].at, 0, &points[i]).error;
+    lc_file_info top, entry;
+    if (lc_file_stat_at(AT_FDCWD, "/", 0, &top).error)
+        return 0;                       /* cannot be told: as if it were */
+    lc_sysret cur = -1;
+    if (name && name[0] && !lc_file_stat_at(dirfd, name, follow ? 0 : AT_SYMLINK_NOFOLLOW, &entry).error) {
+        for (int i = 0; i < n; i++)
+            if (there[i] && cp_same_file(&entry, &points[i]))
+                return i;
+        if (entry.type == LC_DT_DIR)
+            cur = lc_kernel_open_file_at(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW), 0);
+    }
+    if (cur < 0)
+        cur = lc_kernel_open_file_at(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    int found = -1;
+    for (int depth = 0; cur >= 0 && found < 0 && depth < 4096; depth++) {
+        lc_file_info dir;
+        if (lc_file_stat_fd((int32_t)cur, &dir).error)
+            break;
+        for (int i = 0; i < n && found < 0; i++)
+            if (there[i] && cp_same_file(&dir, &points[i]))
+                found = i;
+        if (found >= 0 || cp_same_file(&dir, &top))
+            break;
+        lc_sysret up = lc_kernel_open_file_at((int32_t)cur, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        lc_kernel_close_file((int32_t)cur);
+        cur = up;
+    }
+    if (cur >= 0)
+        lc_kernel_close_file((int32_t)cur);
+    return found;
+}
+
+/* Which of them a path of the box's is at or under, by its words, where
+ * they can be folded: its index, or -1. */
+static int cp_covered_named(const struct cp_covered *list, int n, const char *path) {
+    char normal[MAX_PATH], point[MAX_PATH];
+    if (lc_path_normalize(normal, sizeof(normal), path).error)
+        return -1;                      /* a .., which the box's root resolves: looked at there */
+    size_t len = lc_string_length(normal);
+    for (int i = 0; i < n; i++) {
+        if (lc_path_normalize(point, sizeof(point), list[i].at).error)
+            continue;
+        size_t plen = lc_string_length(point);
+        if (lc_string_starts_with(normal, len, point, plen) && (normal[plen] == '\0' || normal[plen] == '/'))
+            return i;
+    }
+    return -1;
+}
+
+static void cp_say_covered(const struct cp_covered *c) {
+    print_str(STDERR, "Error: the box does not run, and cp would reach ");
+    print_str(STDERR, c->at);
+    if (c->volume) {
+        print_str(STDERR, ", where its volume ");
+        print_str(STDERR, c->volume);
+        print_str(STDERR, " is mounted while it runs:\n"
+                          "copy into or out of that directory on the host, or start the box\n");
+    } else {
+        print_str(STDERR, ", where lightbox mounts a filesystem of the box's own while it\n"
+                          "runs: start the box to copy there\n");
+    }
+}
+
+/* In the box's root, before anything is made or read: where a copy reaches
+ * one of them, it is said, and the process ends. */
+static void cp_refuse_covered(const container_config *config, int32_t dirfd, const char *name, bool follow) {
+    static struct cp_covered list[CP_COVERED_MAX];
+    int n = cp_covered_list(config, list);
+    int at = cp_covered_reached(list, n, dirfd, name, follow);
+    if (at >= 0) {
+        cp_say_covered(&list[at]);
+        lc_kernel_exit(failure_status);
+    }
+}
+
+/*
+ * What a copy of a box that does not run needs before it begins: the box's
+ * lock, for all of the copy, so that no start mounts its root meanwhile; a
+ * box that is whole, and that still does not run; a root that is not
+ * read-only for a copy into it; a path in nothing start mounts over the
+ * root; and a snapshot that is there and an upper layer start would take.
+ * Ends the process otherwise.
+ */
+static void cp_settle_stopped(const char *name, const container_config *config, const char *path, bool into) {
+    container_lock(name);
+    if (is_running(name))
+        die2("Error: the box was started while cp waited for it; run cp again to copy as it runs: ", name);
+    char creating[MAX_PATH], root[MAX_PATH], lower[MAX_PATH];
+    container_creating_path(creating, name);
+    if (lc_file_exists(creating).value)
+        die2("Error: the container was not created completely; remove it and create it again: ", name);
+    if (into && config->read_only)
+        die2("Error: the box's root is read-only (--read-only), as start mounts it: cp copies out of it, "
+             "and not into it: ", name);
+    static struct cp_covered list[CP_COVERED_MAX];
+    int n = cp_covered_list(config, list);
+    int at = cp_covered_named(list, n, path);
+    if (at >= 0) {
+        cp_say_covered(&list[at]);
+        lc_kernel_exit(failure_status);
+    }
+    container_root(root, name);
+    if (!lc_file_is_directory(root).value)
+        die2("Error: container does not exist: ", name);
+    if (config->base[0]) {
+        if (!base_rootfs_path(lower, config->base) || !lc_file_is_directory(lower).value)
+            die2("Error: the base snapshot that the container overlays is not there: ", config->base);
+        require_upper_whole(name, root);
+    }
 }
 
 /* When one side of a copy fails the other does too, the writer at a pipe
@@ -6944,16 +8009,18 @@ static void cmd_cp(int argc, char **argv) {
         die2("Error: a path in a box is absolute: ", box_end->path);
     const char *name = box_end->box;
     require_root("cp");
-    if (!is_running(name))
-        die2("Error: cp copies into and out of a running box, and this one is not running: ", name);
     static container_config config;
     container_config_load_or_die(name, &config);
-    int pid = get_container_pid(name);
+    /* one that does not run is mounted for the copy, under its lock (C.2) */
+    bool running = is_running(name);
+    if (!running)
+        cp_settle_stopped(name, &config, box_end->path, !src.in_box);
+    int pid = running ? get_container_pid(name) : -1;
 
     /* out of the box: where it goes is the host's, and settled first */
     const char *top = src.name;
     int32_t target = -1;
-    struct lb_statx owner;
+    lc_file_info owner;
     if (dst.in_box == false && (target = cp_target(&dst, &src, &top, &owner)) < 0)
         lc_kernel_exit(failure_status);
     /* into it: what is copied is the host's, and there before anything */
@@ -6968,23 +8035,30 @@ static void cmd_cp(int argc, char **argv) {
         lc_kernel_create_pipe(verdict, O_CLOEXEC) < 0)
         die("Error: cp cannot make its pipes");
     /* a reader that ends early ends the writing with EPIPE, not the command */
-    uint64_t pipe_signal = sigmask_from_signal(LB_SIGPIPE);
+    uint64_t pipe_signal = sigmask_from_signal(LC_SIGPIPE);
     lc_kernel_set_signal_mask(LC_SIG_BLOCK, &pipe_signal, NULL);
 
+    /* a running box's copy is in a cgroup of an exec's below the box's; one
+     * that does not run has none, and the copy is the command's */
     static char cg[MAX_PATH];
-    exec_cgroup_make(name, cg);
+    if (running)
+        exec_cgroup_make(name, cg);
+    else
+        exec_entry_name(cg);
     exec_via = "cp";
     const char *words[] = { "cp", args[0], args[1], NULL };
     struct exec_request req = { .argv = words };
-    if (!exec_audit_start(name, &config, cg, &req, monotonic_ms())) {
-        exec_cgroup_end(name, cg, true);
+    if (!exec_audit_start(name, &config, cg, &req, lc_time_monotonic_ms())) {
+        if (running)
+            exec_cgroup_end(name, cg, true);
         lc_kernel_exit(failure_status);
     }
 
     lc_sysret helper = lc_kernel_fork();
     if (helper < 0) {
         print_str(STDERR, "Error: cp cannot fork the process that goes into the box\n");
-        exec_cgroup_end(name, cg, true);
+        if (running)
+            exec_cgroup_end(name, cg, true);
         exec_audit_end(failure_status, false);
         lc_kernel_exit(failure_status);
     }
@@ -6992,21 +8066,44 @@ static void cmd_cp(int argc, char **argv) {
         on_failure(NULL);
         lc_kernel_close_file(answer[0]);
         lc_kernel_close_file(verdict[1]);
-        /* nothing of the host's goes into the box but the pipes */
+        /* nothing of the host's goes into the box but the pipes: not the
+         * host's side of the copy, nor the box's lock */
         if (source >= 0)
             lc_kernel_close_file(source);
         if (target >= 0)
             lc_kernel_close_file(target);
-        cp_join(cg, pid, config.userns);
+        const int32_t keep[] = { data[0], data[1], answer[1], verdict[0] };
+        close_all_but(keep, sizeof(keep) / sizeof(keep[0]));
+        if (running)
+            cp_join(cg, pid, config.userns);
+        else
+            cp_enter_stopped(name, &config);
         if (src.in_box) {
-            /* out: the box's side writes */
+            /* out: the box's side writes; where the box does not run, of
+             * nothing start mounts over its root, there or not */
             lc_kernel_close_file(data[0]);
+            if (!running) {
+                lc_sysret above = lc_kernel_open_file(src.dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                if (above >= 0) {
+                    cp_refuse_covered(&config, (int32_t)above, src.contents ? NULL : src.name, false);
+                    lc_kernel_close_file((int32_t)above);
+                }
+            }
             int32_t from = cp_source_dir(&src);
             lc_kernel_exit(from < 0 ? failure_status : cp_write(data[1], from, &src, top, false));
         }
-        /* in: the box's side settles where it goes, says it, and unpacks */
+        /* in: the box's side settles where it goes, says it, and unpacks;
+         * where the box does not run, nowhere start mounts over its root,
+         * before anything is made */
         lc_kernel_close_file(data[1]);
-        struct lb_statx at;
+        if (!running) {
+            lc_sysret above = lc_kernel_open_file(dst.dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+            if (above >= 0) {
+                cp_refuse_covered(&config, (int32_t)above, dst.contents ? NULL : dst.name, true);
+                lc_kernel_close_file((int32_t)above);
+            }
+        }
+        lc_file_info at;
         int32_t into = cp_target(&dst, &src, &top, &at);
         char said = into < 0 ? 'E' : top == src.name ? 'S' : 'D';
         (void)lc_kernel_write_all(answer[1], &said, 1);
@@ -7029,7 +8126,7 @@ static void cmd_cp(int argc, char **argv) {
     if (src.in_box) {
         lc_kernel_close_file(data[1]);
         lc_kernel_close_file(answer[0]);
-        rc = cp_read(data[0], target, true, owner.stx_uid, owner.stx_gid, false);
+        rc = cp_read(data[0], target, true, owner.uid, owner.gid, false);
         lc_kernel_close_file(data[0]);
         lc_kernel_close_file(target);
     } else {
@@ -7047,14 +8144,15 @@ static void cmd_cp(int argc, char **argv) {
         lc_kernel_close_file(data[1]);
     }
     lc_kernel_close_file(verdict[1]);
-    int32_t status = 0;
-    int helper_code = wait_child((int32_t)helper, &status) == 0 ? exit_code_from_status(status) : failure_status;
+    lc_wait_status status;
+    int helper_code = wait_child((int32_t)helper, &status) == 0 ? lc_wait_status_exit_code(&status) : failure_status;
     /* out of it: the host's reader says why where it failed first */
     if (src.in_box && rc != 0 && (helper_code == 0 || helper_code == CP_PIPE_BROKE))
         cp_say_read();
     int code = rc != 0 || helper_code != 0 ? failure_status : 0;
     /* nothing of a copy outlives it */
-    exec_cgroup_end(name, cg, true);
+    if (running)
+        exec_cgroup_end(name, cg, true);
     exec_audit_end(code, false);
     if (code == 0) {
         print_str(STDOUT, "Copied ");
@@ -7129,6 +8227,9 @@ static void run_split(int argc, char **argv, struct run_box *box) {
                         streq(arg, "--workdir") || streq(arg, "-w") || streq(arg, "--timeout");
         bool takes_value = for_exec || in_list(arg, create_value_options,
                                                sizeof(create_value_options) / sizeof(create_value_options[0]));
+        /* its box is removed when its command ends, and is not started again */
+        if (streq(arg, "--restart"))
+            die("Error: run removes its box when its command ends, and takes no --restart");
         if (!takes_value && !in_list(arg, create_flag_options, sizeof(create_flag_options) / sizeof(create_flag_options[0]))) {
             print_str(STDERR, "Error: unknown option: ");
             print_str(STDERR, arg);
@@ -7161,8 +8262,9 @@ static void run_split(int argc, char **argv, struct run_box *box) {
 static void run_name(char out[NAME_MAX_LEN + 1]) {
     size_t at = lc_string_length(RUN_NAME_PREFIX);
     lc_bytes_copy(out, RUN_NAME_PREFIX, at);
-    if (!random_hex(out + at, 6))
+    if (lc_random_hex(out + at, 12).error)
         die("Error: cannot draw a name for the box");
+    out[at + 12] = '\0';
 }
 
 /* One step of run, in a child: the child's PID. All but exec's have /dev/null
@@ -7208,21 +8310,21 @@ static lc_sysret run_fork(enum run_step step, const struct run_box *box, const c
 static int run_wait(lc_sysret child, int32_t sfd, enum run_pass pass, int *asked, bool give_up) {
     int64_t deadline = 0;
     for (;;) {
-        int32_t status = 0;
-        if (lc_kernel_wait_for_child((int32_t)child, &status, WNOHANG) == child)
-            return exit_code_from_status(status);
+        lc_wait_status status;
+        if (child_ended((int32_t)child, &status))
+            return lc_wait_status_exit_code(&status);
         lc_timespec left, *wait = NULL;
         if (deadline) {
-            int64_t ms = deadline - monotonic_ms();
+            int64_t ms = deadline - lc_time_monotonic_ms();
             if (ms <= 0)
                 return -1;
             left.seconds = ms / 1000;
             left.nanoseconds = (ms % 1000) * 1000000;
             wait = &left;
         }
-        struct lb_pollfd one = { .fd = sfd, .events = LB_POLLIN, .revents = 0 };
-        lc_sysret ready = lb_sys_ppoll(&one, 1, wait);
-        if (ready < 0 && ready != -LB_EINTR)
+        lc_pollfd one = { .fd = sfd, .events = POLLIN, .revents = 0 };
+        lc_sysret ready = lc_kernel_ppoll(&one, 1, wait, NULL, 0);
+        if (ready < 0 && ready != -LC_ERR_INTR)
             die("Error: failed to wait for a step of run");
         if (ready <= 0)
             continue;
@@ -7234,7 +8336,7 @@ static int run_wait(lc_sysret child, int32_t sfd, enum run_pass pass, int *asked
         if (pass == PASS_ALL || (pass == PASS_SENT && si.code <= 0))
             lc_kernel_send_signal((int32_t)child, (int32_t)si.signal);
         if (give_up && !deadline)
-            deadline = monotonic_ms() + (int64_t)cfg_global.stop_timeout * 1000;
+            deadline = lc_time_monotonic_ms() + (int64_t)cfg_global.stop_timeout * 1000;
     }
 }
 
@@ -7245,7 +8347,7 @@ static bool run_remove(const struct run_box *box, const char *name) {
     int code = pid < 0 ? -1 : run_wait(pid, box->sfd, PASS_NONE, &ignored, false);
     char cdir[MAX_PATH];
     container_dir_path(cdir, name);
-    if (code == 0 && !path_exists(cdir))
+    if (code == 0 && !lc_file_exists(cdir).value)
         return true;
     print_str(STDERR, "Error: the box '");
     print_str(STDERR, name);
@@ -7340,7 +8442,7 @@ static void cmd_run(int argc, char **argv) {
     lc_sysret step = run_fork(RUN_CREATE, &box, box.name);
     int code = step < 0 ? -1 : run_wait(step, box.sfd, PASS_NONE, &asked, false);
     if (code != 0) {
-        if (path_exists(cdir))
+        if (lc_file_exists(cdir).value)
             (void)run_remove(&box, box.name);
         lc_kernel_exit(asked ? 128 + asked : EXEC_FAILED);
     }
@@ -7362,12 +8464,8 @@ static void cmd_run(int argc, char **argv) {
     if (code < 0) {
         /* asked to end, and the command has not: the box goes with it */
         (void)run_remove(&box, box.name);
-        int32_t status = 0;
-        lc_sysret got;
-        do {
-            got = lc_kernel_wait_for_child((int32_t)step, &status, 0);
-        } while (got == -LB_EINTR);
-        code = got == step ? exit_code_from_status(status) : 128 + asked;
+        lc_wait_status status;
+        code = wait_child((int32_t)step, &status) == 0 ? lc_wait_status_exit_code(&status) : 128 + asked;
     } else {
         (void)run_remove(&box, box.name);
     }
@@ -7375,6 +8473,45 @@ static void cmd_run(int argc, char **argv) {
 }
 
 /* ─── cmd_ls ────────────────────────────────────────────────────────────── */
+
+/* ─── cmd_boot ──────────────────────────────────────────────────────────── */
+
+/*
+ * boot (ROADMAP M.2): start every box of restart=always that was started and
+ * that no stop stopped since, as a host's init system asks at boot, once a
+ * reboot emptied run_dir. Each as start starts it, in a process of its own,
+ * one after the other; one that fails is named at the end, and the others
+ * are started all the same. One that runs is left as it is. start makes the
+ * host network again, so that boot needs no setup before it.
+ */
+static void cmd_boot(int argc, char **argv) {
+    if (argc > 0)
+        die2(argv[0][0] == '-' ? "Error: unknown option: " : "Error: unexpected argument: ", argv[0]);
+    require_root("boot");
+    static char names[MAX_LISTED][NAME_MAX_LEN + 1];
+    static char *chosen[MAX_LISTED];
+    bool more = false;
+    int count = list_containers(names, MAX_LISTED, &more);
+    if (more)
+        print_str(STDERR, "Warning: there are more containers than boot can look at; it starts the first "
+                          STRINGIFY(MAX_LISTED) " by name\n");
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        static container_config config;
+        char boot[MAX_PATH];
+        container_boot_path(boot, names[i]);
+        if (!lc_file_exists(boot).value || container_config_load(names[i], &config) != NULL ||
+            config.restart != RESTART_ALWAYS || is_running(names[i]))
+            continue;
+        chosen[n++] = names[i];
+    }
+    if (n == 0) {
+        print_str(STDOUT, "No container of --restart always is to be started\n");
+        lc_kernel_exit(0);
+    }
+    (void)LC_PRINT_LINE(STDOUT, "Starting ", n, n == 1 ? " container" : " containers", " of --restart always");
+    each_container("not started at boot", n, chosen, start_one, cfg_global.start_timeout);
+}
 
 /* ─── setup --teardown ──────────────────────────────────────────────────── */
 
@@ -7397,11 +8534,16 @@ static void cmd_teardown(void) {
     for (int i = 0; i < count; i++) {
         int32_t lock = container_lock_try(names[i]);
         bool running = lock < 0 || is_running(names[i]);
-        if (running) {
+        /* a monitor that waits to start one again is in the monitors' cgroup,
+         * which goes with the host network (ROADMAP M.2) */
+        char ended[16];
+        bool waiting = !running && container_restart_monitor(names[i], ended) > 0;
+        if (running || waiting) {
             print_str(STDERR, lock < 0 ? "Error: a lightbox command is working on container '"
                                        : "Error: container '");
             print_str(STDERR, names[i]);
-            print_str(STDERR, lock < 0 ? "'\n" : "' is running\n");
+            print_str(STDERR, lock < 0 ? "'\n" : waiting ? "' is waiting to be started again; stop it\n"
+                                                         : "' is running\n");
             busy++;
         } else {
             (void)reconcile(names[i]);
@@ -7417,8 +8559,9 @@ static void cmd_teardown(void) {
 
 /* ─── Usage ─────────────────────────────────────────────────────────────── */
 
-/* Each command's lines of the usage, as `lightbox <command> --help` prints them. */
-static const struct { const char *name; const char *text; } command_help[] = {
+/* Each command's lines of the usage, as `lightbox <command> --help` prints
+ * them; more, where they do not fit in one string as C has it. */
+static const struct { const char *name; const char *text; const char *more; } command_help[] = {
     { "create",
         "  create <name> [<ip>] [options]\n"
         "                                Create a new container; without <ip>, the lowest free address\n"
@@ -7450,9 +8593,17 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "                                only (the default); nat, the network as before 0.8; none,\n"
         "                                nothing; proxy:<port>, that port of the gateway, where a\n"
         "                                proxy listens, and nothing else\n"
-        "         --oom-score <n>        OOM score adjustment (default: 500)\n"
+        "         --ipv6                 IPv6 too, with --net outside or nat: an address of subnet6 of\n"
+        "                                lightbox.conf, under the same rules; needs ipv6 = true there\n"
+        "         --oom-score <n>        OOM score adjustment (default: 500)\n",
+        /* more */
         "         --ttl <duration>       How long it may run from each start, such as 30m or 8h; then\n"
         "                                it stops as stop stops it, and is expired\n"
+        "         --restart <policy>     When its monitor starts it again after it ended by itself:\n"
+        "                                no (default); on-failure[:<n>], after a failure, n times in a\n"
+        "                                row (default: 5); always, after any end, and at boot unless\n"
+        "                                stop stopped it. Never after its --ttl\n"
+        "         --log-size <size>      How much of its log is kept, 1M or more, or max (default: 16M)\n"
         "         --link <name>          Allow network to another container\n"
         "         --dns <address>        A name server for the container (up to 3; default: the host's)\n"
         "         -p, --publish [<address>:]<host port>:<box port>\n"
@@ -7463,29 +8614,29 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "                                network of --net none unless --net outside or proxy:<port> is\n"
         "                                given, with the limits and lifetime of the agent_* settings. As\n"
         "                                root; it refuses --privileged, --link, --net nat, --seccomp deny,\n"
-        "                                --copy and -p\n"
+        "                                -p, --ipv6 and --copy\n"
         "         --workspace <dir>      The directory at /workspace, where every exec runs\n" },
     { "start",
         "  start  <name>... [-t <seconds>]  Start stopped containers, one after the other\n"
-        "         -t <seconds>            How long to wait for /init.sh (default: 30, 0: do not wait)\n" },
+        "         -t <seconds>            How long to wait for /init.sh (default: 30, 0: do not wait)\n", NULL },
     { "stop",
         "  stop   <name>... [-t <seconds>]  Stop running containers, one after the other\n"
-        "         -t <seconds>            How long their processes get to end (default: 10)\n" },
+        "         -t <seconds>            How long their processes get to end (default: 10)\n", NULL },
     { "add-vol",
-        "  add-vol <name> <src:dst[:ro]> Add a volume to an existing container\n" },
+        "  add-vol <name> <src:dst[:ro]> Add a volume to an existing container\n", NULL },
     { "rm-vol",
-        "  rm-vol <name> <dst>           Remove the volume at a destination\n" },
+        "  rm-vol <name> <dst>           Remove the volume at a destination\n", NULL },
     { "restart",
-        "  restart <name>... [-t <seconds>]  Stop containers that run, as stop does, and start them\n" },
+        "  restart <name>... [-t <seconds>]  Stop containers that run, as stop does, and start them\n", NULL },
     { "reset",
         "  reset  <name>... [-t <seconds>]  Make the root filesystem of containers their base's again,\n"
-        "                                without a copy; one that runs is stopped first. Volumes are kept\n" },
+        "                                without a copy; one that runs is stopped first. Volumes are kept\n", NULL },
     { "update",
         "  update <name> [--mem <limit>] [--pids <limit>] [--cpu <num>]\n"
         "                                Change a container's limits, live if it runs and from its next\n"
-        "                                start in any case\n" },
+        "                                start in any case\n", NULL },
     { "rm",
-        "  rm     [-f] <name>...         Remove containers; -f kills one that runs first\n" },
+        "  rm     [-f] <name>...         Remove containers; -f kills one that runs first\n", NULL },
     { "exec",
         "  exec   <name> [options] [--] [cmd [args...]]  Run a command in a running container\n"
         "         --user <name|uid[:gid]> Who to run it as (default: root)\n"
@@ -7494,35 +8645,41 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "         --timeout <duration>    End it, and all it started, after this long, such as 30s,\n"
         "                                 5m or 1.5h; exec then exits with 124\n"
         "         exec exits with the command's status, or 128 plus the signal that ended it; with\n"
-        "         125 when lightbox failed, 126 when the command could not be run, 127 when not found\n" },
+        "         125 when lightbox failed, 126 when the command could not be run, 127 when not found\n", NULL },
     { "cp",
-        "  cp     [-a] <host path> <box>:<path>  Copy a file, a link or a directory into a running box,\n"
-        "  cp     [-a] <box>:<path> <host path>  or out of one: into <path> where it is a directory, and\n"
-        "                                else as <path>; <dir>/. copies what is in <dir>. What goes in\n"
-        "                                is the box's root's, with -a its owners'; what comes out is\n"
-        "                                the owner's of the directory it goes into. No setuid or setgid\n"
-        "                                bit and no device either way\n" },
+        "  cp     [-a] <host path> <box>:<path>  Copy a file, a link or a directory into a box, or out\n"
+        "  cp     [-a] <box>:<path> <host path>  of one: into <path> where it is a directory, and else\n"
+        "                                as <path>; <dir>/. copies what is in <dir>. What goes in is\n"
+        "                                the box's root's, with -a its owners'; what comes out is the\n"
+        "                                owner's of the directory it goes into. No setuid or setgid bit\n"
+        "                                and no device either way. A box that does not run has its\n"
+        "                                root mounted for the copy, without its volumes, /tmp, /run,\n"
+        "                                /dev, /proc or /sys\n", NULL },
     { "run",
         "  run    [create options] [exec options] [--] [cmd [args...]]\n"
         "                                Create a box, start it, run a command in it as exec runs it,\n"
         "                                and remove it; run exits as exec does. A box whose run was\n"
-        "                                killed is removed by the next run\n" },
+        "                                killed is removed by the next run\n", NULL },
     { "logs",
-        "  logs   <name> [-f] [--audit]  Show what the container has printed; -f follows it. --audit\n"
-        "                                shows what exec and run asked of it, kept after it is removed\n" },
+        "  logs   <name> [-f] [--since <time>] [--timestamps] [--audit]\n"
+        "                                Show what the container has printed; -f follows it. --audit\n"
+        "                                shows what exec and run asked of it, kept after it is removed\n"
+        "         --since <time>         The lines from a time on: 2026-12-04T22:00:00Z, a date, or a\n"
+        "                                duration back from now, such as 10m\n"
+        "         --timestamps           Each line with the time it was printed, in UTC\n", NULL },
     { "inspect",
-        "  inspect <name> [--json]       Show a container's configuration and state; --json as JSON\n" },
+        "  inspect <name> [--json]       Show a container's configuration and state; --json as JSON\n", NULL },
     { "doctor",
         "  doctor [--json] [--profile agent]\n"
         "                                Check what lightbox needs of this host, and say how to fix what\n"
         "                                is missing; --json as JSON. --profile agent checks what a box of\n"
-        "                                that profile needs too\n" },
+        "                                that profile needs too\n", NULL },
     { "ls",
-        "  ls [--json]                   List all containers\n" },
+        "  ls [--json]                   List all containers\n", NULL },
     { "export",
         "  export <name> <dir>           Write a container that is not running as an image in <dir>,\n"
         "                                which is made, or holds the image of its export before: an OCI\n"
-        "                                image layout, as skopeo and oras carry one to a registry\n" },
+        "                                image layout, as skopeo and oras carry one to a registry\n", NULL },
     { "import",
         "  import <dir> <name> --replace [--force]\n"
         "                                Put the image in the place of a container that is there and not\n"
@@ -7533,27 +8690,36 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "                                Make a container of the image in <dir>, an OCI image layout, with\n"
         "                                the options of create but --rootfs and --base. Every blob is held to the\n"
         "                                digest it is named by first. The limits no option gives are the\n"
-        "                                image's, where they are no more than lightbox.conf's; as root\n" },
+        "                                image's, where they are no more than lightbox.conf's; as root\n", NULL },
     { "base",
         "  base ls                       List the snapshots of bases that containers overlay\n"
         "  base add <dir>                Take a new snapshot of a base, for the containers made after it\n"
         "  base import <dir>             Unpack the image in <dir>, an OCI image layout as skopeo copies\n"
         "                                one from a registry, into a snapshot, for create --base; as root\n"
-        "  base rm <id>...               Remove snapshots that no container uses\n" },
+        "  base rm <id>...               Remove snapshots that no container uses\n", NULL },
     { "setup",
         "  setup                         Setup host networking\n"
-        "  setup --teardown              Take lightbox's host network away, when no container runs\n" },
+        "  setup --teardown              Take lightbox's host network away, when no container runs\n", NULL },
     { "reload",
         "  reload                        Put lightbox's firewall rules and bridge in again, and the links\n"
-        "                                of running containers, after a firewall's reload took them\n" },
+        "                                of running containers, after a firewall's reload took them\n", NULL },
+    { "boot",
+        "  boot                          Start the containers of --restart always that ran and that no\n"
+        "                                stop stopped, as a host's init system asks at boot\n", NULL },
 };
 #define COMMANDS (sizeof(command_help) / sizeof(command_help[0]))
 
-static const char *help_of(const char *command) {
+static int help_index(const char *command) {
     for (size_t i = 0; i < COMMANDS; i++)
         if (streq(command_help[i].name, command))
-            return command_help[i].text;
-    return NULL;
+            return (int)i;
+    return -1;
+}
+
+static void print_help_of(int32_t fd, size_t i) {
+    print_str(fd, command_help[i].text);
+    if (command_help[i].more)
+        print_str(fd, command_help[i].more);
 }
 
 static bool asks_for_help(const char *arg) {
@@ -7564,12 +8730,12 @@ static bool asks_for_help(const char *arg) {
 static void print_usage(int32_t fd, const char *command) {
     print_str(fd, "Usage: lightbox [--config <path>] <command> [args]\n\n");
     if (command) {
-        print_str(fd, help_of(command));
+        print_help_of(fd, (size_t)help_index(command));
         return;
     }
     print_str(fd, "Commands:\n");
     for (size_t i = 0; i < COMMANDS; i++)
-        print_str(fd, command_help[i].text);
+        print_help_of(fd, i);
     print_str(fd,
         "\n"
         "  --config <path>                              The lightbox.conf to read (default:\n"
@@ -7651,7 +8817,7 @@ int main(int argc, char **argv, char **envp) {
     if (asks_for_help(args[0]) || streq(args[0], "help")) {
         if (nargs == 1)
             help(NULL);
-        if (nargs == 2 && help_of(args[1]))
+        if (nargs == 2 && help_index(args[1]) >= 0)
             help(args[1]);
         die2(nargs == 2 ? "Error: there is no such command: " : "Error: unexpected argument: ", args[nargs == 2 ? 1 : 2]);
     }
@@ -7660,7 +8826,7 @@ int main(int argc, char **argv, char **envp) {
             die2("Error: unexpected argument: ", args[1]);
         version();
     }
-    if (nargs > 1 && asks_for_help(args[1]) && help_of(args[0]))
+    if (nargs > 1 && asks_for_help(args[1]) && help_index(args[0]) >= 0)
         help(args[0]);
 
     /* load configuration: built-in defaults → lightbox.conf → env vars */
@@ -7699,6 +8865,7 @@ int main(int argc, char **argv, char **envp) {
     else if (streq(cmd, "import")) cmd_import(sub_argc, sub_argv);
     else if (streq(cmd, "base"))   cmd_base(sub_argc, sub_argv);
     else if (streq(cmd, "reload")) cmd_reload(sub_argc, sub_argv);
+    else if (streq(cmd, "boot"))   cmd_boot(sub_argc, sub_argv);
     else {
         print_str(STDERR, "Error: unknown command: ");
         print_str(STDERR, cmd);

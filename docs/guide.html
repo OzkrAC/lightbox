@@ -25,17 +25,18 @@ From a package, or a clone, to a running container: what the host needs, install
 | Architecture | x86_64 or aarch64 |
 | Kernel | Linux 5.10 or later, the floor that lightc sets, with PID, mount, UTS, IPC and network namespaces |
 | cgroups | cgroup v2, offering the `cpu`, `memory` and `pids` controllers, and `io` for `--io-max`; and `CONFIG_CGROUP_BPF`, for the program that filters a container's devices |
-| Network | Bridge and veth devices |
+| Network | Bridge and veth devices. Linux 5.18 locks a container's port at the bridge to its MAC address, and an older kernel leaves the port unlocked ([Networking](networking.html#pinned)) |
 | Firewall, with iptables | `iptables` and `iptables-restore`, with connection tracking, the `addrtype` match and the `REJECT` and `MASQUERADE` targets; and for containers created with `--link`, the `physdev` match and `br_netfilter` with `net.bridge.bridge-nf-call-iptables=1` |
 | Firewall, with nftables | `nft`, and nf_tables with NAT, masquerading, conntrack, rejection (`nft_reject_ipv4`) and the bridge family (`CONFIG_NF_TABLES_BRIDGE`, `nft_meta_bridge`); no `br_netfilter` |
-| Other tools | `cp` and `rm`. lightbox runs neither `ip` nor `nsenter` |
-| Rights | Root. `setup`, `reload`, `start`, `stop`, `restart`, `reset`, `update`, `exec` and `run` refuse to run as anyone else, and so does `create` with `--userns` or `--profile`; lightbox's directories are root's alone, so in practice every command runs as root |
+| Other tools | `cp` and `rm`. lightbox runs neither `ip` nor `nsenter`, and since 0.12 no `gzip`: it unpacks a compressed layer itself |
+| Rights | Root. `setup`, `reload`, `boot`, `start`, `stop`, `restart`, `reset`, `update`, `exec`, `run` and `cp` refuse to run as anyone else, and so does `create` with `--userns` or `--profile`; lightbox's directories are root's alone, so in practice every command runs as root |
 
-Three things are needed only by what uses them:
+Four things are needed only by what uses them:
 
 - **overlayfs**, for a container whose root is an overlay of its base. Without it a container is a full copy of its base, and `create` says so ([Storage](storage.html#copy)).
 - **Linux 5.12 and a filesystem with idmapped mounts**, such as ext4, xfs or btrfs, for `--userns`; **Linux 5.19** for a container that has both `--userns` and an overlay, which a box of the agent profile has ([Security](security.html#userns)).
 - **A range of ids for the name `lightbox`** in `/etc/subuid` and `/etc/subgid`, for `--userns` too.
+- **IPv6 in the kernel and IPv6 forwarding on**, for `--ipv6`; and with iptables `ip6tables` and `ip6tables-restore`, and `br_netfilter` with `net.bridge.bridge-nf-call-ip6tables=1` ([Networking](networking.html#ipv6-host)).
 
 Once lightbox is installed or built, `lightbox doctor` checks all of this on the host it runs on, and follows each check that fails with what fixes it. `lightbox doctor --profile agent` checks what a box of the agent profile needs as well. [Troubleshooting](troubleshooting.html#doctor) explains every line it prints.
 
@@ -44,13 +45,14 @@ Once lightbox is installed or built, `lightbox doctor` checks all of this on the
 A [release](https://github.com/OzkrAC/lightbox/releases) of lightbox holds it as a package for Debian and Ubuntu and for Void Linux, each for x86_64 and aarch64. With one of these the next two sections, on building, are not needed.
 
 {.ref}
-| For | The file of release 0.11.0 |
+| For | The file of release 0.12.0 |
 |---|---|
-| Debian and Ubuntu, x86_64 | `lightbox_0.11.0-1_amd64.deb` |
-| Debian and Ubuntu, aarch64 | `lightbox_0.11.0-1_arm64.deb` |
-| Void Linux with glibc | `lightbox-0.11.0_1.x86_64.xbps`, `lightbox-0.11.0_1.aarch64.xbps` |
-| Void Linux with musl | `lightbox-0.11.0_1.x86_64-musl.xbps`, `lightbox-0.11.0_1.aarch64-musl.xbps` |
-| Building it yourself | `lightbox-0.11.0.tar.gz`, the source with lightc's inside, which builds with `make` and no network |
+| Debian and Ubuntu, x86_64 | `lightbox_0.12.0-1_amd64.deb` |
+| Debian and Ubuntu, aarch64 | `lightbox_0.12.0-1_arm64.deb` |
+| Its debugging symbols, for a debugger | `lightbox-dbgsym_0.12.0-1_amd64.ddeb`, `lightbox-dbgsym_0.12.0-1_arm64.ddeb` |
+| Void Linux with glibc | `lightbox-0.12.0_1.x86_64.xbps`, `lightbox-0.12.0_1.aarch64.xbps` |
+| Void Linux with musl | `lightbox-0.12.0_1.x86_64-musl.xbps`, `lightbox-0.12.0_1.aarch64-musl.xbps` |
+| Building it yourself | `lightbox-0.12.0.tar.gz`, the source with lightc's inside, which builds with `make` and no network |
 
 The release has `SHA256SUMS` too, with the SHA-256 of each of its files. Check what you downloaded, in the directory it is in:
 
@@ -63,13 +65,13 @@ GitHub also keeps a signed record of the run that built each file, and its comma
 On Debian and Ubuntu, `apt` installs the file, and `iptables` with it where neither that nor `nftables` is installed:
 
 ```sh
-sudo apt install ./lightbox_0.11.0-1_amd64.deb
+sudo apt install ./lightbox_0.12.0-1_amd64.deb
 ```
 
 On Void Linux, xbps installs from a repository, and a directory with an index is one:
 
 ```sh
-xbps-rindex -a lightbox-0.11.0_1.*.xbps
+xbps-rindex -a lightbox-0.12.0_1.*.xbps
 sudo xbps-install --repository="$PWD" lightbox
 ```
 
@@ -82,8 +84,25 @@ sudo xbps-install --repository="$PWD" lightbox
 | `/var/lib/lightbox/` | 0700 | `lightbox_dir`, where lightbox keeps its data |
 | `/var/lib/lightbox/rootfs/` | 0755 | The default base, empty until you put a root filesystem there |
 | `/var/lib/lightbox/containers/` | 0700 | `container_dir`, with a directory for each container |
+| `/usr/lib/systemd/system/lightbox.service` | 0644 | In the `.deb`: the unit that runs `lightbox boot`, not enabled ([below](#boot)) |
+| `/etc/sv/lightbox/` | 0755 | In the `.xbps`: the runit service that runs `lightbox boot`, not enabled ([below](#boot)) |
 
 A package starts nothing and changes nothing else on the host: lightbox has no daemon, and the host's network is made by [`lightbox setup`](#setup), further down. Removing the package, with `apt remove` or `xbps-remove`, takes the binary and leaves the containers and the bases in `/var/lib/lightbox`.
+
+The `lightbox-dbgsym` package holds the binary's debugging symbols, filed under its build ID, which `readelf -n /usr/bin/lightbox` shows. lightbox does not need it; installed beside the package, of the same release, it gives a debugger the names of lightbox's functions and lines, in a crash's backtrace among them: `sudo apt install ./lightbox-dbgsym_0.12.0-1_amd64.ddeb`. A `.ddeb` is what Ubuntu's debhelper makes, on which the release is built; a package built on Debian with `packaging/build-deb.sh` has a `.deb` of the symbols. There is none for the `.xbps`.
+
+### Starting containers at boot {#boot}
+
+A reboot leaves every container stopped. `lightbox boot` starts again those of [`--restart always`](commands.html#create-restart) that ran and that no `stop` stopped, and a host's init system runs it at boot once it is told to. The packages hold what runs it and enable neither, as a container that starts at boot is yours to ask for:
+
+```sh
+# Debian and Ubuntu: a systemd unit, after the network is up
+sudo systemctl enable lightbox.service
+# Void Linux: a runit service
+sudo ln -s /etc/sv/lightbox /var/service/
+```
+
+The unit is active as soon as `boot` has begun, so that a container whose `/init.sh` is slow holds no other unit back; what `boot` said, and which container it could not start, are in its journal. A host where lightbox was built and installed with `make install` runs `/usr/local/bin/lightbox boot` from its own init system, after its network is up.
 
 :::note[The packages are lightbox's own]
 They are built by lightbox's continuous integration, which installs each one and runs the container suite with the binary of the `.deb`. lightbox is in no distribution's repository, so no package manager finds a newer release by itself: a newer package is downloaded and installed as the first was, over it.
@@ -117,7 +136,7 @@ The submodule is the only copy that `make` configures and builds itself. A tree 
 
 `make CC=aarch64-linux-gnu-gcc` builds for the other architecture, with the `ar` and `strip` of the same prefix. lightc has to be built for the same architecture.
 
-`make check` runs everything that can be checked without root: the system call numbers and structures against the kernel's headers, the compiler's analyzer, and the unit, validation and seccomp suites. One more suite starts real containers and needs root. [How it works](internals.html#tests) describes each.
+`make check` runs everything that can be checked without root: the system call numbers and structures against the kernel's headers, and that `lightbox_sys.h` holds nothing that lightc has; the compiler's analyzer; the unit, validation and seccomp suites; and the binary suite, which reads from the binary that it is a static PIE built with the stack protector, with a build ID. One more suite starts real containers and needs root. [How it works](internals.html#tests) describes each.
 
 ## Installing what was built {#install}
 
@@ -205,10 +224,11 @@ lightbox setup
 
 It makes:
 
-- A bridge, `br0`, with the address `gw` and the prefix of `subnet`: `10.0.0.1/24` unless `lightbox.conf` says otherwise.
+- A bridge, `br0`, with the address `gw` and the prefix of `subnet`: `10.0.0.1/24` unless `lightbox.conf` says otherwise. Its MAC address is lightbox's, made of `gw`.
 - lightbox's firewall rules, in chains of its own that are reached from the top of `FORWARD`, `INPUT` and `POSTROUTING`, or with `firewall_backend = nftables` in two tables of its own.
 - IPv4 forwarding, if it was off, with the `FORWARD` policy set to DROP, as Docker does. With nftables `setup` does not turn forwarding on: when it is off, `setup` stops before it changes anything and says what to do. With `firewall = false` in `lightbox.conf` lightbox makes no rules, and leaves forwarding as it is too ([Networking](networking.html#firewall-false)).
 - cgroup v2, mounted at `cgroup_root` if that is an empty directory.
+- With `ipv6 = true` and a `subnet6` in `lightbox.conf`, the bridge's IPv6 address and the rules of IPv6, for containers created with `--ipv6`. lightbox does not turn IPv6 forwarding on, with either backend, and `setup` refuses while it is off: turn it on with rules of the host's own, and set `accept_ra` to 2 on the interface whose IPv6 route comes from router advertisements, as an interface takes none with forwarding on otherwise. Under iptables, what the bridge switches over IPv6 has to pass through ip6tables too, with `br_netfilter` and `net.bridge.bridge-nf-call-ip6tables=1` ([Networking](networking.html#ipv6-host)).
 
 It also restricts `lightbox_dir` and `container_dir` to their owner, mode 0700, and says so when it had to.
 
@@ -312,6 +332,14 @@ lightbox create api --link db
 
 # A service reached on port 8080 of this host, and from no other machine
 lightbox create web -p 8080:80
+
+# Started again by its monitor when it ends by itself, and at boot
+lightbox create svc --restart always
+# At most 3 times in a row after a failure, with 64M of its log kept
+lightbox create job --restart on-failure:3 --log-size 64M
+
+# IPv6 too, where lightbox.conf has ipv6 = true
+lightbox create dual --ipv6
 ```
 
 Some of it can change later:
@@ -329,7 +357,7 @@ lightbox restart app
 lightbox rm -f app
 ```
 
-And a command can be run as someone else, with a variable set, in a directory, and with a time limit; and files copied in and out of a container that runs:
+And a command can be run as someone else, with a variable set, in a directory, and with a time limit; and files copied in and out of a container, running or not:
 
 ```sh
 lightbox exec site --user nobody --env MODE=debug --workdir /var/www --timeout 30s -- ls -la
@@ -342,7 +370,8 @@ lightbox cp site:/var/log/app.log .
 |---|---|
 | Limits, and what happens at each | [create](commands.html#create-options) |
 | Volumes, bases, overlays and copies | [Storage](storage.html) |
-| `--net`, `--link`, `--dns` and `-p` | [Networking](networking.html) |
+| `--net`, `--link`, `--dns`, `-p` and `--ipv6` | [Networking](networking.html) |
+| `--restart`, `--log-size` and the log | [create](commands.html#create-restart), [logs](commands.html#logs) |
 | `--device` and `--gpu` | [create](commands.html#create-devices), [Security](security.html#devices) |
 | `--userns`, `--seccomp`, `--read-only` and `--privileged` | [Security](security.html) |
 | `--profile agent` and `--workspace` | [Agent boxes](agents.html) |

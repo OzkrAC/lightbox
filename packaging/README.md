@@ -5,10 +5,11 @@ lightbox as a `.deb`, for Debian and Ubuntu, and as an `.xbps`, for Void Linux, 
 | File | What it is |
 | --- | --- |
 | `version.sh` | The version, from `lightbox.h`, as it is and as each package format writes it |
-| `build-deb.sh` | Builds the `.deb`, with `dpkg-buildpackage`, on Debian or Ubuntu |
-| `debian/` | The control files of the `.deb`. The build copies them into place: the tree has no `debian/` of its own |
+| `build-deb.sh` | Builds the `.deb`, with `dpkg-buildpackage`, on Debian or Ubuntu, and `lightbox-dbgsym`, the package of its debugging symbols |
+| `debian/` | The control files of the `.deb`, and `lightbox.service`, the systemd unit of `lightbox boot`. The build copies them into place: the tree has no `debian/` of its own |
 | `build-xbps.sh` | Builds the two `.xbps`, with `xbps-create`, on Void |
 | `xbps/INSTALL` | What xbps runs when it has unpacked the package: it makes lightbox's directories |
+| `xbps/sv/run` | The runit service of `lightbox boot`, which the `.xbps` installs as `/etc/sv/lightbox` |
 | `release-notes.sh` | The notes of a release: the changelog's section for the version, how to install the files and how to check a download |
 
 `.github/workflows/packages.yml` is the CI: it builds each package on both architectures, installs it with its package manager, checks what was installed, and for the `.deb` runs the lifecycle suite with the installed binary. The `.deb` is built on Ubuntu 24.04 and installed there and in Debian 12 and 13; the `.xbps` is built and installed in Void's container image. It also makes the source archive of `make dist`, twice, and builds lightbox from it. `.github/workflows/release.yml` is the release: see [A release](#a-release).
@@ -26,7 +27,11 @@ What `make install PREFIX=/usr` installs, and nothing else of lightbox's own:
 
 and what each distribution asks for beside it: the licence, and in the `.deb` also `README.md` and `CHANGELOG.md`, the latter as `changelog.gz`, in `/usr/share/doc/lightbox`, and the answers to what lintian says of the package, `debian/lightbox.lintian-overrides`, each with its reason.
 
-A package starts nothing and changes nothing on the host: lightbox has no daemon. `lightbox setup` makes the host's network, and `lightbox doctor` says what the host lacks. `run_dir`, `/run/lightbox`, is in no package: it is on a tmpfs, and `setup` and `start` make it.
+The `.deb` comes with `lightbox-dbgsym`, which holds the binary's debugging symbols: the package build compiles lightbox with `-g`, as dpkg asks, and `dh_strip` takes the symbols out of the binary and files them under its build ID, in `/usr/lib/debug/.build-id/`, where a debugger looks for them. Ubuntu's debhelper makes it a `.ddeb` and Debian's a `.deb`; CI builds on Ubuntu, so a release has the `.ddeb`. lightbox does not need it: `sudo apt install ./lightbox-dbgsym_*.ddeb` installs it for a debugger, or for a crash whose addresses want names. The `.xbps` has none: on Void, `xbps-src` makes a package's `-dbg` package, and `build-xbps.sh` is not `xbps-src`.
+
+A package starts nothing and changes nothing on the host: lightbox has no daemon. `lightbox setup` makes the host's network, and `lightbox doctor` says what the host lacks.
+
+`lightbox boot` starts the containers of `--restart always` that ran and that no `stop` stopped, after a reboot. The `.deb` holds a systemd unit that runs it, `/usr/lib/systemd/system/lightbox.service`, after `network-online.target`, and the `.xbps` a runit service, `/etc/sv/lightbox`, with its supervise directory on `/run`, as Void's own services have it. Neither package enables its own (`dh_installsystemd --no-enable --no-start`; no link in `/var/service`), as a container that starts at boot is the administrator's to ask for: `sudo systemctl enable lightbox.service`, or `sudo ln -s /etc/sv/lightbox /var/service/`. CI checks the unit with `systemd-analyze verify` and finds it neither enabled nor active, and finds the service with no link in `/var/service`. `run_dir`, `/run/lightbox`, is in no package: it is on a tmpfs, and `setup` and `start` make it.
 
 The packages depend on `iptables`, which the built-in firewall backend runs; the `.deb` takes `nftables` in its place. Neither depends on a C library: the binary is static.
 
@@ -65,7 +70,7 @@ The `.deb` is compressed with xz, which every dpkg reads; Ubuntu's own default, 
 
 1. On `main`, with CI green: `LIGHTBOX_VERSION` in `lightbox.h` loses its `-dev`, the changelog's section for the version gets its summary, and `VERSION` in `docs/lightbox-docs.js` follows. Commit, push, and wait for CI.
 2. Tag that commit and push the tag: `git tag v0.9.0 && git push origin v0.9.0`. The tag is the version of `lightbox.h` with a `v` before it; the Release workflow stops at any other, before it builds.
-3. The workflow builds the packages and the source archive with the jobs CI runs, and makes a draft release that holds the two `.deb`, the four `.xbps`, `lightbox-<version>.tar.gz` and `SHA256SUMS`, with notes from the changelog. A draft is seen by the maintainer alone: look at it under Releases, and publish it.
+3. The workflow builds the packages and the source archive with the jobs CI runs, and makes a draft release that holds the two `.deb`, the two `lightbox-dbgsym` `.ddeb`, the four `.xbps`, `lightbox-<version>.tar.gz` and `SHA256SUMS`, with notes from the changelog. A draft is seen by the maintainer alone: look at it under Releases, and publish it.
 4. `LIGHTBOX_VERSION` becomes the next version with `-dev`.
 
 For each file GitHub keeps an attestation: a record, which it signs, of the repository, the commit and the workflow run that built the file. `gh attestation verify <file> --repo OzkrAC/lightbox` checks a download against it. No signing key is kept for this. The record is public, in GitHub's attestations for the repository and in Sigstore's public log.
@@ -75,5 +80,4 @@ Run by hand from a branch, under Actions, or by a push to `main` that changes `r
 ## What the packages are not
 
 - **Not in a distribution's repository.** They are files to install by hand, from a CI run or a release. Debian and Void take a package from an upstream with a release history, which lightbox does not have yet.
-- **Without a package of debugging symbols.** Debian files a binary's symbols under its build ID, and lightc's linker script leaves the binary without one. The binary in a package is stripped.
-- **Not hardened as a distribution's own packages are.** The binary is static, not position-independent and has no stack protector, as lightc does not support either yet. The Makefile holds to that whatever flags a package build gives it.
+- **Not hardened in every way a distribution's own packages are.** The binary is a static PIE, which the kernel loads at an address of its choosing, different at every start, with the stack protector, whose canary lightc's start-up takes from the kernel's random bytes; the Makefile holds to that whatever flags a package build gives it. It has no read-only relocated data, RELRO, which waits for lightc's linker scripts and start-up (ROADMAP U.6), and no `_FORTIFY_SOURCE`, which checks the calls of a C library's functions, where lightbox calls lightc's.

@@ -78,19 +78,6 @@ size_t str_append(char *dst, size_t pos, const char *src, size_t max, bool *over
     return pos + len;
 }
 
-/* "a/b" with one slash between them, or an empty string and false */
-bool path_join(char *buf, size_t bufsz, const char *a, const char *b) {
-    bool cut = false;
-    size_t pos = str_append(buf, 0, a, bufsz, &cut);
-    if (pos > 0 && buf[pos - 1] != '/')
-        pos = str_append(buf, pos, "/", bufsz, &cut);
-    if (b[0] == '/') b++;
-    str_append(buf, pos, b, bufsz, &cut);
-    if (cut && bufsz > 0)
-        buf[0] = '\0';
-    return !cut;
-}
-
 void str_copy_or_die(char *dst, const char *src, size_t max, const char *what) {
     if (str_copy(dst, src, max))
         return;
@@ -102,157 +89,49 @@ void str_copy_or_die(char *dst, const char *src, size_t max, const char *what) {
     lc_kernel_exit(failure_status);
 }
 
+/* a, a slash and b, by lightc's join: it refuses an empty part, and a ".."
+ * in b, which could lead out of a, as it refuses a path that does not fit */
 void path_join_or_die(char *buf, size_t bufsz, const char *a, const char *b) {
-    if (path_join(buf, bufsz, a, b))
+    lc_result joined = lc_path_join(buf, bufsz, a, b);
+    if (!joined.error)
         return;
-    print_str(STDERR, "Error: path is too long: ");
-    print_str(STDERR, a);
-    print_str(STDERR, "/");
-    print_str(STDERR, b);
-    print_str(STDERR, "\n");
+    (void)LC_PRINT_LINE(STDERR, "Error: ", joined.error == LC_ERR_NAMETOOLONG ? "path is too long: " : "not a path: ",
+                        a, " and ", b);
     lc_kernel_exit(failure_status);
 }
 
-/* "/proc/<pid><suffix>" */
+/* "/proc/<pid><suffix>", by lightc's: for a pid above 0 only, as lightc
+ * reads 0 as the caller, /proc/self, and a pid that is not one must name
+ * no process, lightbox's least of all */
 bool proc_pid_path(char *buf, size_t bufsz, int pid, const char *suffix) {
-    char digits[16];
-    bool cut = false;
-    fmt_int(digits, pid);
-    size_t pos = str_append(buf, 0, "/proc/", bufsz, &cut);
-    pos = str_append(buf, pos, digits, bufsz, &cut);
-    str_append(buf, pos, suffix ? suffix : "", bufsz, &cut);
-    return !cut;
-}
-
-/* "<path>.tmp.<pid of this process>": the name a file is written under
- * before it takes its own */
-static bool temporary_name(char *tmp, size_t max, const char *path) {
-    char digits[16];
-    bool cut = false;
-    fmt_int(digits, lc_kernel_get_process_id());
-    size_t pos = str_append(tmp, 0, path, max, &cut);
-    pos = str_append(tmp, pos, ".tmp.", max, &cut);
-    str_append(tmp, pos, digits, max, &cut);
-    return !cut;
-}
-
-/* Does the text have a byte that is not printable: a control character,
- * among them the newline that would end a line in a file of lines? */
-bool has_control_chars(const char *s) {
-    for (; *s; s++) {
-        if ((unsigned char)*s < 0x20 || *s == 0x7f)
-            return true;
+    if (pid <= 0) {
+        if (bufsz > 0)
+            buf[0] = '\0';
+        return false;
     }
-    return false;
+    return !lc_proc_path(buf, bufsz, pid, suffix).error;
 }
 
-/*
- * A whole number written in decimal, from min to max: an optional minus sign
- * and digits, and nothing else. Empty text, anything after the digits and a
- * value outside the range are all refused; nothing wraps around.
- */
-bool parse_number(const char *s, int64_t min, int64_t max, int64_t *out) {
-    if (!s)
-        return false;
-    bool negative = *s == '-';
-    if (negative)
-        s++;
-    if (!*s)
-        return false;
-
-    /* the magnitude, which for the most negative number is one more than
-     * the largest positive one */
-    uint64_t limit = negative ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
-    uint64_t magnitude = 0;
-    for (; *s; s++) {
-        if (*s < '0' || *s > '9')
-            return false;
-        uint64_t digit = (uint64_t)(*s - '0');
-        if (magnitude > (limit - digit) / 10)
-            return false;
-        magnitude = magnitude * 10 + digit;
-    }
-
-    if (negative && magnitude == 0)     /* "-0" is nobody's way to write a number */
-        return false;
-    int64_t value = negative ? (int64_t)(0 - magnitude) : (int64_t)magnitude;
-    if (value < min || value > max)
-        return false;
-    *out = value;
-    return true;
-}
-
+/* An int from min to max, by lightc's reading of a whole number: digits,
+ * a minus sign before them for one below 0, no zero in front, and nothing
+ * else. */
 bool parse_int_in(const char *s, int min, int max, int *out) {
-    int64_t value;
-    if (!parse_number(s, min, max, &value))
+    lc_result number = lc_parse_int64(s, s ? lc_string_length(s) : 0, min, max);
+    if (number.error)
         return false;
-    *out = (int)value;
+    *out = (int)number.value;
     return true;
 }
 
 bool parse_seconds(const char *s, int *out) {
-    return s && s[0] != '-' && parse_int_in(s, 0, SECONDS_MAX, out);
+    return parse_int_in(s, 0, SECONDS_MAX, out);
 }
 
 bool parse_duration_ms(const char *text, int64_t *ms) {
-    if (!text || text[0] < '0' || text[0] > '9')
+    lc_result duration = lc_parse_duration_ms(text, text ? lc_string_length(text) : 0, 1, DURATION_MAX_MS);
+    if (duration.error)
         return false;
-
-    /* the whole seconds stop growing past the largest duration, so that
-     * nothing wraps around however many digits there are */
-    const int64_t max_seconds = DURATION_MAX_MS / 1000;
-    int64_t whole = 0, thousandths = 0;
-    size_t i = 0;
-    for (; text[i] >= '0' && text[i] <= '9'; i++) {
-        whole = whole * 10 + (text[i] - '0');
-        if (whole > max_seconds)
-            return false;
-    }
-    if (text[i] == '.') {
-        int digits = 0;
-        for (i++; text[i] >= '0' && text[i] <= '9'; i++, digits++) {
-            if (digits == 3)
-                return false;
-            thousandths = thousandths * 10 + (text[i] - '0');
-        }
-        if (digits == 0)
-            return false;
-        for (; digits < 3; digits++)
-            thousandths *= 10;
-    }
-
-    int64_t unit = 1;
-    if (text[i] == 's') unit = 1;
-    else if (text[i] == 'm') unit = 60;
-    else if (text[i] == 'h') unit = 3600;
-    else if (text[i] == 'd') unit = 86400;
-    else if (text[i] != '\0') return false;
-    if (text[i] != '\0' && text[i + 1] != '\0')
-        return false;
-
-    /* whole is at most max_seconds, so this fits; the test is on its parts */
-    if (whole > max_seconds / unit)
-        return false;
-    int64_t value = (whole * 1000 + thousandths) * unit;
-    if (value < 1 || value > DURATION_MAX_MS)
-        return false;
-    *ms = value;
-    return true;
-}
-
-/* bytes random bytes, from getrandom, as twice as many lowercase hex digits
- * and a NUL: false, with out empty, if the kernel gave fewer. */
-bool random_hex(char *out, size_t bytes) {
-    static const char hex[] = "0123456789abcdef";
-    uint8_t drawn[32];
-    out[0] = '\0';
-    if (bytes > sizeof(drawn) || lb_sys_getrandom(drawn, bytes, 0) != (lc_sysret)bytes)
-        return false;
-    for (size_t i = 0; i < bytes; i++) {
-        out[2 * i] = hex[drawn[i] >> 4];
-        out[2 * i + 1] = hex[drawn[i] & 15];
-    }
-    out[2 * bytes] = '\0';
+    *ms = duration.value;
     return true;
 }
 
@@ -269,60 +148,13 @@ int fmt_int(char *buf, int val) {
     return pos;
 }
 
-int write_file(const char *path, const char *data) {
-    lc_sysret fd = lc_kernel_open_file(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return -1;
-    size_t len = lc_string_length(data);
-    size_t off = 0;
-    while (off < len) {
-        lc_sysret n = lc_kernel_write_bytes((int32_t)fd, data + off, len - off);
-        if (n <= 0) {
-            lc_kernel_close_file((int32_t)fd);
-            return -1;
-        }
-        off += (size_t)n;
-    }
-    lc_kernel_close_file((int32_t)fd);
-    return 0;
-}
-
-void require_write_file(const char *path, const char *data) {
-    if (write_file(path, data) < 0)
-        die2("Error: write failed: ", path);
-}
-
-/* The directory a path's last component is in: "." for a bare name, "/" for
- * something in the root. False for an empty path or one that does not fit. */
-bool parent_dir(char *buf, size_t bufsz, const char *path) {
-    size_t len = lc_string_length(path);
-    if (len == 0 || !str_copy(buf, path, bufsz))
-        return false;
-
-    while (len > 0 && buf[len - 1] != '/')
-        len--;
-    if (len == 0)
-        return str_copy(buf, ".", bufsz);
-    buf[len == 1 ? 1 : len - 1] = '\0';
-    return true;
-}
-
-static int sync_parent_dir(const char *path) {
-    char dirpath[MAX_PATH];
-    if (!parent_dir(dirpath, sizeof(dirpath), path))
-        return -1;
-
-    lc_sysret dirfd = lc_kernel_open_file(dirpath, O_RDONLY, 0);
-    if (dirfd < 0)
-        return -1;
-
-    lc_sysret rc = lb_sys_fsync((int32_t)dirfd);
-    lc_kernel_close_file((int32_t)dirfd);
-    return (rc < 0) ? -1 : 0;
+lc_result write_text(const char *path, const char *text, int32_t mode, int32_t flags) {
+    return lc_file_write_all_flags(path, text, lc_string_length(text), mode, flags);
 }
 
 static const char *pick_tool_path(const char *const *candidates, size_t n) {
     for (size_t i = 0; i < n; i++) {
-        if (path_exists(candidates[i]))
+        if (lc_file_exists(candidates[i]).value)
             return candidates[i];
     }
     return candidates[0];
@@ -356,6 +188,36 @@ const char *tool_path_iptables(void) {
     return pick_tool_path(candidates, sizeof(candidates) / sizeof(candidates[0]));
 }
 
+/* ip6tables, for the rules of IPv6 under firewall_backend = iptables
+ * (ROADMAP N.3): from the same package as iptables, in the same places */
+const char *tool_path_ip6tables_restore(void) {
+    static const char *const candidates[] = {
+        "/usr/sbin/ip6tables-restore",
+        "/sbin/ip6tables-restore",
+        "/usr/bin/ip6tables-restore",
+        "/bin/ip6tables-restore",
+        "/usr/sbin/ip6tables-nft-restore",
+        "/sbin/ip6tables-nft-restore",
+        "/usr/bin/ip6tables-nft-restore",
+        "/bin/ip6tables-nft-restore",
+    };
+    return pick_tool_path(candidates, sizeof(candidates) / sizeof(candidates[0]));
+}
+
+const char *tool_path_ip6tables(void) {
+    static const char *const candidates[] = {
+        "/usr/sbin/ip6tables",
+        "/sbin/ip6tables",
+        "/usr/bin/ip6tables",
+        "/bin/ip6tables",
+        "/usr/sbin/ip6tables-nft",
+        "/sbin/ip6tables-nft",
+        "/usr/bin/ip6tables-nft",
+        "/bin/ip6tables-nft",
+    };
+    return pick_tool_path(candidates, sizeof(candidates) / sizeof(candidates[0]));
+}
+
 const char *tool_path_nft(void) {
     static const char *const candidates[] = {
         "/usr/sbin/nft",
@@ -382,17 +244,9 @@ const char *tool_path_rm(void) {
     return pick_tool_path(candidates, sizeof(candidates) / sizeof(candidates[0]));
 }
 
-const char *tool_path_gzip(void) {
-    static const char *const candidates[] = {
-        "/usr/bin/gzip",
-        "/bin/gzip",
-    };
-    return pick_tool_path(candidates, sizeof(candidates) / sizeof(candidates[0]));
-}
-
 
 bool tool_available(const char *path) {
-    return path && path[0] && path_exists(path);
+    return path && path[0] && lc_file_exists(path).value;
 }
 
 void require_tool(const char *label, const char *path) {
@@ -407,64 +261,6 @@ void require_tool(const char *label, const char *path) {
 }
 
 
-/*
- * Give a file its content in one step: written under another name and then
- * renamed, so a reader finds the old content or the new and never part of
- * either. Durable, it is on the disk when this returns, and so is its name.
- */
-static int write_file_replacing(const char *path, const char *data, int32_t mode, bool durable) {
-    char tmp[MAX_PATH];
-    if (!temporary_name(tmp, sizeof(tmp), path))
-        return -1;
-
-    lc_sysret fd = lc_kernel_open_file(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0)
-        return -1;
-
-    size_t len = lc_string_length(data);
-    size_t off = 0;
-    while (off < len) {
-        lc_sysret n = lc_kernel_write_bytes((int32_t)fd, data + off, len - off);
-        if (n <= 0) {
-            lc_kernel_close_file((int32_t)fd);
-            lc_kernel_unlinkat(AT_FDCWD, tmp, 0);
-            return -1;
-        }
-        off += (size_t)n;
-    }
-
-    if (durable && lb_sys_fsync((int32_t)fd) < 0) {
-        lc_kernel_close_file((int32_t)fd);
-        lc_kernel_unlinkat(AT_FDCWD, tmp, 0);
-        return -1;
-    }
-    lc_kernel_close_file((int32_t)fd);
-
-    if (lb_sys_renameat(AT_FDCWD, tmp, AT_FDCWD, path) < 0) {
-        lc_kernel_unlinkat(AT_FDCWD, tmp, 0);
-        return -1;
-    }
-
-    if (durable && sync_parent_dir(path) < 0)
-        return -1;
-    return 0;
-}
-
-int write_file_atomic(const char *path, const char *data, int32_t mode) {
-    return write_file_replacing(path, data, mode, true);
-}
-
-int write_file_volatile(const char *path, const char *data) {
-    return write_file_replacing(path, data, MODE_PRIVATE_FILE, false);
-}
-
-int remove_file_durably(const char *path) {
-    lc_sysret rc = lc_kernel_unlinkat(AT_FDCWD, path, 0);
-    if (rc < 0 && rc != -LB_ENOENT)
-        return -1;
-    return sync_parent_dir(path);
-}
-
 /* <root>/<dir>, opened as a process whose root is <root> would find it. */
 static lc_sysret open_dir_in_root(const char *root, const char *dir, bool make) {
     lc_sysret rootfd = lc_kernel_open_file(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
@@ -473,12 +269,12 @@ static lc_sysret open_dir_in_root(const char *root, const char *dir, bool make) 
     if (make)
         lc_kernel_mkdirat((int32_t)rootfd, dir, 0755);      /* a link of that name stays what it is */
 
-    struct lb_open_how how = {
+    lc_open_how how = {
         .flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
         .mode = 0,
-        .resolve = LB_RESOLVE_IN_ROOT,
+        .resolve = RESOLVE_IN_ROOT,
     };
-    lc_sysret dirfd = lb_sys_openat2((int32_t)rootfd, dir, &how);
+    lc_sysret dirfd = lc_kernel_openat2((int32_t)rootfd, dir, &how, sizeof(how));
     lc_kernel_close_file((int32_t)rootfd);
     return dirfd;
 }
@@ -489,38 +285,20 @@ int write_file_in_root(const char *root, const char *dir, const char *name,
     if (dirfd < 0)
         return -1;
 
-    /* From here on every name is one component, looked up in that directory
-     * and never through a link: the temporary file is made new, and the
-     * rename puts it in the place of whatever had the name. */
-    char tmp[MAX_PATH];
-    if (!temporary_name(tmp, sizeof(tmp), name)) {
-        lc_kernel_close_file((int32_t)dirfd);
-        return -1;
-    }
-
-    lc_kernel_unlinkat((int32_t)dirfd, tmp, 0);
-    lc_sysret fd = lc_kernel_open_file_at((int32_t)dirfd, tmp,
-                                          O_WRONLY | O_CREAT | LB_O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
-    int result = -1;
-    if (fd >= 0) {
-        size_t len = lc_string_length(data);
-        bool written = lc_kernel_write_all((int32_t)fd, data, len) == (lc_sysret)len &&
-                       lb_sys_fsync((int32_t)fd) >= 0;
-        lc_kernel_close_file((int32_t)fd);
-        if (written && lb_sys_renameat((int32_t)dirfd, tmp, (int32_t)dirfd, name) >= 0 &&
-            lb_sys_fsync((int32_t)dirfd) >= 0)
-            result = 0;
-        else
-            lc_kernel_unlinkat((int32_t)dirfd, tmp, 0);
-    }
+    /* lightc's atomic write, with name looked up in that directory as in a
+     * root: a new file under another name, written, synced and renamed over
+     * whatever had the name, a link too, never through it, and the
+     * directory synced. */
+    lc_result written = lc_file_write_all_at((int32_t)dirfd, name, data, lc_string_length(data), mode,
+                                             LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_IN_ROOT);
     lc_kernel_close_file((int32_t)dirfd);
-    return result;
+    return written.error ? -1 : 0;
 }
 
 int read_file_in_root(const char *root, const char *dir, const char *name, char *buf, size_t bufsz) {
     buf[0] = '\0';
     lc_sysret dirfd = open_dir_in_root(root, dir, false);
-    if (dirfd == -LB_ENOENT)
+    if (dirfd == -LC_ERR_NOENT)
         return 0;
     if (dirfd < 0)
         return -1;
@@ -528,15 +306,15 @@ int read_file_in_root(const char *root, const char *dir, const char *name, char 
     lc_sysret fd = lc_kernel_open_file_at((int32_t)dirfd, name,
                                           O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
     lc_kernel_close_file((int32_t)dirfd);
-    if (fd == -LB_ENOENT)
+    if (fd == -LC_ERR_NOENT)
         return 0;
     if (fd < 0)
         return -1;
 
-    struct lb_statx stx;
+    lc_file_info stx;
     lc_sysret n = -1;
-    if (lb_sys_statx((int32_t)fd, "", LB_AT_EMPTY_PATH, LB_STATX_TYPE, &stx) >= 0 &&
-        (stx.stx_mode & LB_S_IFMT) == LB_S_IFREG)
+    if (!lc_file_stat_fd((int32_t)fd, &stx).error &&
+        stx.type == LC_DT_REG)
         n = lc_kernel_read_all((int32_t)fd, buf, bufsz);
     lc_kernel_close_file((int32_t)fd);
     if (n < 0 || (size_t)n >= bufsz) {
@@ -558,45 +336,13 @@ int read_file(const char *path, char *buf, size_t bufsz) {
     return (int)n;
 }
 
-/* 1 if the directory has no entries, 0 if it has some, -1 if it cannot be read. */
-int dir_is_empty(const char *path) {
-    lc_sysret fd = lc_kernel_open_file(path, O_RDONLY, 0);
-    if (fd < 0)
-        return -1;
-
-    char buf[1024];
-    int empty = 1;
-    while (empty == 1) {
-        lc_sysret n = lc_kernel_read_directory((int32_t)fd, buf, sizeof(buf));
-        if (n < 0) { empty = -1; break; }
-        if (n == 0) break;
-        for (lc_sysret pos = 0; pos < n; ) {
-            /* struct linux_dirent64: d_reclen at offset 16, d_name at 19 */
-            uint16_t reclen;
-            lc_bytes_copy(&reclen, buf + pos + 16, sizeof(reclen));
-            const char *entry = buf + pos + 19;
-            bool dot = entry[0] == '.' &&
-                       (entry[1] == '\0' || (entry[1] == '.' && entry[2] == '\0'));
-            if (!dot) { empty = 0; break; }
-            if (reclen == 0) { empty = -1; break; }
-            pos += reclen;
-        }
-    }
-    lc_kernel_close_file((int32_t)fd);
-    return empty;
-}
-
 /* access(2) as faccessat2 has it, and as faccessat on a kernel before 5.8,
  * where faccessat2 is not, so that doctor can say which kernel it is on. */
 static lc_sysret access_path(const char *path, int32_t mode) {
     lc_sysret rc = lc_kernel_faccessat2(AT_FDCWD, path, mode, 0);
-    if (rc == -LB_ENOSYS)
+    if (rc == -LC_ERR_NOSYS)
         rc = lb_sys_faccessat(AT_FDCWD, path, mode);
     return rc;
-}
-
-bool path_exists(const char *path) {
-    return access_path(path, F_OK) == 0;
 }
 
 bool path_executable(const char *path) {
@@ -625,14 +371,6 @@ bool kernel_release_at_least(const char *release, int want_major, int want_minor
     return parts[0] > want_major || (parts[0] == want_major && parts[1] >= want_minor);
 }
 
-bool path_is_directory(const char *path) {
-    lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_DIRECTORY, 0);
-    if (fd < 0)
-        return false;
-    lc_kernel_close_file((int32_t)fd);
-    return true;
-}
-
 /* ─── Running programs ──────────────────────────────────────────────────── */
 
 /* The environment of every tool lightbox runs: a fixed PATH and nothing of
@@ -646,29 +384,52 @@ lc_sysret exec_program(const char *prog, const char *const argv[], const char *c
     return lc_kernel_execute(prog, (char *const *)(uintptr_t)argv, (char *const *)(uintptr_t)envp);
 }
 
-/* Wait for one child, however often a signal interrupts the wait.
- * 0 with *status filled in, or -1 when the child cannot be waited for. */
-int wait_child(int32_t pid, int32_t *status) {
+/* Wait for one child, however often a signal interrupts the wait, as
+ * lightc's wait leaves to its caller. 0 with *status filled in, or -1 when
+ * the child cannot be waited for. */
+int wait_child(int32_t pid, lc_wait_status *status) {
     for (;;) {
-        lc_sysret got = lc_kernel_wait_for_child(pid, status, 0);
-        if (got == pid)
-            return 0;
-        if (got != -LB_EINTR)
+        lc_result got = lc_process_wait_pid(pid, 0, status);
+        if (!got.error)
+            return got.value == pid ? 0 : -1;
+        if (got.error != LC_ERR_INTR)
             return -1;
     }
 }
 
-/* A wait status as a shell would report it: the exit status, or 128 plus the
- * number of the signal that ended the process. */
-int exit_code_from_status(int32_t status) {
-    int sig = status & 0x7f;
-    return sig ? 128 + sig : (status >> 8) & 0xff;
+bool child_ended(int32_t pid, lc_wait_status *status) {
+    lc_result got = lc_process_wait_pid(pid, LC_WAIT_NOHANG, status);
+    return !got.error && got.value == pid;
+}
+
+/* close_range alone, as lc_close_all_except would not: where close_range is
+ * refused, lightc's goes on through /proc/self/fd or up to RLIMIT_NOFILE,
+ * which an fd above that limit would outlast. A child that is to read
+ * someone else's bytes fails closed instead. */
+int close_all_fds_but(int32_t a, int32_t b, int32_t c) {
+    int32_t keep[3] = { a, b, c };
+    for (int i = 0; i < 3; i++)
+        for (int j = i + 1; j < 3; j++)
+            if (keep[j] < keep[i]) {
+                int32_t t = keep[i];
+                keep[i] = keep[j];
+                keep[j] = t;
+            }
+    if (keep[0] < 0 || keep[0] == keep[1] || keep[1] == keep[2])
+        return -1;
+    uint32_t from = 0;
+    for (int i = 0; i < 3; i++) {
+        if ((uint32_t)keep[i] > from && lc_kernel_close_range(from, (uint32_t)keep[i] - 1, 0) < 0)
+            return -1;
+        from = (uint32_t)keep[i] + 1;
+    }
+    return lc_kernel_close_range(from, ~0U, 0) < 0 ? -1 : 0;
 }
 
 static lc_sysret read_retry(int32_t fd, void *buf, size_t len) {
     for (;;) {
         lc_sysret n = lc_kernel_read_bytes(fd, buf, len);
-        if (n != -LB_EINTR)
+        if (n != -LC_ERR_INTR)
             return n;
     }
 }
@@ -823,7 +584,7 @@ static int run_program(const char *prog, const char *const argv[], const struct 
     lc_sysret told = read_retry(exec_pipe[0], &exec_errno, sizeof(exec_errno));
     lc_kernel_close_file(exec_pipe[0]);
 
-    int32_t status = 0;
+    lc_wait_status status;
     if (wait_child((int32_t)pid, &status) < 0) {
         report_failure("lost track of ", prog, NULL, 0);
         return RUN_WAIT_FAILED;
@@ -832,11 +593,11 @@ static int run_program(const char *prog, const char *const argv[], const struct 
         report_failure("cannot execute ", prog, " (errno ", exec_errno);
         return RUN_EXEC_FAILED;
     }
-    if (status & 0x7f) {
-        report_failure("", prog, " was killed (signal ", status & 0x7f);
+    if (status.state != LC_CHILD_EXITED) {
+        report_failure("", prog, " was killed (signal ", status.signal);
         return RUN_SIGNALED;
     }
-    return (status >> 8) & 0xff;
+    return status.code;
 }
 
 int run_cmd(const char *prog, const char *const argv[]) {
@@ -877,39 +638,19 @@ void require_rm_rf(const char *path) {
 /* ─── Directories and the loopback interface ────────────────────────────── */
 
 /*
- * What "mkdir -p" does: make the directory and every missing one above it,
- * with mode 0755 before the umask. 0, or -1 once the path and the errno have
- * been reported. Something that is in the way of a directory is an error.
+ * What "mkdir -p" does, by lightc's lc_directory_create_all: make the
+ * directory and every missing one above it, with mode 0755 before the umask.
+ * 0, or -1 once the path and the errno have been reported. Something that is
+ * in the way of a directory is an error: "not a directory" for the path
+ * itself, and ENOTDIR for a file above it, which lightc does not tell apart.
  */
 int make_dirs(const char *path) {
-    char buf[MAX_PATH];
-    size_t len = lc_string_length(path);
-    if (len == 0 || len >= sizeof(buf)) {
-        report_failure("path is empty or too long: ", path, NULL, 0);
-        return -1;
-    }
-    lc_bytes_copy(buf, path, len + 1);
-
-    /* every prefix that ends where a component ends, the whole path last */
-    for (size_t i = 1; i <= len; i++) {
-        if (buf[i] != '/' && buf[i] != '\0')
-            continue;
-        if (buf[i - 1] == '/')
-            continue;               /* "a//b", or a slash at the end */
-        char after = buf[i];
-        buf[i] = '\0';
-        lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, buf, 0755);
-        if (rc < 0 && rc != -LB_EEXIST) {
-            report_failure("cannot make directory: ", buf, " (errno ", (int)-rc);
-            return -1;
-        }
-        buf[i] = after;
-    }
-    if (!path_is_directory(path)) {
+    lc_result made = lc_directory_create_all(path, 0755);
+    if (made.error == LC_ERR_NOTDIR && lc_file_exists(path).value)
         report_failure("not a directory: ", path, NULL, 0);
-        return -1;
-    }
-    return 0;
+    else if (made.error)
+        report_failure("cannot make directory: ", path, " (errno ", (int)made.error);
+    return made.error ? -1 : 0;
 }
 
 /*
@@ -918,19 +659,20 @@ int make_dirs(const char *path) {
  * the failing step and its errno have been reported.
  */
 int loopback_up(void) {
-    lc_sysret fd = lb_sys_socket(LB_AF_INET, LB_SOCK_DGRAM, 0);
-    if (fd < 0) {
-        report_failure("cannot bring up ", "lo", ": no socket (errno ", (int)-fd);
+    lc_result made = lc_socket_open(LC_AF_INET, LC_SOCK_DGRAM, 0);
+    if (made.error) {
+        report_failure("cannot bring up ", "lo", ": no socket (errno ", made.error);
         return -1;
     }
+    int32_t fd = (int32_t)made.value;
 
-    struct lb_ifreq_flags ifr = { .name = "lo" };
-    lc_sysret rc = lc_kernel_device_control((int32_t)fd, LB_SIOCGIFFLAGS, &ifr);
+    lc_ifreq ifr = { .name = "lo" };
+    lc_sysret rc = lc_kernel_device_control(fd, SIOCGIFFLAGS, &ifr);
     if (rc >= 0) {
-        ifr.flags |= LB_IFF_UP;
-        rc = lc_kernel_device_control((int32_t)fd, LB_SIOCSIFFLAGS, &ifr);
+        ifr.flags |= IFF_UP;
+        rc = lc_kernel_device_control(fd, SIOCSIFFLAGS, &ifr);
     }
-    lc_kernel_close_file((int32_t)fd);
+    lc_kernel_close_file(fd);
 
     if (rc < 0) {
         report_failure("cannot bring up ", "lo", " (errno ", (int)-rc);
@@ -943,7 +685,7 @@ int loopback_up(void) {
 
 /* What a mount carries that a change of its flags would drop unless the call
  * names it again. In f_flags of statfs these have the bits mount(2) takes. */
-#define MOUNT_KEPT_FLAGS (LB_ST_RDONLY | LB_ST_NOSUID | LB_ST_NODEV | LB_ST_NOEXEC)
+#define MOUNT_KEPT_FLAGS (ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC)
 
 /*
  * mount(2), checked: 0, or -1 once the target and the errno have been
@@ -963,14 +705,14 @@ int do_mount(const char *source, const char *target,
     lc_sysret rc = 0;
 
     if ((flags & MS_REMOUNT) && (flags & MS_BIND)) {
-        struct lb_statfs now;
-        rc = lb_sys_statfs(target, &now);
+        lc_statfs now;
+        rc = lc_kernel_statfs(target, &now);
         if (rc >= 0)
-            flags |= (uint64_t)now.f_flags & MOUNT_KEPT_FLAGS;
-        if (rc >= 0 && !(flags & (LB_MS_NOATIME | LB_MS_RELATIME | LB_MS_STRICTATIME))) {
-            uint64_t f = (uint64_t)now.f_flags;
-            flags |= (f & LB_ST_NOATIME) ? LB_MS_NOATIME : (f & LB_ST_RELATIME) ? LB_MS_RELATIME : LB_MS_STRICTATIME;
-            flags |= (f & LB_ST_NODIRATIME) ? LB_MS_NODIRATIME : 0;
+            flags |= (uint64_t)now.flags & MOUNT_KEPT_FLAGS;
+        if (rc >= 0 && !(flags & (MS_NOATIME | MS_RELATIME | MS_STRICTATIME))) {
+            uint64_t f = (uint64_t)now.flags;
+            flags |= (f & ST_NOATIME) ? MS_NOATIME : (f & ST_RELATIME) ? MS_RELATIME : MS_STRICTATIME;
+            flags |= (f & ST_NODIRATIME) ? MS_NODIRATIME : 0;
         }
     }
     if (rc >= 0)
@@ -992,7 +734,7 @@ void require_mount(const char *source, const char *target,
 
 bool bpf_call_missing(void) {
     /* given no program, refused whoever asks; ENOSYS where there is no call */
-    return lb_sys_bpf(LB_BPF_PROG_LOAD, NULL, 0) == -LB_ENOSYS;
+    return lc_kernel_bpf(LB_BPF_PROG_LOAD, NULL, 0) == -LC_ERR_NOSYS;
 }
 
 lc_sysret device_program_load(const struct lb_dev_row *extra, size_t nextra, char *log, uint32_t log_size) {
@@ -1001,21 +743,21 @@ lc_sysret device_program_load(const struct lb_dev_row *extra, size_t nextra, cha
         log[0] = '\0';
     size_t len = lb_devices_build_with(prog, extra, nextra);
     if (len == 0 || len != LB_DEV_PROG_LEN_FOR(nextra))
-        return -LB_EINVAL;
+        return -LC_ERR_INVAL;
     /* It calls no helper of the kernel's, which is all a license decides. */
-    struct lb_bpf_prog_load load = {
-        .prog_type = LB_BPF_PROG_TYPE_CGROUP_DEVICE,
-        .insn_cnt = (uint32_t)len,
-        .insns = (uint64_t)(uintptr_t)prog,
-        .license = (uint64_t)(uintptr_t)"",
-        .prog_name = "lightbox_dev",
+    lc_bpf_prog_load load = {
+        .program_type = LB_BPF_PROG_TYPE_CGROUP_DEVICE,
+        .instruction_count = (uint32_t)len,
+        .instructions = (const lc_bpf_insn *)(const void *)prog,
+        .license = "",
+        .name = "lightbox_dev",
     };
-    lc_sysret fd = lb_sys_bpf(LB_BPF_PROG_LOAD, &load, sizeof(load));
-    if (fd < 0 && fd != -LB_EPERM && log && log_size > 1) {
+    lc_sysret fd = lc_kernel_bpf(LB_BPF_PROG_LOAD, &load, sizeof(load));
+    if (fd < 0 && fd != -LC_ERR_PERM && log && log_size > 1) {
         load.log_level = 1;
         load.log_size = log_size;
-        load.log_buf = (uint64_t)(uintptr_t)log;
-        lc_sysret again = lb_sys_bpf(LB_BPF_PROG_LOAD, &load, sizeof(load));
+        load.log_buffer = log;
+        lc_sysret again = lc_kernel_bpf(LB_BPF_PROG_LOAD, &load, sizeof(load));
         if (again >= 0)
             lc_kernel_close_file((int32_t)again);
         log[log_size - 1] = '\0';

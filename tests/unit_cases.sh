@@ -159,15 +159,6 @@ os.execv(sys.argv[1], sys.argv[1:])' "$UNIT" run "$SH" -c 'kill -TERM $$; exit 0
     [ "$(result_of "$out")" = "$RUN_SIGNALED" ]
 }
 
-t_status_decoding() {
-    a=$(result_of "$("$UNIT" status 0)")       # exited 0
-    b=$(result_of "$("$UNIT" status 1792)")    # exited 7
-    c=$(result_of "$("$UNIT" status 9)")       # killed by signal 9
-    d=$(result_of "$("$UNIT" status 139)")     # killed by signal 11, core dumped
-    echo "0 -> $a, 7<<8 -> $b, 9 -> $c, 139 -> $d"
-    [ "$a" = 0 ] && [ "$b" = 7 ] && [ "$c" = 137 ] && [ "$d" = 139 ]
-}
-
 # ─── do_mount ───────────────────────────────────────────────────────────────
 
 # Run a script as root of a user namespace with a mount namespace of its own.
@@ -395,7 +386,8 @@ t_paths_are_masked() {
 # ─── netns_disable_ipv6 ─────────────────────────────────────────────────────
 
 # Another network namespace, held by a process. Afterwards it has no IPv6
-# address and gives none to an interface it gets, and this one is as it was.
+# address and gives none to an interface it gets, and takes no redirect of
+# IPv4 (ROADMAP N.4), and this one is as it was.
 t_ipv6_switched_off() {
     [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
     command -v ip >/dev/null 2>&1 && command -v nsenter >/dev/null 2>&1 || { echo "no ip and nsenter to look with"; return 77; }
@@ -417,11 +409,12 @@ t_ipv6_switched_off() {
         all=$(there cat /proc/sys/net/ipv6/conf/all/disable_ipv6)
         default=$(there cat /proc/sys/net/ipv6/conf/default/disable_ipv6)
         still=$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)
+        redirects=$(there cat /proc/sys/net/ipv4/conf/all/accept_redirects /proc/sys/net/ipv4/conf/default/accept_redirects | paste -sd" ")
         kill "$holder"
         echo "addresses there before: $(printf "%s\n" "$before" | grep -c .); $result; after: $(printf "%s\n" "$after" | grep -c .)"
-        echo "there: all=$all default=$default; here: $mine before, $still after"
+        echo "there: all=$all default=$default; here: $mine before, $still after; IPv4 redirects there: $redirects"
         [ -n "$before" ] && [ "$result" = "result 0" ] && [ -z "$after" ] &&
-        [ "$all" = 1 ] && [ "$default" = 1 ] && [ "$still" = "$mine" ]' _ "$UNIT"
+        [ "$all" = 1 ] && [ "$default" = 1 ] && [ "$still" = "$mine" ] && [ "$redirects" = "0 0" ]' _ "$UNIT"
 }
 
 # No process has this number, so there is no namespace to join. start must
@@ -429,6 +422,39 @@ t_ipv6_switched_off() {
 t_ipv6_failure_is_an_error() {
     both noipv6 2147483600
     [ "$out" = "result -1" ]
+}
+
+# The same for a container of --ipv6 (ROADMAP N.3): IPv6 on, and nothing
+# of it that the container's address does not come from. No router
+# advertisement taken, no address made of a prefix, none temporary, no
+# redirect, no solicitation, no duplicate detection, and no redirect of IPv4
+# either (ROADMAP N.4); this namespace as it was.
+t_ipv6_set_up() {
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    command -v nsenter >/dev/null 2>&1 || { echo "no nsenter to look with"; return 77; }
+    unshare -r --net true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    unshare -r --net -- bash -c '
+        unshare --net -- sleep 60 >/dev/null 2>&1 </dev/null &
+        holder=$!
+        i=0
+        until [ -n "$(readlink /proc/$holder/ns/net 2>/dev/null)" ] &&
+              [ "$(readlink /proc/$holder/ns/net)" != "$(readlink /proc/self/ns/net)" ]; do
+            i=$((i + 1)); [ $i -lt 50 ] || exit 1; sleep 0.1
+        done
+        there() { nsenter -t "$holder" -n "$@"; }
+        keys="accept_ra autoconf accept_redirects router_solicitations accept_dad use_tempaddr disable_ipv6"
+        settings() { for k in $keys; do printf "%s=%s " "$k" "$($2 cat /proc/sys/net/ipv6/conf/$1/$k)"; done; }
+        mine=$(settings all "")
+        result=$("$1" ipv6on "$holder" 2>&1)
+        all=$(settings all there)
+        default=$(settings default there)
+        redirects=$(there cat /proc/sys/net/ipv4/conf/all/accept_redirects /proc/sys/net/ipv4/conf/default/accept_redirects | paste -sd" ")
+        kill "$holder"
+        want="accept_ra=0 autoconf=0 accept_redirects=0 router_solicitations=0 accept_dad=0 use_tempaddr=0 disable_ipv6=0 "
+        echo "$result; there, all: $all"
+        echo "there, default: $default; IPv4 redirects: $redirects"
+        [ "$result" = "result 0" ] && [ "$all" = "$want" ] && [ "$default" = "$want" ] && [ "$redirects" = "0 0" ] &&
+            [ "$(settings all "")" = "$mine" ]' _ "$UNIT"
 }
 
 # ─── rtnetlink ──────────────────────────────────────────────────────────────
@@ -461,16 +487,17 @@ in_two_namespaces() { # script
 }
 
 # What setup and start ask for, and what init does in the container: the
-# bridge with its address, up; the pair with its peer as eth0 over there; the
-# alias, the bridge as master, the isolated port, up; eth0 up with its address
-# and the default route. Then the container reaches the bridge.
+# bridge with its address, and its MAC address of lightbox's, up; the pair
+# with its peer as eth0 over there; the alias, the bridge as master, the
+# isolated port, up; eth0 up with its address and the default route. Then
+# the container reaches the bridge, whose MAC address init has pinned.
 t_rtnl_makes_what_ip_made() {
     # shellcheck disable=SC2016     # the script is for the shell in the namespaces
     in_two_namespaces '
         bad=0
         step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
-        step bridge lbt0 && step addr lbt0 10.9.0.1 24 && step up lbt0
-        step veth vb-x eth0 "$holder" && step attach vb-x lightbox:x lbt0 && step isolate vb-x && step up vb-x
+        step bridge lbt0 10.9.0.1 && step addr lbt0 10.9.0.1 24 && step up lbt0
+        step veth vb-x eth0 "$holder" 10.9.0.2 && step attach vb-x lightbox:x lbt0 && step isolate vb-x && step up vb-x
         inside=$(there "$U" rtnl inside 10.9.0.2 24 10.9.0.1 2>&1)
         echo "the bridge: $(ip -o -4 addr show dev lbt0 | awk "{ print \$4 }"), $(ip -o link show dev lbt0 | grep -o "state [A-Z]*")"
         echo "the port: $(ip -d link show dev vb-x | grep -o "veth\|master lbt0\|state [A-Z]*\|isolated on\|alias .*" | paste -sd" ")"
@@ -489,6 +516,103 @@ t_rtnl_makes_what_ip_made() {
         if command -v ping >/dev/null 2>&1; then
             there ping -c 1 -W 2 10.9.0.1 >/dev/null 2>&1 || { echo "the container does not reach the bridge"; bad=1; }
         fi
+        exit $bad'
+}
+
+# A container of --ipv6: the bridge with its IPv6 address too, setup's
+# ::1 of subnet6; init gives eth0 its own, the one that ends as its IPv4
+# address does, with no duplicate detection, and the default route through
+# the bridge. Then the container reaches the bridge over IPv6.
+t_rtnl_gives_ipv6() {
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    # shellcheck disable=SC2016     # the script is for the shell in the namespaces
+    in_two_namespaces '
+        bad=0
+        step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
+        step bridge lbt0 10.9.0.1 && step addr lbt0 10.9.0.1 24 && step addr6 lbt0 fd3a:91c2:7e05::1 64 && step up lbt0
+        on=$("$U" ipv6on "$holder" 2>&1)
+        step veth vb-x eth0 "$holder" 10.9.0.124 && step attach vb-x lightbox:x lbt0 && step up vb-x
+        inside=$(there "$U" rtnl inside 10.9.0.124 24 10.9.0.1 fd3a:91c2:7e05::7c fd3a:91c2:7e05::1 2>&1)
+        global=$(there ip -o -6 addr show dev eth0 scope global | awk "{ print \$4 }")
+        echo "the bridge: $(ip -o -6 addr show dev lbt0 scope global | awk "{ print \$4 }")"
+        echo "ipv6on: $on; init: $inside"
+        echo "eth0 there: $global, $(there ip -o -6 addr show dev eth0 scope global | grep -o "nodad\|tentative" | paste -sd" ")"
+        echo "routes there: $(there ip -6 route show default | paste -sd"|")"
+        [ "$(ip -o -6 addr show dev lbt0 scope global | awk "{ print \$4 }")" = fd3a:91c2:7e05::1/64 ] ||
+            { echo "the bridge has not its IPv6 address"; bad=1; }
+        [ "$on" = "result 0" ] && [ "$inside" = "result 0" ] && [ "$global" = fd3a:91c2:7e05::7c/64 ] &&
+            there ip -o -6 addr show dev eth0 scope global | grep -q " nodad" &&
+            ! there ip -o -6 addr show dev eth0 scope global | grep -q tentative &&
+            [ "$(there ip -6 route show default | awk "{ print \$1, \$2, \$3, \$4, \$5 }")" = "default via fd3a:91c2:7e05::1 dev eth0" ] ||
+            { echo "eth0 is not as init makes it for --ipv6"; bad=1; }
+        # the IPv4 side as without --ipv6
+        [ "$(there ip -o -4 addr show dev eth0 | awk "{ print \$4 }")" = 10.9.0.124/24 ] || { echo "eth0 has not its IPv4 address"; bad=1; }
+        if command -v ping >/dev/null 2>&1; then
+            there ping -6 -c 1 -W 2 fd3a:91c2:7e05::1 >/dev/null 2>&1 || { echo "the container does not reach the bridge over IPv6"; bad=1; }
+        fi
+        exit $bad'
+}
+
+# What start and init pin, so that no box takes what is another's at the
+# bridge (ROADMAP N.4): the bridge's MAC address and the box's, lightbox's,
+# 02:6c and the IPv4 address; the port with the box's as a static and sticky
+# entry, no learning, no flooding of unknown addresses, and locked where the
+# kernel has it; the host's neighbour of the box's addresses, permanent; in
+# the box, the gateway's and its links', permanent, and eth0 taking no
+# redirect. A ping each way changes none of it, and forget takes the host's
+# out, of both families, and a second time finds nothing.
+t_rtnl_pins_a_box() {
+    command -v bridge >/dev/null 2>&1 || { echo "no bridge of iproute2 to look with"; return 77; }
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    # shellcheck disable=SC2016     # the script is for the shell in the namespaces
+    in_two_namespaces '
+        bad=0
+        step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
+        step bridge lbt0 10.9.0.1 && step addr lbt0 10.9.0.1 24 && step addr6 lbt0 fd3a:91c2:7e05::1 64 && step up lbt0
+        on=$("$U" ipv6on "$holder" 2>&1)
+        step veth vb-x eth0 "$holder" 10.9.0.2 && step attach vb-x lightbox:x lbt0 && step isolate vb-x &&
+            step pin vb-x 10.9.0.2 && step up vb-x && step neigh lbt0 10.9.0.2 fd3a:91c2:7e05::2
+        inside=$(there "$U" rtnl inside 10.9.0.2 24 10.9.0.1 fd3a:91c2:7e05::2 fd3a:91c2:7e05::1 peers 10.9.0.3 10.9.0.9 2>&1)
+        echo "ipv6on: $on; init: $inside"
+        echo "the bridge: $("$U" rtnl mac lbt0 | head -1)"
+        port=$(bridge -d link show dev vb-x | tr -s " \n" " ")
+        echo "the port: $(echo "$port" | grep -o "learning [a-z]*\|flood [a-z]*\|isolated [a-z]*\|locked [a-z]*" | paste -sd" ")"
+        echo "its entries: $(bridge fdb show dev vb-x | grep -v " self \|permanent" | paste -sd"|")"
+        host() { ip neigh show dev lbt0 | sort | paste -sd"|"; }
+        box() { there ip neigh show dev eth0 | sort | paste -sd"|"; }
+        echo "the host: $(host)"
+        echo "the box: $(box); its MAC address $(there ip -o link show dev eth0 | grep -o "ether [0-9a-f:]*")"
+        "$U" rtnl mac lbt0 | grep -qx "mac 02:6c:0a:09:00:01" || { echo "the bridge has not its MAC address"; bad=1; }
+        for want in "learning off" "flood off" "isolated on"; do
+            echo "$port" | grep -q " $want " || { echo "the port is not $want"; bad=1; }
+        done
+        # Linux 5.18 locks a port; an older kernel passes the setting over
+        if echo "$port" | grep -q " locked "; then
+            echo "$port" | grep -q " locked on " || { echo "the port is not locked"; bad=1; }
+        fi
+        # one entry without a VLAN, and where the kernel has VLANs on a bridge
+        # one for each VLAN of the port too, as it adds one given with none
+        # for each: all of the box MAC address, static and sticky
+        entries=$(bridge fdb show dev vb-x | grep -v " self \|permanent" | tr -s " " | sed "s/ $//")
+        [ "$(printf "%s\n" "$entries" | sed "s/ vlan [0-9]*//" | sort -u)" = "02:6c:0a:09:00:02 sticky master lbt0 static" ] &&
+            [ "$(printf "%s\n" "$entries" | grep -vc " vlan ")" = 1 ] ||
+            { echo "the port has not the box MAC address as its entry, static and sticky"; bad=1; }
+        want_host="10.9.0.2 lladdr 02:6c:0a:09:00:02 PERMANENT |fd3a:91c2:7e05::2 lladdr 02:6c:0a:09:00:02 PERMANENT "
+        want_box="10.9.0.1 lladdr 02:6c:0a:09:00:01 PERMANENT |10.9.0.3 lladdr 02:6c:0a:09:00:03 PERMANENT |10.9.0.9 lladdr 02:6c:0a:09:00:09 PERMANENT |fd3a:91c2:7e05::1 lladdr 02:6c:0a:09:00:01 PERMANENT |fd3a:91c2:7e05::3 lladdr 02:6c:0a:09:00:03 PERMANENT |fd3a:91c2:7e05::9 lladdr 02:6c:0a:09:00:09 PERMANENT "
+        [ "$on" = "result 0" ] && [ "$inside" = "result 0" ] || bad=1
+        [ "$(host)" = "$want_host" ] || { echo "the host has not the box as its permanent neighbour"; bad=1; }
+        [ "$(box)" = "$want_box" ] || { echo "the box has not its permanent neighbours"; bad=1; }
+        there ip -o link show dev eth0 | grep -q "ether 02:6c:0a:09:00:02 " || { echo "eth0 has not its MAC address"; bad=1; }
+        [ "$(there cat /proc/sys/net/ipv4/conf/eth0/accept_redirects)" = 0 ] || { echo "eth0 takes redirects"; bad=1; }
+        if command -v ping >/dev/null 2>&1; then
+            there ping -c 1 -W 2 10.9.0.1 >/dev/null 2>&1 && there ping -6 -c 1 -W 2 fd3a:91c2:7e05::1 >/dev/null 2>&1 ||
+                { echo "the box does not reach the bridge through its locked port"; bad=1; }
+            [ "$(host)" = "$want_host" ] && [ "$(box)" = "$want_box" ] || { echo "the neighbours changed with traffic"; bad=1; }
+        fi
+        step forget lbt0 10.9.0.2
+        [ -z "$(host)" ] || { echo "forget left: $(host)"; bad=1; }
+        step forget lbt0 10.9.0.2
+        step setmac lbt0 10.9.0.1
         exit $bad'
 }
 
@@ -525,6 +649,13 @@ t_rtnl_reads_and_refuses() {
         ip link add lbt-v0 type veth peer name lbt-v1
         expect "result -95" rtnl attach lbt-v0 lightbox:v lbt-v1
         expect "result -95" rtnl isolate lbt-v0
+        expect "result -95" rtnl pin lbt-v0 10.9.0.5
+        expect "result -19" rtnl pin nosuch 10.9.0.5
+        expect "result -19" rtnl neigh nosuch 10.9.0.5
+        expect "result -19" rtnl forget nosuch 10.9.0.5
+        expect "result 0" rtnl forget lbt-v0 10.9.0.5
+        expect "result -19" rtnl mac nosuch
+        expect "result -19" rtnl setmac nosuch 10.9.0.1
         expect "result -19" rtnl up nosuch
         ip route add default via 10.9.0.3 dev lbt0 onlink table 100    # not the main table: not the one
         expect "wan none|result 0" rtnl wan
@@ -1641,7 +1772,8 @@ t_command_options_are_checked() {
 
 t_seconds() {
     bad=0
-    for pair in 0:0 7:7 30:30 86400:86400 86401:-1 -1:-1 5s:-1 s5:-1 1.5:-1 ' 5':-1 99999999999999999999:-1; do
+    for pair in 0:0 7:7 30:30 86400:86400 86401:-1 -1:-1 -0:-1 07:-1 00:-1 5s:-1 s5:-1 1.5:-1 ' 5':-1 \
+                99999999999999999999:-1; do
         got=$(result_of "$("$UNIT" seconds "${pair%:*}")")
         [ "$got" = "${pair##*:}" ] || { echo "'${pair%:*}' -> $got, expected ${pair##*:}"; bad=1; }
     done
@@ -1650,14 +1782,18 @@ t_seconds() {
     return $bad
 }
 
-# exec's --timeout (ROADMAP 8.7): a duration in milliseconds, or refused.
+# exec's --timeout (ROADMAP 8.7) and --ttl: a duration in milliseconds, as
+# lightc's lc_parse_duration_ms reads one, or refused.
 t_duration() {
     bad=0
     for pair in 2s:2000 90:90000 1.5m:90000 0.5:500 0.001:1 0.25s:250 1h:3600000 1d:86400000 \
+                1ms:1 500ms:500 1000ms:1000 \
                 365d:31536000000 31536000:31536000000 31536000s:31536000000 525600m:31536000000 \
-                366d:refused 365.001d:refused 31536001:refused 8760.001h:refused \
-                0:refused 0s:refused 0.000:refused .5:refused 1.:refused 1.2345s:refused \
-                -1:refused +1:refused '1 s:refused' 1ms:refused 2x:refused s:refused 1ss:refused \
+                31536000000ms:31536000000 \
+                366d:refused 365.001d:refused 31536001:refused 8760.001h:refused 31536000001ms:refused \
+                0:refused 0s:refused 0ms:refused 0.000:refused .5:refused 1.:refused 1.2345s:refused \
+                1.5ms:refused 05s:refused 00.5:refused 1m30s:refused 1M:refused \
+                -1:refused +1:refused '1 s:refused' 2x:refused s:refused 1ss:refused \
                 1s2:refused 99999999999999999999:refused 1e3:refused; do
         got=$("$UNIT" duration "${pair%:*}")
         [ "$got" = "${pair##*:}" ] || { echo "'${pair%:*}' -> $got, expected ${pair##*:}"; bad=1; }
@@ -1825,7 +1961,8 @@ t_start_has_one_way_out() {
 
 # ─── Text and numbers ───────────────────────────────────────────────────────
 
-# The three helpers that put text into a buffer never put part of it there.
+# str_copy, str_append and lightc's lc_path_join, which lightbox joins paths
+# with, never put part of a text into a buffer.
 t_text_is_whole_or_refused() {
     bad=0
     expect() { # expected output, then the harness's arguments
@@ -1850,6 +1987,12 @@ t_text_is_whole_or_refused() {
     expect 'cut '         join 4 /a b
     expect 'cut '         join 3 /a b
     expect 'whole /b'     join 3 / b
+    # nothing that leads out of the first, and no empty part
+    expect 'cut '         join 16 /a ../b
+    expect 'cut '         join 16 /a b/../../c
+    expect 'cut '         join 16 /a ''
+    expect 'cut '         join 16 '' b
+    expect 'whole /a/b..' join 16 /a b..
     return $bad
 }
 
@@ -1864,7 +2007,10 @@ t_numbers_are_strict() {
     expect 11 0 10 refused
     expect -1 0 10 refused
     expect -5 -10 10 -5
-    expect 007 0 10 7
+    # no zero in front, which some programs read as octal
+    expect 007 0 10 refused
+    expect 00 0 10 refused
+    expect -01 -10 10 refused
     # nothing but a sign and digits
     for text in '' '-' '+5' ' 5' '5 ' 5s s5 1.5 0x10 1e3 '5
 ' -0 --5; do
@@ -1950,6 +2096,69 @@ t_network_settings() {
     got=$("$UNIT" network 10.0.0.0/24 10.0.0.254 10.0.0.1 10.0.0.254 | tail -n +2 | paste -sd'|' -)
     [ "$got" = "10.0.0.1: 10.0.0.1/24|10.0.0.254: it is the gateway's, the address of the bridge" ] ||
         { echo "with the gateway at .254: $got"; bad=1; }
+    return $bad
+}
+
+# IPv6 addresses as lightbox reads them, from lightbox.conf and its own
+# records, and writes them, in the form of RFC 5952: lower case, the longest
+# run of zeros as ::, the first of two as long, never one zero alone; no
+# IPv4 form and no zone, which no setting of lightbox's has.
+t_ipv6_text() {
+    bad=0
+    while read -r text want; do
+        got=$("$UNIT" ipv6 "$text")
+        [ "$got" = "$want" ] || { echo "$text: $got, not $want"; bad=1; }
+    done <<'END'
+2001:DB8:0:0:0:0:0:1 2001:db8::1
+:: ::
+0:0:0:0:0:0:0:0 ::
+::1 ::1
+1:: 1::
+2001:db8:0:1:1:1:1:1 2001:db8:0:1:1:1:1:1
+2001:0:0:1:0:0:0:1 2001:0:0:1::1
+1:0:0:2:0:0:3:4 1::2:0:0:3:4
+fd3a:91c2:7e05:0000:0000:0000:0000:007c fd3a:91c2:7e05::7c
+1:2:3:4:5:6:7::8 invalid
+1:2:3 invalid
+::: invalid
+1::2::3 invalid
+::ffff:1.2.3.4 invalid
+fe80::1%eth0 invalid
+12345:: invalid
+g:: invalid
+1:2:3:4:5:6:7:8:9 invalid
+:1:2:3:4:5:6:7 invalid
+1:2:3:4:5:6:7: invalid
+END
+    got=$("$UNIT" ipv6 "")
+    [ "$got" = invalid ] || { echo "nothing: $got"; bad=1; }
+    return $bad
+}
+
+# subnet6: a /64 of the unique local addresses, fd00::/8, and nothing set
+# past its 64 bits. A box's address is the prefix and its IPv4 address's
+# host part, so that one tells the other; the gateway's is ::1 where gw is
+# the subnet's .1.
+t_subnet6() {
+    bad=0
+    while IFS='|' read -r subnet6 subnet addr want; do
+        got=$("$UNIT" subnet6 "$subnet6" "$subnet" "$addr" 2>&1 | paste -sd' ' -)
+        [ "$got" = "$want" ] || { echo "$subnet6 $subnet $addr: $got"; echo "   not: $want"; bad=1; }
+    done <<'END'
+fd3a:91c2:7e05::/64|10.0.0.0/24|10.0.0.124|fd3a:91c2:7e05::/64 fd3a:91c2:7e05::7c
+fd3a:91c2:7e05::/64|10.0.0.0/24|10.0.0.1|fd3a:91c2:7e05::/64 fd3a:91c2:7e05::1
+FD3A:91C2:7E05:0::/64|10.0.0.0/16|10.0.5.3|fd3a:91c2:7e05::/64 fd3a:91c2:7e05::503
+fd00::/64|10.0.0.0/8|10.255.255.254|fd00::/64 fd00::ff:fffe
+fd3a:91c2:7e05::/48|10.0.0.0/24|10.0.0.2|wrong: is not <IPv6 address>/64
+fd3a:91c2:7e05::|10.0.0.0/24|10.0.0.2|wrong: is not <IPv6 address>/64
+fd3a:91c2:7e05::/064|10.0.0.0/24|10.0.0.2|wrong: is not <IPv6 address>/64
+fd3a:91c2:7e05::1/64|10.0.0.0/24|10.0.0.2|wrong: has bits set past its 64th
+fd3a:91c2:7e05:0:8000::/64|10.0.0.0/24|10.0.0.2|wrong: has bits set past its 64th
+fc00::/64|10.0.0.0/24|10.0.0.2|wrong: is not in fd00::/8, the unique local addresses a host draws for itself
+2001:db8::/64|10.0.0.0/24|10.0.0.2|wrong: is not in fd00::/8, the unique local addresses a host draws for itself
+fe80::/64|10.0.0.0/24|10.0.0.2|wrong: is not in fd00::/8, the unique local addresses a host draws for itself
+10.0.0.0/64|10.0.0.0/24|10.0.0.2|wrong: is not <IPv6 address>/64
+END
     return $bad
 }
 
@@ -2141,6 +2350,8 @@ add rule ip lightbox egress_proxy ip saddr . ip daddr . tcp dport @proxy_to retu
 add rule ip lightbox egress_proxy meta l4proto tcp reject with tcp reset
 add rule ip lightbox egress_proxy reject with icmp type admin-prohibited
 add rule ip lightbox postrouting ip saddr 10.9.0.0/16 oifname != \"br7\" masquerade
+add table ip6 lightbox
+delete table ip6 lightbox
 table bridge lightbox {
 ${tab}set links {
 ${tab}${tab}type ifname . ifname
@@ -2151,8 +2362,13 @@ ${tab}}
 ${tab}chain forward {
 ${tab}${tab}type filter hook forward priority filter; policy accept;
 ${tab}}
+${tab}chain output {
+${tab}${tab}type filter hook output priority filter; policy accept;
+${tab}}
 }
 flush chain bridge lightbox forward
+flush chain bridge lightbox output
+add rule bridge lightbox output meta obrname \"br7\" ether type ip ip saddr 10.9.0.0/16 ip saddr != 10.9.0.1 drop
 add rule bridge lightbox forward meta ibrname \"br7\" iifname @sealed drop
 add rule bridge lightbox forward meta ibrname \"br7\" oifname @sealed drop
 add rule bridge lightbox forward meta ibrname \"br7\" iifname . oifname @links accept
@@ -2160,11 +2376,13 @@ add rule bridge lightbox forward meta ibrname \"br7\" drop"
     [ "$got" = "$want" ] || { printf '%s\n' "$got"; return 1; }
     got=$("$UNIT" firewall nft-setup 10.0.0.0/24 10.0.0.1 br0 false | grep -c masquerade)
     [ "$got" = 0 ] || { echo "with ip_masq = false, masquerade rules: $got"; return 1; }
-    # bridge_accept_fwmark: accepted before anything is dropped, in both tables
+    # bridge_accept_fwmark: accepted before anything is dropped, in every chain
+    # that drops
     got=$("$UNIT" firewall nft-setup 10.0.0.0/24 10.0.0.1 br0 true 0x10/0xf0 | grep -n 'mark')
     [ "$got" = '42:add rule ip lightbox forward meta mark & 0xf0 == 0x10 accept
 43:add rule ip lightbox input meta mark & 0xf0 == 0x10 accept
-77:add rule bridge lightbox forward meta mark & 0xf0 == 0x10 accept' ] || { printf '%s\n' "$got"; return 1; }
+83:add rule bridge lightbox output meta mark & 0xf0 == 0x10 accept
+85:add rule bridge lightbox forward meta mark & 0xf0 == 0x10 accept' ] || { printf '%s\n' "$got"; return 1; }
     got=$("$UNIT" firewall nft-setup 10.0.0.0/24 10.0.0.1 br0 true 0x10 | grep 'mark' | head -n 1)
     [ "$got" = 'add rule ip lightbox forward meta mark 0x10 accept' ] || { echo "a mark without a mask: $got"; return 1; }
     # a bridge whose name would not stay between the quotes gets no rules
@@ -2173,6 +2391,352 @@ add rule bridge lightbox forward meta ibrname \"br7\" drop"
         [ "$got" = 'too long' ] || { echo "bridge '$br': $got"; return 1; }
     done
 }
+
+# With ipv6 = true (ROADMAP N.3) the table ip6 lightbox comes after ip
+# lightbox, as it is to IPv6: what comes into the bridge from beyond it only
+# as an answer; what leaves it from subnet6 alone, masqueraded; for a box of
+# --net outside, in the set outside, the ranges that are no one's on the
+# internet and the host refused. What reaches the host from the bridge from
+# another address than subnet6's is neighbour discovery and nothing else, as
+# each box has a link-local address of its own. The bridge drops in its
+# output what the host would send it from an address of a box's.
+t_nft_setup_text6() {
+    got=$("$UNIT" firewall nft-setup6 10.9.5.0/16 10.9.0.1 br7 true fd3a:91c2:7e05::/64 | sed -n '/^table ip6 lightbox/,/^table bridge lightbox/p')
+    tab=$(printf '\t')
+    want="table ip6 lightbox {
+${tab}set outside {
+${tab}${tab}type ipv6_addr
+${tab}}
+${tab}set refused {
+${tab}${tab}type ipv6_addr
+${tab}${tab}flags interval
+${tab}}
+${tab}chain egress {
+${tab}}
+${tab}chain egress_host {
+${tab}}
+${tab}chain forward {
+${tab}${tab}type filter hook forward priority filter; policy accept;
+${tab}}
+${tab}chain input {
+${tab}${tab}type filter hook input priority filter; policy accept;
+${tab}}
+${tab}chain postrouting {
+${tab}${tab}type nat hook postrouting priority srcnat; policy accept;
+${tab}}
+}
+flush chain ip6 lightbox egress
+flush chain ip6 lightbox egress_host
+flush chain ip6 lightbox forward
+flush chain ip6 lightbox input
+flush chain ip6 lightbox postrouting
+flush set ip6 lightbox refused
+add element ip6 lightbox refused { ::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001::/32, 2001:2::/48, 2002::/16, fc00::/7, fe80::/10, fec0::/10, ff00::/8 }
+add rule ip6 lightbox forward oifname \"br7\" ct state established,related accept
+add rule ip6 lightbox forward oifname \"br7\" iifname != \"br7\" drop
+add rule ip6 lightbox forward iifname \"br7\" oifname != \"br7\" ip6 saddr != fd3a:91c2:7e05::/64 drop
+add rule ip6 lightbox forward iifname \"br7\" oifname != \"br7\" ip6 saddr @outside jump egress
+add rule ip6 lightbox input iifname \"br7\" ip6 saddr != fd3a:91c2:7e05::/64 meta l4proto != ipv6-icmp drop
+add rule ip6 lightbox input iifname \"br7\" ip6 saddr != fd3a:91c2:7e05::/64 icmpv6 type != { nd-neighbor-solicit, nd-neighbor-advert } drop
+add rule ip6 lightbox input iifname \"br7\" ip6 saddr @outside jump egress_host
+add rule ip6 lightbox egress ct state established,related return
+add rule ip6 lightbox egress ip6 daddr @refused meta l4proto tcp reject with tcp reset
+add rule ip6 lightbox egress ip6 daddr @refused reject with icmpv6 type admin-prohibited
+add rule ip6 lightbox egress_host ct state established,related return
+add rule ip6 lightbox egress_host icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } return
+add rule ip6 lightbox egress_host meta l4proto tcp reject with tcp reset
+add rule ip6 lightbox egress_host reject with icmpv6 type admin-prohibited
+add rule ip6 lightbox postrouting ip6 saddr fd3a:91c2:7e05::/64 oifname != \"br7\" masquerade
+table bridge lightbox {"
+    [ "$got" = "$want" ] || { printf '%s\n' "$got"; return 1; }
+    got=$("$UNIT" firewall nft-setup6 10.9.5.0/16 10.9.0.1 br7 true fd3a:91c2:7e05::/64 | grep 'bridge lightbox output')
+    [ "$got" = 'flush chain bridge lightbox output
+add rule bridge lightbox output meta obrname "br7" ether type ip ip saddr 10.9.0.0/16 ip saddr != 10.9.0.1 drop
+add rule bridge lightbox output meta obrname "br7" ether type ip6 ip6 saddr fd3a:91c2:7e05::/64 ip6 saddr != fd3a:91c2:7e05::1 drop' ] ||
+        { echo "the bridge's output:"; printf '%s\n' "$got"; return 1; }
+    # the IPv4 part as with ipv6 = false
+    got=$("$UNIT" firewall nft-setup6 10.9.5.0/16 10.9.0.1 br7 true fd3a:91c2:7e05::/64 | sed -n '1,/^table ip6 lightbox/p' | sed '$d')
+    four=$("$UNIT" firewall nft-setup 10.9.5.0/16 10.9.0.1 br7 true | sed -n '1,/^add table ip6 lightbox/p' | sed '$d')
+    [ "$got" = "$four" ] || { echo "the table ip lightbox is not as with ipv6 = false"; return 1; }
+    got=$("$UNIT" firewall nft-setup6 10.0.0.0/24 10.0.0.1 br0 false fd3a:91c2:7e05::/64 | grep -c masquerade)
+    [ "$got" = 0 ] || { echo "with ip_masq = false, masquerade rules: $got"; return 1; }
+    got=$("$UNIT" firewall nft-setup6 10.0.0.0/24 10.0.0.1 br0 true fd3a:91c2:7e05::/64 0x10/0xf0 | grep 'mark' | grep -c 'ip6 lightbox \(forward\|input\) meta mark & 0xf0 == 0x10 accept')
+    [ "$got" = 2 ] || { echo "bridge_accept_fwmark in the table ip6 lightbox: $got rules"; return 1; }
+    # each mark rule before the first of its chain that drops
+    "$UNIT" firewall nft-setup6 10.0.0.0/24 10.0.0.1 br0 true fd3a:91c2:7e05::/64 0x10 | awk '
+        /^add rule (ip|ip6|bridge) lightbox [a-z_]+ / { c = $3 " " $5 }
+        /^add rule .* accept$/ && / meta mark / { marked[c] = 1 }
+        /^add rule .* (drop|reject.*|jump .*)$/ && ($5 == "forward" || $5 == "input" || $5 == "output") && !marked[c] {
+            print "drops before its mark: " $0; bad = 1 }
+        END { exit bad }' || return 1
+}
+
+# The chains of ip6tables under firewall_backend = iptables, with ipv6 = true
+# (ROADMAP N.3): setup's text, as the table ip6 lightbox has it under
+# nftables. Into the bridge from beyond nothing new; out of it nothing from
+# a source not of subnet6; to the host from such a source, a box's
+# link-local one among them, neighbour discovery alone; for --net outside
+# the host's every address, anycast and multicast, and the ranges of IPv6
+# that are no one's on the internet, refused.
+t_firewall_setup_text6() {
+    got=$("$UNIT" firewall setup6 10.9.5.0/16 10.9.0.1 br7 true fd3a:91c2:7e05::/64)
+    want='*filter
+-F LIGHTBOX-FORWARD
+-A LIGHTBOX-FORWARD -i br7 -o br7 -j LIGHTBOX-LINKS
+-A LIGHTBOX-FORWARD -i br7 ! -o br7 ! -s fd3a:91c2:7e05::/64 -j DROP
+-A LIGHTBOX-FORWARD -i br7 ! -o br7 -j LIGHTBOX-EGRESS
+-A LIGHTBOX-FORWARD -i br7 -o br7 -j DROP
+-A LIGHTBOX-FORWARD -i br7 ! -o br7 -j ACCEPT
+-A LIGHTBOX-FORWARD -o br7 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A LIGHTBOX-FORWARD -o br7 -j DROP
+-F LIGHTBOX-INPUT
+-A LIGHTBOX-INPUT -i br7 -p ipv6-icmp --icmpv6-type neighbour-solicitation -j RETURN
+-A LIGHTBOX-INPUT -i br7 -p ipv6-icmp --icmpv6-type neighbour-advertisement -j RETURN
+-A LIGHTBOX-INPUT -i br7 ! -s fd3a:91c2:7e05::/64 -j DROP
+-A LIGHTBOX-INPUT -i br7 -j LIGHTBOX-EGRESS
+-F LIGHTBOX-OUTSIDE
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type LOCAL -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type LOCAL -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type ANYCAST -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type ANYCAST -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type MULTICAST -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type MULTICAST -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d ::/96 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d ::/96 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d ::ffff:0:0/96 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d ::ffff:0:0/96 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 64:ff9b::/96 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 64:ff9b::/96 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 64:ff9b:1::/48 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 64:ff9b:1::/48 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 100::/64 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 100::/64 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 2001::/32 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 2001::/32 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 2001:2::/48 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 2001:2::/48 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 2002::/16 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 2002::/16 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d fc00::/7 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d fc00::/7 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d fe80::/10 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d fe80::/10 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d fec0::/10 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d fec0::/10 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d ff00::/8 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d ff00::/8 -j REJECT --reject-with icmp6-adm-prohibited
+COMMIT
+*nat
+-F LIGHTBOX-POSTROUTING
+-A LIGHTBOX-POSTROUTING -s fd3a:91c2:7e05::/64 ! -o br7 -j MASQUERADE
+COMMIT'
+    [ "$got" = "$want" ] || { printf '%s\n' "$got"; return 1; }
+    got=$("$UNIT" firewall setup6 10.0.0.0/24 10.0.0.1 br0 false fd3a:91c2:7e05::/64 | grep -c MASQUERADE)
+    [ "$got" = 0 ] || { echo "with ip_masq = false, MASQUERADE rules: $got"; return 1; }
+    # into as much as setup gives it, with a bridge's name as long as Linux takes
+    got=$("$UNIT" firewall setup6 10.0.0.0/24 10.0.0.1 abcdefghijklmno true fd3a:91c2:7e05::/64 | tail -n 1)
+    [ "$got" = COMMIT ] || { echo "with a bridge of 15 characters: $got"; return 1; }
+}
+
+# A box of --net outside and --ipv6 under iptables (ROADMAP N.3): its chain
+# in ip6tables, of the same name as in iptables, which LIGHTBOX-EGRESS jumps
+# to for its IPv6 address; no rule for its name servers, which are IPv4's.
+# An address that is not one as lightbox writes it is refused.
+t_firewall_egress_text6() {
+    got=$("$UNIT" firewall egress6 web fd3a:91c2:7e05::5)
+    want='*filter
+:LO-5ea0e1194872 - [0:0]
+-A LO-5ea0e1194872 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A LO-5ea0e1194872 -j LIGHTBOX-OUTSIDE
+-A LIGHTBOX-EGRESS -s fd3a:91c2:7e05::5 -j LO-5ea0e1194872
+COMMIT'
+    [ "$got" = "$want" ] || { printf '%s\n' "$got"; return 1; }
+    got=$("$UNIT" firewall egress web 10.0.0.5 | sed -n 2p)
+    [ "$got" = ':LO-5ea0e1194872 - [0:0]' ] || { echo "the chain of IPv4 is another: $got"; return 1; }
+    for a in 10.0.0.5 fd3a::05 FD3A::5 'fd3a::5 -j ACCEPT' ''; do
+        got=$("$UNIT" firewall egress6 web "$a")
+        [ "$got" = "too long" ] || { echo "$a was taken:"; printf '%s\n' "$got"; return 1; }
+    done
+}
+
+# The rules of IPv6, loaded into a network namespace of a user namespace as
+# setup loads them, twice, with traffic through them: this namespace the
+# host, with the bridge; a box of --ipv6 on it; and a stand-in for what is
+# beyond the host on 2001:db8:1::/64, which the boxes' addresses mean
+# nothing to. $1: nft, the table ip6 lightbox, or xt, the chains of
+# ip6tables (ROADMAP N.3).
+ip6_rules_hold() {
+    kind=$1
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    for tool in ip nsenter python3; do
+        command -v "$tool" >/dev/null 2>&1 || { echo "no $tool to try it with"; return 77; }
+    done
+    unshare -r --net -- bash -c 'ip link add lbt-try type bridge' 2>/dev/null ||
+        { echo "a bridge cannot be made in a user namespace here"; return 77; }
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    if [ "$kind" = nft ]; then
+        command -v nft >/dev/null 2>&1 || { echo "no nft to try it with"; rm -rf -- "$dir"; return 77; }
+        probe='table ip6 lbtry {
+            chain p { type nat hook postrouting priority srcnat; masquerade; }
+            chain f { type filter hook forward priority filter; ct state established accept; meta l4proto tcp reject with tcp reset; reject with icmpv6 type admin-prohibited; }
+        }'
+        printf '%s\n' "$probe" | unshare -r --net -- nft -f - 2>/dev/null ||
+            { echo "nftables takes no table with NAT and rejects in a user namespace here: the kernel loads no module for one"
+              rm -rf -- "$dir"; return 77; }
+        "$UNIT" firewall nft-setup6 10.9.0.0/24 10.9.0.1 lbt0 true fd3a:91c2:7e05::/64 |
+            sed -n '/^table ip6 lightbox/,/^table bridge lightbox/p' | sed '$d' > "$dir/rules"
+        # the box's element of ip6 lightbox, as start puts it in from its record
+        record=$(printf 'nftables\n10.9.0.124\nip6 fd3a:91c2:7e05::7c\nx')
+        "$UNIT" nftegress add "${record%x}" | grep ' ip6 ' > "$dir/outside"
+    else
+        # ip6tables over nf_tables, which a user namespace may use where the
+        # kernel has the matches loaded; the legacy one with a lock of its own
+        x6=$(command -v ip6tables-nft || command -v ip6tables) &&
+            x6r=$(command -v ip6tables-nft-restore || command -v ip6tables-restore) ||
+            { echo "no ip6tables to try it with"; rm -rf -- "$dir"; return 77; }
+        export XTABLES_LOCKFILE="$dir/xtables.lock"
+        unshare -r --net -- sh -c '"$1" -A INPUT -m addrtype --dst-type LOCAL -m conntrack --ctstate ESTABLISHED -p tcp -j REJECT --reject-with tcp-reset &&
+            "$1" -A INPUT -p ipv6-icmp --icmpv6-type neighbour-solicitation -j REJECT --reject-with icmp6-adm-prohibited &&
+            "$1" -t nat -A POSTROUTING -j MASQUERADE' _ "$x6" 2>/dev/null ||
+            { echo "ip6tables takes no rules with addrtype, conntrack, NAT and rejects in a user namespace here: the kernel loads no module for them"
+              rm -rf -- "$dir"; return 77; }
+        "$UNIT" firewall setup6 10.9.0.0/24 10.9.0.1 lbt0 true fd3a:91c2:7e05::/64 > "$dir/rules"
+        "$UNIT" firewall egress6 x fd3a:91c2:7e05::7c > "$dir/outside"
+    fi
+    [ -s "$dir/rules" ] && [ -s "$dir/outside" ] || { echo "no rules, or no rules of the box's"; rm -rf -- "$dir"; return 1; }
+    cat > "$dir/sock.py" <<'PYEND'
+import socket, sys
+mode, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+if mode == "serve":
+    s = socket.socket(socket.AF_INET6)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, port)); s.listen(8)
+    while True:
+        c, a = s.accept(); print(a[0], flush=True); c.close()
+src = sys.argv[4] if len(sys.argv) > 4 else ""
+s = socket.socket(socket.AF_INET6); s.settimeout(2)
+try:
+    if src: s.bind((src, 0))
+    if "%" in host:
+        a, scope = host.split("%"); s.connect((a, port, 0, socket.if_nametoindex(scope)))
+    else:
+        s.connect((host, port))
+    print("connected")
+except ConnectionRefusedError: print("reset")
+except socket.timeout: print("dropped")
+except OSError as e: print("error:", e.strerror)
+PYEND
+    # shellcheck disable=SC2016     # the script is for the shell in the namespaces
+    unshare -r --net -- bash -c '
+        U=$1 D=$2 K=$3 X6=$4 X6R=$5
+        hold() { unshare --net -- sleep 60 >/dev/null 2>&1 </dev/null & echo $!; }
+        box=$(hold); out=$(hold)
+        for p in $box $out; do
+            i=0
+            until [ -n "$(readlink /proc/$p/ns/net 2>/dev/null)" ] && [ "$(readlink /proc/$p/ns/net)" != "$(readlink /proc/self/ns/net)" ]; do
+                i=$((i + 1)); [ $i -lt 50 ] || exit 1; sleep 0.1
+            done
+        done
+        inbox() { nsenter -t "$box" -n "$@"; }
+        inout() { nsenter -t "$out" -n "$@"; }
+        # as setup puts them in: the table; or the chains, their rules and
+        # the jumps to them
+        load() {
+            if [ "$K" = nft ]; then nft -f "$D/rules"; return; fi
+            for c in LIGHTBOX-USER LIGHTBOX-LINKS LIGHTBOX-EGRESS LIGHTBOX-OUTSIDE LIGHTBOX-INPUT LIGHTBOX-FORWARD; do
+                "$X6" -n -L "$c" >/dev/null 2>&1 || "$X6" -N "$c" || return 1
+            done
+            "$X6" -t nat -n -L LIGHTBOX-POSTROUTING >/dev/null 2>&1 || "$X6" -t nat -N LIGHTBOX-POSTROUTING || return 1
+            "$X6R" --noflush < "$D/rules" || return 1
+            "$X6" -C FORWARD -j LIGHTBOX-FORWARD 2>/dev/null || "$X6" -I FORWARD 1 -j LIGHTBOX-FORWARD || return 1
+            "$X6" -C INPUT -j LIGHTBOX-INPUT 2>/dev/null || "$X6" -I INPUT 1 -j LIGHTBOX-INPUT || return 1
+            "$X6" -t nat -C POSTROUTING -j LIGHTBOX-POSTROUTING 2>/dev/null ||
+                "$X6" -t nat -I POSTROUTING 1 -j LIGHTBOX-POSTROUTING
+        }
+        # a rule of the forward chain taken out, by a word of it
+        unrule() {
+            if [ "$K" = nft ]; then
+                nft delete rule ip6 lightbox forward handle "$(nft -a list chain ip6 lightbox forward | awk -v w="$1" "index(\$0, w) { print \$NF }")"
+            else
+                "$X6" -S LIGHTBOX-FORWARD | awk -v w="$2" "index(\$0, w) { sub(/^-A /, \"\"); print }" |
+                    while read -r rule; do eval "\"\$X6\" -D $rule"; done
+            fi
+        }
+        bad=0
+        step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
+        ip link set lo up
+        # the bridge, the port and eth0 as setup, start and init make them,
+        # their MAC addresses and neighbours pinned (ROADMAP N.4)
+        step bridge lbt0 10.9.0.1; step addr lbt0 10.9.0.1 24; step up lbt0
+        echo 0 > /proc/sys/net/ipv6/conf/lbt0/accept_dad
+        step addr6 lbt0 fd3a:91c2:7e05::1 64
+        "$U" ipv6on "$box" >/dev/null
+        step veth vb-x eth0 "$box" 10.9.0.124; step attach vb-x lightbox:x lbt0; step pin vb-x 10.9.0.124; step up vb-x
+        step neigh lbt0 10.9.0.124 fd3a:91c2:7e05::7c
+        inbox "$U" rtnl inside 10.9.0.124 24 10.9.0.1 fd3a:91c2:7e05::7c fd3a:91c2:7e05::1 >/dev/null
+        ip link add wan0 type veth peer name eth0 netns "$out"
+        ip addr add 2001:db8:1::1/64 dev wan0 nodad && ip link set wan0 up
+        inout ip link set lo up && inout ip addr add 2001:db8:2::1/128 dev lo
+        inout ip addr add 2001:db8:1::2/64 dev eth0 nodad && inout ip link set eth0 up
+        ip -6 route add default via 2001:db8:1::2 dev wan0
+        inout ip -6 route add fd3a:91c2:7e05::/64 via 2001:db8:1::1
+        echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+        load && load || { echo "the rules are not taken, twice"; bad=1; }
+        python3 -I "$D/sock.py" serve :: 8080 > "$D/host.peers" 2>&1 &
+        inout python3 -I "$D/sock.py" serve :: 8080 > "$D/out.peers" 2>&1 &
+        inbox python3 -I "$D/sock.py" serve :: 8080 > "$D/box.peers" 2>&1 &
+        i=0
+        until inbox python3 -I "$D/sock.py" connect fd3a:91c2:7e05::1 8080 | grep -q connected; do
+            i=$((i + 1)); [ $i -lt 20 ] || { echo "the host does not listen"; break; }; sleep 0.2
+        done
+        ll=$(ip -o -6 addr show dev lbt0 scope link | awk "{ sub(\"/.*\", \"\", \$4); print \$4 }")
+        try() { # what to where [from] wanted
+            got=$(inbox python3 -I "$D/sock.py" connect "$2" 8080 $3)
+            printf "%-46s %s\n" "$1" "$got"
+            [ "$got" = "$4" ] || { echo "   not $4"; bad=1; }
+        }
+        echo "-- --net nat"
+        try "beyond the host" 2001:db8:2::1 "" connected
+        [ "$(tail -n 1 "$D/out.peers")" = 2001:db8:1::1 ] || { echo "   seen beyond from $(tail -n 1 "$D/out.peers"), not the host"; bad=1; }
+        try "the host, at the gateway" fd3a:91c2:7e05::1 "" connected
+        try "the host, at its link-local address" "$ll%eth0" "" dropped
+        # from beyond, to the box: nothing, and not for want of a route
+        got=$(inout python3 -I "$D/sock.py" connect fd3a:91c2:7e05::7c 8080)
+        printf "%-46s %s\n" "from beyond, to the box" "$got"
+        [ "$got" = dropped ] || { echo "   not dropped"; bad=1; }
+        unrule "iifname != \"lbt0\" drop" "FORWARD -o lbt0 -j DROP"
+        got=$(inout python3 -I "$D/sock.py" connect fd3a:91c2:7e05::7c 8080)
+        printf "%-46s %s\n" "from beyond, to the box, without its rule" "$got"
+        [ "$got" = connected ] || { echo "   not connected"; bad=1; }
+        load
+        # a source of its own, as one of --privileged could give itself,
+        # with a way back to it: dropped, and not for want of one
+        inbox ip addr add fd3b::5/128 dev eth0 nodad; ip -6 route add fd3b::5 dev lbt0
+        inout ip -6 route add fd3b::/16 via 2001:db8:1::1
+        try "beyond, from fd3b::5" 2001:db8:2::1 fd3b::5 dropped
+        unrule "saddr != fd3a" "! -s fd3a:91c2:7e05::/64"
+        try "beyond, from fd3b::5, without its rule" 2001:db8:2::1 fd3b::5 connected
+        load
+        inbox ip addr del fd3b::5/128 dev eth0
+        echo "-- --net outside"
+        if [ "$K" = nft ]; then nft -f "$D/outside"; else "$X6R" --noflush < "$D/outside"; fi ||
+            { echo "the rules of the box of --net outside are not taken"; bad=1; }
+        try "beyond the host" 2001:db8:2::1 "" connected
+        try "the host, at the gateway" fd3a:91c2:7e05::1 "" reset
+        try "the host, at its link-local address" "$ll%eth0" "" dropped
+        try "6to4, refused" 2002::1 "" reset
+        try "a unique local address, refused" fd99::1 "" reset
+        kill $box $out $(jobs -p) 2>/dev/null
+        exit $bad' _ "$UNIT" "$dir" "$kind" "${x6:-}" "${x6r:-}"
+    rc=$?
+    rm -rf -- "$dir"
+    return $rc
+}
+
+t_nft_ip6_table_holds() { ip6_rules_hold nft; }
+
+# The same of the chains of ip6tables, under firewall_backend = iptables.
+t_ip6tables_rules_hold() { ip6_rules_hold xt; }
 
 # A container's links under nftables: a record of the pairs of ports, each
 # once, and from it the elements of the set, both ways of each pair. Removal
@@ -2556,6 +3120,35 @@ delete element ip lightbox outside_dns { 10.199.0.5 . 10.0.0.2, 10.199.0.5 . 1.1
     done
 }
 
+# A box of --net outside and --ipv6: its record has its IPv6 address after
+# its IPv4 one, and the set outside of ip6 lightbox gets it. Its IPv6
+# address in no other place and in no other form is refused.
+t_nft_egress_ipv6() {
+    nl='
+'
+    got=$("$UNIT" firewall nft-egress6 fd3a:91c2:7e05::/64 10.0.0.124 10.0.0.2 1.1.1.1)
+    [ "$got" = 'nftables
+10.0.0.124
+ip6 fd3a:91c2:7e05::7c
+10.0.0.2
+1.1.1.1' ] || { printf '%s\n' "$got"; return 1; }
+    got=$("$UNIT" nftegress add "$got$nl")
+    [ "$got" = 'add element ip lightbox outside { 10.0.0.124 }
+add element ip6 lightbox outside { fd3a:91c2:7e05::7c }
+add element ip lightbox outside_dns { 10.0.0.124 . 10.0.0.2, 10.0.0.124 . 1.1.1.1 }' ] || { printf '%s\n' "$got"; return 1; }
+    got=$("$UNIT" nftegress remove "nftables${nl}10.0.0.124${nl}ip6 fd3a:91c2:7e05::7c${nl}")
+    [ "$got" = 'add element ip lightbox outside { 10.0.0.124 }
+add element ip6 lightbox outside { fd3a:91c2:7e05::7c }
+delete element ip lightbox outside { 10.0.0.124 }
+delete element ip6 lightbox outside { fd3a:91c2:7e05::7c }' ] || { printf '%s\n' "$got"; return 1; }
+    for wrong in "ip6 fd3a::2${nl}10.0.0.2" "10.0.0.2${nl}ip6 fd3a::2${nl}ip6 fd3a::3" "10.0.0.2${nl}ip6 FD3A::2" \
+                 "10.0.0.2${nl}ip6 fd3a:0::2" "10.0.0.2${nl}ip6 10.0.0.3" "10.0.0.2${nl}ip6 fd3a::2 }" \
+                 "10.0.0.2${nl}ip6 " "10.0.0.2${nl}1.1.1.1${nl}ip6 fd3a::2" "10.0.0.2${nl}ip6  fd3a::2"; do
+        got=$("$UNIT" nftegress add "nftables${nl}${wrong}${nl}")
+        [ "$got" = refused ] || { printf 'record %s: %s\n' "$wrong" "$got"; return 1; }
+    done
+}
+
 t_limits() {
     bad=0
     expect() { # kind, text, expected
@@ -2582,8 +3175,8 @@ privileged=1'; do
     expect cpu 1.5 'quota 150000'
     expect cpu 0.01 'quota 1000'
     expect cpu 512 'quota 51200000'
-    expect cpu 02 'quota 200000'
-    for text in '' 0 0.0 0.00 0.001 0.125 .5 1. 1.x -1 +1 512.01 513 1024 1e3 abc '1 ' 1,5; do
+    # no zero in front of a digit, as no number lightbox reads has one
+    for text in '' 0 0.0 0.00 0.001 0.125 .5 1. 1.x -1 +1 512.01 513 1024 1e3 abc '1 ' 1,5 02 00.5 007; do
         expect cpu "$text" refused
     done
     expect oom 0 'score 0'
@@ -2688,6 +3281,8 @@ io 8:0 rbps=1048576
 swap 1G
 base -
 ttl -
+restart no
+log_size -
 id -
 profile -
 workdir -
@@ -2786,18 +3381,20 @@ config_net_keys() {
 t_config_net_keys() { in_config_dir config_net_keys; }
 
 # ttl= (ROADMAP 8.8) is a duration as exec --timeout takes one, kept as it was
-# written, and once at most; without it, none.
+# written, and once at most; without it, none. One that 0.11 wrote with zeros
+# in front of its number is still read, as the same duration.
 config_ttl_key() {
     head='version=1\nmem=64M\npids=32\ncpu=1\noom_score=0\n'
     # shellcheck disable=SC2059     # the head is a format of its own
     conf() { printf "$head$1" > "$D/web/.conf"; got=$(config); printf '%s\n' "$got"; }
     conf ''
     printf '%s\n' "$got" | grep -qx 'ttl -' || return 1
-    for pair in '2s:2000' '30m:1800000' '1.5h:5400000' '90:90000' '365d:31536000000'; do
+    for pair in '2s:2000' '30m:1800000' '1.5h:5400000' '90:90000' '365d:31536000000' '1ms:1' '500ms:500' \
+                '05m:300000' '007:7000' '00.5:500' '0365d:31536000000'; do
         conf "ttl=${pair%%:*}\\n"
         printf '%s\n' "$got" | grep -qx "ttl ${pair%%:*} ${pair##*:}" || { echo "ttl=${pair%%:*}"; return 1; }
     done
-    for wrong in '' 0 0s 1ms 366d -1 2x '2 s' .5; do
+    for wrong in '' 0 0s 00 00s 0ms 0366d 366d -1 2x '2 s' .5 1.5ms 1m30s; do
         conf "ttl=$wrong\\n"
         [ "$got" = "refused: $D/web/.conf: line 6: ttl is not a duration from 1 ms to 365 days, such as 30m or 8h" ] ||
             { echo "ttl=$wrong"; return 1; }
@@ -2806,6 +3403,73 @@ config_ttl_key() {
     case $got in "refused: $D/web/.conf: line 7: "*) ;; *) return 1 ;; esac
 }
 t_config_ttl_key() { in_config_dir config_ttl_key; }
+
+# restart= (ROADMAP M.2) is no, always, on-failure or on-failure:<n> of 1 to
+# 1000, once at most; without it, no. on-failure alone is 5 tries.
+config_restart_key() {
+    head='version=1\nmem=64M\npids=32\ncpu=1\noom_score=0\n'
+    # shellcheck disable=SC2059     # the head is a format of its own
+    conf() { printf "$head$1" > "$D/web/.conf"; got=$(config); printf '%s\n' "$got"; }
+    conf ''
+    printf '%s\n' "$got" | grep -qx 'restart no' || return 1
+    for pair in 'no=no' 'always=always' 'on-failure=on-failure:5' 'on-failure:1=on-failure:1' \
+                'on-failure:1000=on-failure:1000'; do
+        conf "restart=${pair%%=*}\\n"
+        printf '%s\n' "$got" | grep -qx "restart ${pair#*=}" || { echo "restart=${pair%%=*}"; return 1; }
+    done
+    for wrong in '' No ALWAYS yes on-failure: on-failure:0 on-failure:01 on-failure:1001 on-failure:-1 \
+                 'on-failure:2 ' on-failure:x unless-stopped; do
+        conf "restart=$wrong\\n"
+        [ "$got" = "refused: $D/web/.conf: line 6: restart is not no, always, on-failure or on-failure:<n> of 1 to 1000" ] ||
+            { echo "restart=$wrong"; return 1; }
+    done
+    conf 'restart=always\nrestart=no\n'
+    case $got in "refused: $D/web/.conf: line 7: "*) ;; *) return 1 ;; esac
+}
+t_config_restart_key() { in_config_dir config_restart_key; }
+
+# log_size= (ROADMAP M.3) is a size of 1M or more, or max, once at most;
+# without it, lightbox.conf's.
+config_log_size_key() {
+    head='version=1\nmem=64M\npids=32\ncpu=1\noom_score=0\n'
+    # shellcheck disable=SC2059     # the head is a format of its own
+    conf() { printf "$head$1" > "$D/web/.conf"; got=$(config); printf '%s\n' "$got"; }
+    conf ''
+    printf '%s\n' "$got" | grep -qx 'log_size -' || return 1
+    for size in 1M 1024K 16M 16m 2G max; do
+        conf "log_size=$size\\n"
+        printf '%s\n' "$got" | grep -qx "log_size $size" || { echo "log_size=$size"; return 1; }
+    done
+    for wrong in '' 0 1023K 512 16X -1M ' 16M' MAX; do
+        conf "log_size=$wrong\\n"
+        [ "$got" = "refused: $D/web/.conf: line 6: log_size is not a size of 1M or more, such as 16M, or max" ] ||
+            { echo "log_size=$wrong"; return 1; }
+    done
+    conf 'log_size=4M\nlog_size=8M\n'
+    case $got in "refused: $D/web/.conf: line 7: "*) ;; *) return 1 ;; esac
+}
+t_config_log_size_key() { in_config_dir config_log_size_key; }
+
+# The wait before a box is started again (ROADMAP M.2): 1 s, doubled with
+# each restart in a row, 60 s at most; a run of 60 s or more begins the row
+# again. on-failure counts its tries and gives up; an end by --ttl, and an
+# exit of 0 under on-failure, are not followed by a restart.
+t_restart_backoff() {
+    for line in 'always exited 0 0=wait 1000 after 0' 'always failed 0 3=wait 8000 after 3' \
+                'always failed 0 6=wait 60000 after 6' 'always failed 0 9=wait 60000 after 9' \
+                'always failed 59999 9=wait 60000 after 9' 'always failed 60000 9=wait 1000 after 0' \
+                'always exited 0 -4=wait 1000 after 0' \
+                'on-failure failed 0 0=wait 1000 after 0' 'on-failure failed 0 4=wait 16000 after 4' \
+                'on-failure failed 100 5=given up' 'on-failure failed 60000 5=wait 1000 after 0' \
+                'on-failure exited 0 0=none' 'on-failure:2 failed 0 1=wait 2000 after 1' \
+                'on-failure:2 failed 0 2=given up' 'always expired 0 0=none' 'on-failure expired 0 0=none' \
+                'no failed 0 0=none' 'no exited 0 0=none' 'on-failure:0 failed 0 0=refused' \
+                'sometimes failed 0 0=refused'; do
+        # shellcheck disable=SC2086     # the arguments, split
+        got=$("$UNIT" backoff ${line%%=*} 2>&1)
+        [ "$got" = "${line#*=}" ] || { echo "backoff ${line%%=*}: $got"; return 1; }
+    done
+}
 
 # id= (ROADMAP 8.9) is 16 lowercase hex digits, once at most; without it,
 # none, as for a box made before boxes had one.
@@ -2942,6 +3606,8 @@ io -
 swap -
 base -
 ttl -
+restart no
+log_size -
 id -
 profile -
 workdir -
@@ -2959,6 +3625,13 @@ pids max
 cpu 2
 oom_score 0
 '*) ;; *) return 1 ;; esac
+    # a cpu= that 0.11 kept as --cpu was typed, with zeros in front, is read
+    # without them
+    for pair in 02=2 002=2 00.5=0.5 010.25=10.25; do
+        printf 'version=1\nmem=1G\npids=max\ncpu=%s\noom_score=0\n' "${pair%%=*}" > "$D/web/.conf"
+        got=$(config nodefaults)
+        printf '%s\n' "$got" | grep -qx "cpu ${pair#*=}" || { echo "cpu=${pair%%=*}: $got"; return 1; }
+    done
     # each limit by itself: the file lacks it, and its default is the one named
     for missing in mem pids cpu oom_score; do
         printf 'version=1\nmem=1G\npids=max\ncpu=2\noom_score=0\n' | grep -v "^$missing=" > "$D/web/.conf"
@@ -2995,6 +3668,7 @@ config_strict() {
     refuses 'line 2: mem is not *'                      version=1 mem=0100M
     refuses 'line 2: pids is not *'                     version=1 pids=123456789
     refuses 'line 2: cpu is not *'                      version=1 cpu=1024
+    refuses 'line 2: cpu is not *'                      version=1 cpu=00
     refuses 'line 2: oom_score is not *'                version=1 oom_score=12abc
     refuses 'line 2: swap is not *'                     version=1 swap=lots
     refuses 'line 2: swap is not *'                     version=1 swap=064M
@@ -3078,6 +3752,8 @@ io -
 swap -
 base -
 ttl -
+restart no
+log_size -
 id -
 profile -
 workdir -
@@ -3115,7 +3791,7 @@ vol=/srv/data:/data
 link=db' ] || { echo "the file is not what was put in"; bad=1; }
     [ "$(stat -c %a "$D/web/.conf")" = 600 ] || { echo "the file's mode is $(stat -c %a "$D/web/.conf")"; bad=1; }
     got=$(config | tr '\n' ' ')
-    case $got in 'version 1 mem 1G pids max cpu 0.25 oom_score 500 '*'seccomp deny net nat dns - io 8:0 wbps=1024 swap 64M base - ttl - id - profile - workdir - userns - vol /srv/data -> /data rw link db ') ;;
+    case $got in 'version 1 mem 1G pids max cpu 0.25 oom_score 500 '*'seccomp deny net nat dns - io 8:0 wbps=1024 swap 64M base - ttl - restart no log_size - id - profile - workdir - userns - vol /srv/data -> /data rw link db ') ;;
         *) echo "read back: $got"; bad=1 ;; esac
     # --ttl as it was given, read back as the same duration
     got=$(written mem=1G pids=max cpu=1 ttl=1.5h)
@@ -3123,6 +3799,12 @@ link=db' ] || { echo "the file is not what was put in"; bad=1; }
         { echo "a ttl: $got"; cat "$D/web/.conf"; bad=1; }
     got=$(written mem=1G pids=max cpu=1 'ttl=1.5h ')
     case $got in 'refused: '*) ;; *) echo "written with a ttl that is not one: $got"; bad=1 ;; esac
+    # --log-size as it was given; one that is not a size of 1M or more is not written
+    got=$(written mem=1G pids=max cpu=1 log_size=4M)
+    [ "$got" = written ] && grep -qx 'log_size=4M' "$D/web/.conf" && config | grep -qx 'log_size 4M' ||
+        { echo "a log_size: $got"; cat "$D/web/.conf"; bad=1; }
+    got=$(written mem=1G pids=max cpu=1 log_size=1K)
+    case $got in 'refused: '*) ;; *) echo "written with a log_size under 1M: $got"; bad=1 ;; esac
     # the id create drew, read back as written; one that is not an id is not written
     got=$(written mem=1G pids=max cpu=1 id=0123456789abcdef)
     [ "$got" = written ] && grep -qx 'id=0123456789abcdef' "$D/web/.conf" && config | grep -qx 'id 0123456789abcdef' ||
@@ -3159,7 +3841,7 @@ link=db' ] || { echo "the file is not what was put in"; bad=1; }
     case $got in 'refused: '*) ;; *) echo "written with a carriage return: $got"; bad=1 ;; esac
     # values that are one line and still not what a reader takes, or takes as they are
     for value in mem=lots mem=0100M mem= pids=0 pids= cpu=1024 cpu= 'link=a b' link= swap=lots swap=00 \
-                 io=8:0 'io=8:0 rbps=01' 'io=8:0 xbps=1' ttl=0 ttl=2x ttl=1ms \
+                 io=8:0 'io=8:0 rbps=01' 'io=8:0 xbps=1' ttl=0 ttl=2x ttl=0ms ttl=1.5ms \
                  src=/srv/ src=/srv/../etc src=srv src=/proc/1; do
         case $value in src=*) got=$(written "$value" dst=/data) ;; *) got=$(written "$value") ;; esac
         case $got in 'refused: '*) ;; *) echo "written with $value: $got"; bad=1 ;; esac
@@ -3418,7 +4100,6 @@ check 'capturing a missing program gives an empty string'        t_capture_of_mi
 
 check 'tools run with a fixed PATH and nothing else'             t_environment
 check 'a signal the caller blocks is not blocked in the tool'    t_signal_mask_cleared
-check 'wait statuses decode as a shell reports them'             t_status_decoding
 
 check 'a mount gets the flags and the data it was given'         t_mount_with_flags_and_data
 check 'changing a mount keeps the restrictions it has'           t_mount_change_keeps_restrictions
@@ -3437,7 +4118,10 @@ check 'paths of /proc and /sys are masked or made read-only'     t_paths_are_mas
 
 check 'IPv6 is switched off in another network namespace'        t_ipv6_switched_off
 check 'a namespace that cannot be joined is an error'            t_ipv6_failure_is_an_error
+check 'IPv6 for --ipv6: on, and nothing of it but its address'     t_ipv6_set_up
 check 'rtnetlink makes the bridge, the pair, the port and eth0 as ip made them' t_rtnl_makes_what_ip_made
+check 'rtnetlink gives a box of --ipv6 its IPv6 address and route, and the bridge its own' t_rtnl_gives_ipv6
+check 'rtnetlink pins a box to its port, and its neighbours and the host'"'"'s to their MAC addresses' t_rtnl_pins_a_box
 check 'rtnetlink finds interfaces by name and alias, and answers a refusal with its errno' t_rtnl_reads_and_refuses
 
 check 'init reports ready, then the end of a hook it does not have' t_handshake_without_hook
@@ -3493,7 +4177,7 @@ check 'a command gets every argument, its directory, and what follows --' t_comm
 check 'exec'"'"'s options are checked, and a missing value names its option' t_command_options_are_checked
 
 check 'a number of seconds is digits within the limit'           t_seconds
-check "a duration is exec's --timeout, from 1 ms to 365 days, in s, m, h or d" t_duration
+check "a duration is exec's --timeout, from 1 ms to 365 days, in ms, s, m, h or d" t_duration
 check "a .runner names a run by its PID and start time, and nothing else does" t_runner_record
 check "the audit log's strings are ASCII, and give back the bytes they were, UTF-8 or not" t_audit_json
 check "the audit log's time is UTC, to the millisecond, from 1970 to 9999" t_audit_time
@@ -3513,8 +4197,14 @@ check 'a record of link rules names a chain of lightbox'"'"'s or is refused' t_l
 check 'a container'"'"'s link rules are a chain of its own, by port and not address' t_firewall_links_text
 check 'setup'"'"'s rules: links between ports, out by any interface, masquerade if set' t_firewall_setup_text
 check 'nftables: setup'"'"'s two tables, flushed chains, a set of links that is kept' t_nft_setup_text
+check 'nftables: the table ip6 lightbox, and the bridge'"'"'s output, with ipv6 = true' t_nft_setup_text6
+check 'the table ip6 lightbox, loaded twice, holds a box'"'"'s IPv6 traffic as it says' t_nft_ip6_table_holds
+check 'iptables: the chains of ip6tables of setup, with ipv6 = true' t_firewall_setup_text6
+check 'iptables: the chain of ip6tables of a box of --net outside and --ipv6' t_firewall_egress_text6
+check 'the chains of ip6tables, loaded twice, hold a box'"'"'s IPv6 traffic as they say' t_ip6tables_rules_hold
 check '--net outside under iptables: a chain of the container'"'"'s own, its name servers and the rest refused' t_firewall_egress_text
 check '--net outside under nftables: a record of the address and name servers, and the sets'"'"' elements' t_nft_egress_text
+check '--net outside and --ipv6: the record'"'"'s IPv6 line, and the element of ip6 lightbox' t_nft_egress_ipv6
 check '--net proxy under iptables: its proxy'"'"'s port of the gateway, the rest refused, and no link' t_firewall_proxy_text
 check '--net proxy under nftables: a record of the address, the proxy and the port, and the sets'"'"' elements' t_nft_proxy_text
 check 'a start puts in links and --net outside as one table, the chains before the rules' t_firewall_both_text
@@ -3527,12 +4217,17 @@ check 'doctor asks for Linux 5.10 or later, read from the release'     t_kernel_
 check 'an address is four numbers and three dots, and no zero in front' t_addresses_are_strict
 check 'subnet and gw are one network, and an address on it is one a container can have' t_network_settings
 check 'no prefix is written into the source: subnet gives it'      t_no_prefix_of_its_own
+check 'IPv6 addresses read and written as RFC 5952 has them'     t_ipv6_text
+check 'subnet6 is a /64 of fd00::/8; a box'"'"'s address ends as its IPv4 one' t_subnet6
 check 'a .conf is read into one structure, whole'                t_config_is_read_whole
 check 'what a .conf leaves out is the default, if that is usable' t_config_defaults
 check 'userns=1 is read with a uid_start and a gid_start, and refused without' t_config_userns_keys
 check 'seccomp= is allow or deny, and the deny-list without it' t_config_seccomp_key
 check 'net= is nat, outside or none, nat without it, and dns= up to three addresses' t_config_net_keys
 check 'ttl= is a duration from 1 ms to 365 days, once at most, and none without it' t_config_ttl_key
+check 'restart= is no, always or on-failure[:<n>], once at most, and no without it' t_config_restart_key
+check 'log_size= is a size of 1M or more or max, once at most, and lightbox.conf'"'"'s without it' t_config_log_size_key
+check 'the wait before a restart doubles from 1 s to 60 s, and on-failure gives up after its tries' t_restart_backoff
 check 'id= is 16 lowercase hex digits, once at most, and none without it' t_config_id_key
 check 'profile= is agent and workdir= an absolute path, each once at most, and none without them' t_config_profile_keys
 check 'a new container gets the first range of /etc/subuid and /etc/subgid that is free' t_userns_ranges
@@ -3550,9 +4245,9 @@ check 'the device program lets a container open its own devices and nothing else
 
 # ─── Images (ROADMAP Track I) ───────────────────────────────────────────────
 
-# I.1: a blob of an image is named by its SHA-256. The harness gives a file to
-# sha256_update in pieces of a given length, as a layer is hashed while it is
-# written.
+# I.1: a blob of an image is named by its SHA-256, lightc's since L.3. The harness
+# gives a file to lc_sha256_add in pieces of a given length, as a layer is
+# hashed while it is written.
 t_sha256() {
     D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
     bad=0
@@ -4662,68 +5357,111 @@ t_json_python() {
 }
 check "what Python's reader takes of 3000 texts, and gives, is what this one does" t_json_python
 
-# I.6: a layer that is compressed is unpacked by the host's gzip, which reads
-# what somebody else wrote. What it runs under: nobody's ids and no group
-# besides, no capability in any set, no new privilege, a seccomp filter, and
-# a network of its own with nothing in it but its loopback. Since I.12 the
-# filter is gzip's own, which leaves it its calls and no other program: what
-# it runs under is seen through gzip itself, which with -dcf gives a file
-# that is not compressed as it is, here those of /proc of its own process. A
-# shell does not get as far as a second program.
-tool_sandbox_case() {
-    status() { "$UNIT" tool-sandbox "$GZIP" -dcf /proc/self/status 2>&1 | tr -s "\t" " "; }
-    out=$(status | grep -E "^(Uid|Gid|Groups|Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs|Seccomp):")
-    printf "%s\n" "$out"
-    [ "$out" = "Uid: 65534 65534 65534 65534
-Gid: 65534 65534 65534 65534
-Groups: 
-CapInh: 0000000000000000
-CapPrm: 0000000000000000
-CapEff: 0000000000000000
-CapBnd: 0000000000000000
-CapAmb: 0000000000000000
-NoNewPrivs: 1
-Seccomp: 2" ] || { echo "a host tool is not held to that"; exit 1; }
-    links=$("$UNIT" tool-sandbox "$GZIP" -dcf /proc/self/net/dev 2>&1 | sed -n "s/^ *\([^ :]*\):.*/\1/p" | paste -sd" " -)
-    [ "$links" = lo ] || { echo "a host tool has more of a network than a loopback: $links"; exit 1; }
-    # what is no root of its own may not read what root may
-    echo secret > "$D/roots" && chmod 600 "$D/roots"
-    out=$("$UNIT" tool-sandbox "$GZIP" -dcf "$D/roots" 2>&1) && { echo "a host tool read a file of root's: $out"; exit 1; }
-    case $out in *secret*) echo "a host tool read a file of root's"; exit 1 ;; esac
-    # it unpacks what it is there for, from its standard input to its standard output
-    printf "layer\n%.0s" $(seq 1 3000) | gzip -c > "$D/layer.gz" && chmod 644 "$D/layer.gz" && chmod 755 "$D"
-    [ "$("$UNIT" tool-sandbox "$GZIP" -dc < "$D/layer.gz" | wc -l)" = 3000 ] || { echo "gzip does not unpack under its filter"; exit 1; }
-    # and no second program is started: the path it was given is the one execve takes
-    out=$("$UNIT" tool-sandbox "$SH" -c "exec \"$SH\" -c \"echo second\"" 2>&1)
-    printf "%s\n" "$out" | tail -n 1
-    case $out in *second*) echo "a second program was started under the filter of a host tool"; exit 1 ;; esac
-    exit 0
+# L.3: a layer that is compressed is unpacked by the inflater, lightc's gzip
+# decoder in a child that can do nothing else, where the host's gzip was. It
+# gives what gzip -dc gives: of one member, with a name in its header or
+# none, of two, which are one stream, and of one with zeros after it, as a
+# tar archive is padded. What is not gzip, or is wrong, is refused, with
+# where: the first byte after a member that begins no other, the fourth
+# byte of a CRC-32 that does not match, and for a blob that ends before its
+# stream does, an empty one too, its end. What it gave until then is what
+# the stream gave; the process that unpacks holds it to its digest.
+t_inflate() {
+    command -v gzip >/dev/null || { echo "no gzip here to make the streams with"; return 77; }
+    local D size byte bad=0
+    D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    seq 1 100000 > "$D/text" && head -c 1048576 /dev/urandom > "$D/random" &&
+        gzip -c "$D/text" > "$D/named.gz" && gzip -c < "$D/random" > "$D/random.gz" &&
+        cat "$D/named.gz" "$D/random.gz" > "$D/two.gz" && cat "$D/text" "$D/random" > "$D/two" &&
+        { cat "$D/named.gz" && head -c 10240 /dev/zero; } > "$D/zeros.gz" &&
+        { cat "$D/named.gz" && printf more; } > "$D/more.gz" || { rm -rf -- "$D"; return 1; }
+    size=$(stat -c %s "$D/named.gz")
+    head -c $((size - 12)) "$D/named.gz" > "$D/cut.gz" && : > "$D/empty" && cp "$D/named.gz" "$D/crc.gz" &&
+        byte=$(od -An -tu1 -j $((size - 8)) -N 1 "$D/crc.gz" | tr -d ' ') &&
+        printf "$(printf '\\%03o' $((byte ^ 255)))" | dd of="$D/crc.gz" bs=1 seek=$((size - 8)) conv=notrunc status=none ||
+        { rm -rf -- "$D"; return 1; }
+    expect() { # file, what it gives (a file, or <file for the start of one), how, offset
+        local rc got
+        "$UNIT" inflate "$D/$1" > "$D/out" 2> "$D/err"
+        rc=$?
+        printf '%s: exit %s, %s\n' "$1" "$rc" "$(sed -n 3p "$D/err")"
+        got=$(sed -n 2p "$D/err")
+        [ "$got" = "$3 $4" ] || { echo "  that is $got, and not $3 $4"; bad=1; }
+        [ "$rc" = "$([ "$3" = ok ] && echo 0 || echo 1)" ] || { echo "  exit $rc"; bad=1; }
+        case $2 in
+            "<"*) head -c "$(stat -c %s "$D/out")" "$D/${2#<}" | cmp -s - "$D/out" || { echo "  what it gave is not the start of ${2#<}"; bad=1; } ;;
+            *) cmp -s "$D/out" "$D/$2" || { echo "  what it gave is not $2"; bad=1; } ;;
+        esac
+    }
+    expect named.gz text ok "$size"
+    expect random.gz random ok "$(stat -c %s "$D/random.gz")"
+    expect two.gz two ok "$(stat -c %s "$D/two.gz")"
+    expect zeros.gz text ok $((size + 10240))
+    expect more.gz text wrong "$size"
+    expect crc.gz text wrong $((size - 5))
+    expect cut.gz "<text" cut $((size - 12))
+    expect empty empty cut 0
+    grep -qx "said: its blob ends at offset 0, before its gzip stream does" "$D/err" ||
+        { echo "  an empty blob is not said to end before its stream does"; bad=1; }
+    expect text empty wrong 0
+    grep -qx "said: it is not gzip, or its gzip stream is wrong, at offset 0" "$D/err" ||
+        { echo "  what is not gzip is not said to be"; bad=1; }
+    rm -rf -- "$D"
+    return $bad
 }
-t_tool_sandbox() {
-    command -v gzip >/dev/null || { echo "no gzip here"; return 77; }
-    in_namespace_with_ids "SH=$(printf %q "$SH") GZIP=$(printf %q "$(command -v gzip)"); $(declare -f tool_sandbox_case); tool_sandbox_case"
+check 'the inflater gives what gzip -dc gives, and says where a stream is wrong or cut' t_inflate
+
+# The inflater is held to that before it reads a byte: its blob and its two
+# pipes, and no other descriptor, and seccomp's strict mode, in which read,
+# write, exit and rt_sigreturn are its calls and any other ends it, with
+# SIGKILL. It is seen here as it waits to read a FIFO that gets its stream
+# only then. One that is ended so says nothing, and is said to have ended
+# without a result, by its signal.
+t_inflater_confined() {
+    command -v gzip >/dev/null || { echo "no gzip here to make the stream with"; return 77; }
+    local D unit pid i fds bad=0
+    D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    mkfifo "$D/fifo" && seq 1 1000 | gzip -c > "$D/in.gz" || { rm -rf -- "$D"; return 1; }
+    started() { # an inflater on the FIFO, once it is confined: its process in pid
+        exec 3<> "$D/fifo"
+        "$UNIT" inflate "$D/fifo" > "$D/out" 2> "$D/err" 3>&- &
+        unit=$!
+        for i in $(seq 1 100); do
+            pid=$(sed -n 's/^inflater //p' "$D/err")
+            [ -n "$pid" ] && grep -q '^Seccomp:[[:space:]]*1$' "/proc/$pid/status" 2>/dev/null && return 0
+            sleep 0.1
+        done
+        echo "no inflater was seen in strict mode: $(cat "$D/err")"
+        return 1
+    }
+    if started; then
+        grep -E '^(Seccomp|Seccomp_filters):' "/proc/$pid/status" | tr -s '\t' ' '
+        fds=$(find "/proc/$pid/fd" -mindepth 1 -printf '%l\n' | sed 's/:\[[0-9]*\]$//' | sort | paste -sd ' ' -)
+        echo "its descriptors: $fds"
+        [ "$fds" = "$D/fifo pipe pipe" ] || { echo "the inflater holds more, or less, than its blob and two pipes"; bad=1; }
+        cat "$D/in.gz" >&3
+        exec 3>&-
+        wait "$unit" || { echo "unit inflate failed: $(cat "$D/err")"; bad=1; }
+        seq 1 1000 | cmp -s - "$D/out" || { echo "what it gave is not the stream"; bad=1; }
+    else
+        bad=1
+    fi
+    if started; then
+        kill -KILL "$pid"
+        exec 3>&-
+        wait "$unit" && { echo "an inflater that was ended was taken"; bad=1; }
+        sed -n '2,3p' "$D/err"
+        [ "$(sed -n 2p "$D/err")" = "ended 0" ] &&
+            grep -qx "said: the process that unpacks its gzip stream ended without a result, by signal 9" "$D/err" ||
+            { echo "an inflater that was ended is not said to be"; bad=1; }
+    else
+        bad=1
+    fi
+    rm -rf -- "$D"
+    return $bad
 }
-# Where nobody has no id, in a user namespace that an ordinary user made of
-# one id, the ids stay, and the rest holds all the same. Without the right to
-# a network of its own, which an ordinary user has not, nothing is run.
-t_tool_sandbox_without_ids() {
-    unshare -r --mount true 2>/dev/null || { echo "user namespaces with capabilities are not available to this user"; return 77; }
-    command -v gzip >/dev/null || { echo "no gzip here"; return 77; }
-    out=$(unshare -r "$UNIT" tool-sandbox "$(command -v gzip)" -dcf /proc/self/status 2>&1 | tr -s '\t' ' ' |
-          grep -E "^(Uid|Cap(Prm|Eff|Bnd)|NoNewPrivs|Seccomp):")
-    printf '%s\n' "$out"
-    [ "$out" = 'Uid: 0 0 0 0
-CapPrm: 0000000000000000
-CapEff: 0000000000000000
-CapBnd: 0000000000000000
-NoNewPrivs: 1
-Seccomp: 2' ] || return 1
-    [ "$(id -u)" != 0 ] || return 0
-    out=$("$UNIT" tool-sandbox "$SH" -c 'echo the program ran' 2>&1)
-    rc=$?
-    echo "as an ordinary user, exit $rc: $out"
-    [ $rc -ne 0 ] && case $out in *'the program ran'*) false ;; *'Error: cannot give a host tool a network of its own'*) true ;; *) false ;; esac
-}
+check 'the inflater holds its blob and two pipes alone, in seccomp'"'"'s strict mode' t_inflater_confined
+
 # I.6: the snapshot an import makes of an image's layers, where the container
 # is an overlay. tests/image_make.py puts tar archives the writer wrote into
 # an image; the snapshot is the layers unpacked one over the other, kept with
@@ -5179,7 +5917,215 @@ t_monitor_ttl() {
     [ "$(printf '%s\n' "$said" | head -n 1)" = 'status 137 expired fds 0 1 2' ] && [ "${ms:-0}" -ge 3900 ] && [ "$ms" -lt 6000 ]
 }
 check 'the monitor ends a child past its --ttl, its grace and a margin, and says it expired' t_monitor_ttl
-check 'a host tool that reads an image runs as nobody, with no capability and no network' t_tool_sandbox
-check 'where nobody has no id the tool keeps its own, and where it cannot be confined it is not run' t_tool_sandbox_without_ids
+
+# ─── A box's log (ROADMAP M.3) ──────────────────────────────────────────────
+
+# A log's size is a size of 1M or more, as a limit is written, or max.
+t_log_size() {
+    local pair got
+    for pair in 1M=1048576 1024K=1048576 16M=16777216 16m=16777216 1G=1073741824 \
+                max=18446744073709551615 1023K=refused 0=refused 512=refused 16X=refused \
+                MAX=refused -1M=refused =refused; do
+        got=$("$UNIT" logsize "${pair%%=*}")
+        [ "$got" = "${pair#*=}" ] || { echo "logsize ${pair%%=*}: $got"; return 1; }
+    done
+}
+check 'a log'"'"'s size is 1M or more, as a limit is written, or max' t_log_size
+
+# The writer stamps each line with the time it began to arrive, a line that
+# comes in pieces once; lightbox's own lines begin a line of their own; and
+# what a start before left in the middle of a line is ended first.
+t_log_stamps() {
+    local d st want
+    d=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    st='2026-12-04T22:00:00.123Z'
+    "$UNIT" logwrite "$d/l" 0 'one\ntw' 'o\n' 'thr' 'ee' 'say:said' '\n\nfour' 'say:after' 'cut'
+    want="$st one
+$st two
+$st three
+$st lightbox: said
+$st 
+$st 
+$st four
+$st lightbox: after
+$st cut"
+    [ "$(cat "$d/l")" = "$want" ] || { cat "$d/l"; rm -rf -- "$d"; return 1; }
+    "$UNIT" logwrite "$d/l" 0 'next\n'
+    [ "$(tail -n 2 "$d/l")" = "$st cut
+$st next" ] || { tail -n 2 "$d/l"; rm -rf -- "$d"; return 1; }
+    rm -rf -- "$d"
+}
+check 'the log'"'"'s writer stamps each line once, however it comes, and lightbox'"'"'s lines begin their own' t_log_stamps
+
+# At half its cap the log is copied to .1, in the place of the one before,
+# and emptied in place: both are under half, and nothing is lost but what
+# .1 had. A log over half at the start is all of .1. Where .1 cannot be
+# made the log is emptied all the same, and says so.
+t_log_rotation() {
+    local d st
+    d=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    st='2026-12-04T22:00:00.123Z'
+    # each line is 36 bytes: two fit under 100
+    "$UNIT" logwrite "$d/l" 100 'aaaaaaaaaa\n' 'bbbbbbbbbb\n' 'cccccccccc\n' 'dddddddddd\n' 'eeeeeeeeee\n'
+    [ "$(cat "$d/l.1")" = "$st cccccccccc
+$st dddddddddd" ] && [ "$(cat "$d/l")" = "$st eeeeeeeeee" ] ||
+        { head -n 9 "$d/l.1" "$d/l"; rm -rf -- "$d"; return 1; }
+    [ ! -e "$d/l.1.new" ] && [ "$(stat -c %a "$d/l.1")" = 600 ] || { ls -l "$d"; rm -rf -- "$d"; return 1; }
+    head -c 300 /dev/zero | tr '\0' x > "$d/big"
+    "$UNIT" logwrite "$d/big" 100 'after\n'
+    [ "$(wc -c < "$d/big.1")" = 301 ] && [ "$(cat "$d/big")" = "$st after" ] ||
+        { wc -c "$d/big.1" "$d/big"; rm -rf -- "$d"; return 1; }
+    mkdir "$d/x.1"; : > "$d/x.1/in"
+    "$UNIT" logwrite "$d/x" 100 'aaaaaaaaaa\n' 'bbbbbbbbbb\n' 'cccccccccc\n'
+    [ "$(cat "$d/x")" = "$st lightbox: the log's older lines could not be kept as console.log.1, and are gone
+$st cccccccccc" ] && [ -e "$d/x.1/in" ] && [ ! -e "$d/x.1.new" ] || { cat "$d/x"; ls -l "$d"; rm -rf -- "$d"; return 1; }
+    rm -rf -- "$d"
+}
+check 'the log is copied to .1 and emptied in place at half its cap, and emptied where .1 cannot be made' t_log_rotation
+
+# --since takes a time in UTC, to the second or with a fraction, a date, or a
+# duration back from now; a date that is not, and a time without its Z, are
+# refused.
+t_log_since() {
+    local pair got
+    # 1764885600000 ms is 2025-12-04T22:00:00Z
+    for pair in 10m=2025-12-04T21:50:00.000Z 1h=2025-12-04T21:00:00.000Z 1.5s=2025-12-04T21:59:58.500Z \
+                2026-12-04=2026-12-04T00:00:00.000Z 2026-12-04T22:00:00Z=2026-12-04T22:00:00.000Z \
+                2026-12-04T22:00:00.5Z=2026-12-04T22:00:00.500Z 2026-12-04T22:00:00.123456789Z=2026-12-04T22:00:00.123Z \
+                2024-02-29=2024-02-29T00:00:00.000Z 2026-02-29=refused 2026-02-30=refused 2026-13-01=refused \
+                2026-12-04T22:00:00=refused 2026-12-04T24:00:00Z=refused 2026-12-04T22:00Z=refused \
+                2026-12-04T22:00:00.Z=refused 2026-12-04T22:00:00+01:00=refused 1969-12-31=refused \
+                yesterday=refused 0=refused; do
+        got=$("$UNIT" since "${pair%%=*}" 1764885600000)
+        [ "$got" = "${pair#*=}" ] || { echo "since ${pair%%=*}: $got"; return 1; }
+    done
+}
+check '--since takes a time in UTC, a date, or a duration back from now, and refuses the rest' t_log_since
+
+# logs takes the stamps away unless asked, however the log is read in
+# pieces; --since shows the lines from that time on, a line without a stamp
+# being as old as the one before it, and older than any where none was
+# before it, as in a log of 0.11.
+t_log_filter() {
+    local log size got
+    log='an unstamped line, of 0.11
+2026-12-04T21:00:00.000Z early
+2026-12-04T22:00:00.000Z on time
+a line of init'"'"'s own
+2026-12-04T22:00:00.001Z late
+2026-12-04T22:00:01.000Z cut'
+    for size in 1 3 24 25 26 4096; do
+        got=$(printf '%s' "$log" | "$UNIT" logread - 0 "$size")
+        [ "$got" = 'an unstamped line, of 0.11
+early
+on time
+a line of init'"'"'s own
+late
+cut' ] || { echo "pieces of $size:"; printf '%s
+' "$got"; return 1; }
+        got=$(printf '%s' "$log" | "$UNIT" logread - 1 "$size")
+        [ "$got" = "$log" ] || { echo "--timestamps, pieces of $size:"; printf '%s
+' "$got"; return 1; }
+        got=$(printf '%s' "$log" | "$UNIT" logread 2026-12-04T22:00:00.000Z 0 "$size")
+        [ "$got" = 'on time
+a line of init'"'"'s own
+late
+cut' ] || { echo "--since, pieces of $size:"; printf '%s
+' "$got"; return 1; }
+    done
+    got=$(printf '%s' "$log" | "$UNIT" logread 2026-12-04T22:00:00.001Z 1 7)
+    [ "$got" = '2026-12-04T22:00:00.001Z late
+2026-12-04T22:00:01.000Z cut' ] || { printf '%s
+' "$got"; return 1; }
+    got=$(printf 'no stamp
+none at all
+' | "$UNIT" logread 2026-12-04T22:00:00.000Z 0 5)
+    [ -z "$got" ] || { printf '%s
+' "$got"; return 1; }
+    got=$(printf '2026-12-04T22:00:00.000Z
+
+short
+' | "$UNIT" logread - 0 2)
+    [ "$got" = '2026-12-04T22:00:00.000Z
+
+short' ] || { printf '%s
+' "$got"; return 1; }
+}
+check 'logs takes the stamps away, in any pieces, and --since shows the lines from its time on' t_log_filter
+
+# The monitor writes the log of init and its hook from a pipe (ROADMAP M.3),
+# init in a PID namespace of a user namespace of its own: what the hook said
+# is there when start would ask for it, the log is held while init runs and
+# let go once all is written, both files stay under half of the cap with each
+# line stamped, and the monitor keeps the log alone of it all. The service
+# writes once the log has been read as start would read it, which the
+# harness says by record.asked, and says by record.done that it has: what
+# the hook said is not rotated away before it is looked for.
+relay_stop() {
+    local said
+    cat > "$D/hook" <<'HOOK'
+#!/bin/sh
+echo printed by the hook
+echo complained by the hook >&2
+d=${0%/*}
+(while [ ! -e "$d/record.asked" ]; do sleep 0.05; done
+ i=0; while [ $i -lt 300 ]; do echo "a line of the service, number $i, which fills the log to its cap"; i=$((i + 1)); done
+ echo "the service's last line"; : > "$d/record.done") &
+HOOK
+    chmod +x "$D/hook"
+    : > "$D/log"
+    said=$(timeout -k 2 30 unshare -r "$UNIT" logrelay "$D/log" 4096 "$D/hook" "$D/record" stop 2>&1)
+    printf '%s\n' "$said" | grep -v '^a line of the service'
+    printf '%s\n' "$said" | sed -n '1,4p' | grep -qx 'hook 0' &&
+        [ "$(printf '%s\n' "$said" | sed -n '/^the log when start/,/^the log is/p' | sed -n '2,3p')" = 'printed by the hook
+complained by the hook' ] || { echo "the hook's lines are not in the log when start asks"; return 1; }
+    printf '%s\n' "$said" | grep -qx 'the log is held while init runs' && printf '%s\n' "$said" | grep -qx 'init ended' &&
+        printf '%s\n' "$said" | grep -qx 'the log is written' || return 1
+    printf '%s\n' "$said" | grep -Eqx 'status 0 fds 0 1 2 [0-9]+' || { echo "the monitor holds more than the log"; return 1; }
+    [ "$(printf '%s\n' "$said" | tail -n 1)" = "the service's last line" ] || { echo "not the last line"; return 1; }
+    [ "$(wc -c < "$D/log")" -le 4096 ] && [ "$(wc -c < "$D/log.1")" -le 4096 ] || { wc -c "$D/log" "$D/log.1"; return 1; }
+    ! grep -vqE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z ' "$D/log" "$D/log.1" ||
+        { echo "a line without its stamp"; return 1; }
+    [ "$(stat -c %a "$D/log.1")" = 600 ] || { echo "console.log.1 has mode $(stat -c %a "$D/log.1")"; return 1; }
+}
+t_log_relay() {
+    unshare -r --pid --fork true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    ( relay_stop )
+    rc=$?
+    rm -rf -- "$D"
+    return $rc
+}
+check 'the monitor writes the log from a pipe, stamped and capped, and holds it until all is written' t_log_relay
+
+# With its monitor killed, init writes the log (ROADMAP M.3): it says so, on a
+# line of its own, and what its service writes after is there; it still
+# ends when it is asked to, and the log is not held.
+relay_killed() {
+    local said after
+    cat > "$D/hook" <<'HOOK'
+#!/bin/sh
+echo printed by the hook
+(i=0; while :; do echo "tick $i"; i=$((i + 1)); sleep 0.2; done) &
+HOOK
+    chmod +x "$D/hook"
+    : > "$D/log"
+    said=$(timeout -k 2 30 unshare -r "$UNIT" logrelay "$D/log" 4096 "$D/hook" "$D/record" kill-monitor 2>&1)
+    printf '%s\n' "$said"
+    printf '%s\n' "$said" | grep -qx "lightbox: the container's monitor is gone; init writes its log from here on, without its cap" ||
+        { echo "init does not say that it took the log over"; return 1; }
+    after=$(printf '%s\n' "$said" | sed -n '/^the log at the end/,$p' | sed -n '/monitor is gone/,$p' | grep -c '^tick [0-9]*$')
+    [ "$after" -ge 3 ] || { echo "$after lines of the service after init took the log over"; return 1; }
+    printf '%s\n' "$said" | grep -qx 'init ended' && printf '%s\n' "$said" | grep -qx 'the log is written'
+}
+t_log_relay_without_its_monitor() {
+    unshare -r --pid --fork true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    ( relay_killed )
+    rc=$?
+    rm -rf -- "$D"
+    return $rc
+}
+check 'with its monitor killed, init writes the log, says so, and still ends when asked' t_log_relay_without_its_monitor
 
 summary unit

@@ -4,7 +4,7 @@
 .\" line or two on each. It is kept in step with the binary by hand, as
 .\" README.md and the pages of docs/ are: no test reads it. The date below is
 .\" that of its last change.
-.TH LIGHTBOX 8 2026-11-22 lightbox "System Administration"
+.TH LIGHTBOX 8 2026-12-04 lightbox "System Administration"
 .SH NAME
 lightbox \- minimal, secure container runtime
 .SH SYNOPSIS
@@ -44,6 +44,7 @@ open, and a network that reaches the internet and nothing of the host.
 .PP
 .BR setup ,
 .BR reload ,
+.BR boot ,
 .BR start ,
 .BR stop ,
 .BR restart ,
@@ -51,6 +52,7 @@ open, and a network that reaches the internet and nothing of the host.
 .BR update ,
 .BR exec ,
 .BR run ,
+.BR cp ,
 .B import
 and
 .B base import
@@ -93,7 +95,10 @@ A container's name is 1 to 30 characters of a\-z, A\-Z, 0\-9, _ and \-.
 A size is a number of bytes, optionally with K, M, G or T, or
 .BR max .
 A duration is a number, optionally with a point and up to three more digits,
-and s, m, h or d; without a unit it is seconds.
+and ms, s, m, h or d; without a unit it is seconds, and a number of
+milliseconds is whole.
+No number has a zero in front of a digit: 02 is refused, as programs read it
+as octal.
 .SS Making and changing containers
 .TP
 .BI create " name" " \fR[\fIip\fR] [\fIoptions\fR]"
@@ -157,7 +162,52 @@ How long the container may run from each start.
 Then it stops as
 .B stop
 stops it, and is
-.IR expired .
+.IR expired ,
+and is not started again, whatever its
+.BR \-\-restart .
+.TP
+.BI \-\-restart " policy"
+When its monitor starts it again after it ended by itself:
+.BR no ,
+the default;
+.BR on\-failure [ :\fIn\fR ],
+after an end with a status other than 0 or by a signal, at most
+.I n
+times in a row, 5 without
+.IR n ;
+.BR always ,
+after any end but a
+.BR stop 's,
+and at boot unless
+.B stop
+stopped it.
+The monitor waits 1 second before the first restart in a row, twice as long
+before each next, 60 seconds at most, and runs the start from a sealed copy
+of the binary in memory, about 450 KB as long as the container runs.
+.B ls
+shows
+.I restarting
+while it waits.
+.B run
+refuses it.
+.TP
+.BI \-\-log\-size " size"
+How much of its log is kept,
+.I console.log
+and
+.I console.log.1
+together: 1M or more, or
+.B max
+for all of it.
+At half of it
+.I console.log
+becomes
+.IR console.log.1 .
+The default is
+.B log_size
+of
+.IR lightbox.conf ,
+16M unless set.
 .TP
 .BI \-\-vol " src" : dst\fR[\fB:ro\fR]
 A directory or a file of the host's in the container.
@@ -254,6 +304,27 @@ A name server for the container.
 Repeatable, up to 3.
 The default is the host's.
 .TP
+.B \-\-ipv6
+IPv6 too, with
+.B \-\-net outside
+or
+.BR nat :
+an address of
+.B subnet6
+that ends as its IPv4 address does, under the same rules as IPv4's.
+It needs
+.B ipv6 = true
+and a
+.B subnet6
+in
+.IR lightbox.conf ,
+and IPv6 forwarding on, which lightbox does not turn on.
+.BR "\-\-net none" ,
+.B \-\-net proxy
+and
+.B \-\-profile agent
+refuse it.
+.TP
 .BR \-p ", " \-\-publish " [\fIaddress\fB:\fR]\fIhost-port\fB:\fIbox-port\fR"
 A TCP port of the host's that reaches the box's port, relayed to the box's
 own loopback: on 127.0.0.1 unless an address is given, and on every address
@@ -279,9 +350,10 @@ It refuses
 .BR \-\-link ,
 .BR "\-\-net nat" ,
 .BR "\-\-seccomp deny" ,
-.B \-\-copy
+.BR \-\-copy ,
+.B \-p
 and
-.BR \-p .
+.BR \-\-ipv6 .
 .RE
 .TP
 .BI update " name" " \fR[\fB\-\-mem\fR \fIlimit\fR] [\fB\-\-pids\fR \fIlimit\fR] [\fB\-\-cpu\fR \fInum\fR]"
@@ -357,7 +429,7 @@ then exits with 124.
 .RE
 .TP
 .BR cp " [" \-a "] \fIhost-path box\fB:\fIpath\fR, " cp " [" \-a "] \fIbox\fB:\fIpath host-path\fR"
-Copy a file, a link or a directory into a running box, or out of one,
+Copy a file, a link or a directory into a box, or out of one,
 through the box's own root, where no link of the box's leads out of it.
 Where the destination is a directory the source goes into it under its own name,
 and otherwise it is the destination;
@@ -370,6 +442,16 @@ by the owners it has;
 what comes out is owned by the owner of the directory it goes into.
 No setuid or setgid bit and no device is made either way.
 Each copy is two lines in the audit log.
+A box that does not run has its root mounted for the copy as
+.B start
+mounts it, under the box's lock, and without its volumes or what init mounts,
+.IR /tmp ,
+.IR /run ,
+.IR /dev ,
+.I /proc
+and
+.IR /sys :
+a path there is refused.
 .TP
 .BR run " [\fIcreate options\fR] [\fIexec options\fR] [" \-\- "] [\fIcommand\fR [\fIarguments\fR]]"
 Create a box, start it, run a command in it as
@@ -387,10 +469,19 @@ List all containers, with their addresses and states.
 .BI inspect " name" " \fR[\fB\-\-json\fR]"
 Show a container's configuration and state.
 .TP
-.BI logs " name" " \fR[\fB\-f\fR] [\fB\-\-audit\fR]"
-Show what the container has printed.
+.BI logs " name" " \fR[\fB\-f\fR] [\fB\-\-since\fR \fItime\fR] [\fB\-\-timestamps\fR] [\fB\-\-audit\fR]"
+Show what the container has printed,
+.I console.log.1
+and then
+.IR console.log .
 .B \-f
-follows it.
+follows it, past a rotation too.
+.B \-\-since
+shows the lines from a time on: a time in UTC such as
+2026\-12\-04T22:00:00Z, a date, or a duration back from now, such as 10m.
+.B \-\-timestamps
+shows each line with the time it was printed, in UTC, which the log has
+before every line.
 .B \-\-audit
 shows what
 .B exec
@@ -454,10 +545,11 @@ An image of two layers that
 wrote is a container: a snapshot, which is taken only when none here is that
 layer, and the container's own files.
 Any other image is one snapshot.
-A layer compressed with gzip is unpacked through
-.BR gzip (1),
-which runs as nobody, without capabilities or a network, under a seccomp
-filter of its own calls.
+A layer compressed with gzip is unpacked by lightc's decoder, in a process of
+its own that holds the layer, a pipe to write into and one to answer on, in
+seccomp's strict mode; no
+.BR gzip (1)
+of the host's is run.
 The process that unpacks a layer has its root in the directory it fills, no
 descriptor but the layer's, the root's and the pipe it answers on, and a
 seccomp filter of the calls the reader makes.
@@ -509,6 +601,15 @@ does the same when something of it is missing.
 .TP
 .B setup \-\-teardown
 Take lightbox's host network away, when no container runs.
+.TP
+.B boot
+Start the containers of
+.B "\-\-restart always"
+that ran and that no
+.B stop
+stopped since, one after the other, as a host's init system asks at boot.
+The packages hold a systemd unit and a runit service that run it, and enable
+neither.
 .TP
 .B reload
 Put lightbox's firewall rules and bridge in again, and the rules of running
@@ -570,6 +671,15 @@ Nothing of the environment reaches a container.
 .I /etc/lightbox/lightbox.conf
 The settings of the host.
 Every setting has a built\-in value, so the file is optional.
+Among them
+.B ipv6
+and
+.BR subnet6 ,
+which give the containers of
+.B \-\-ipv6
+IPv6, and
+.BR log_size ,
+how much of a container's log is kept, 16M unless set.
 .TP
 .I /var/lib/lightbox
 What lightbox keeps: the snapshots of bases in
@@ -581,8 +691,17 @@ the audit log in
 and the default base in
 .IR rootfs .
 .TP
+.IR /var/lib/lightbox/containers/ name /console.log
+What a container printed, a time before each line, kept to its cap with
+.IR console.log.1 .
+.TP
 .I /run/lightbox
 The records of the containers that run.
+.TP
+.IR /usr/lib/systemd/system/lightbox.service ", " /etc/sv/lightbox
+In the .deb and the .xbps: what runs
+.B lightbox boot
+at boot, once it is enabled.
 .TP
 .IR /etc/subuid ", " /etc/subgid
 The ranges of ids for the name lightbox, which
