@@ -37,6 +37,12 @@ override_dh_auto_install:
 execute_after_dh_fixperms:
 	chmod 0700 debian/lightbox/var/lib/lightbox debian/lightbox/var/lib/lightbox/containers
 
+# lightbox.service, which runs lightbox boot (ROADMAP M.2), is installed and
+# neither enabled nor started: a container that starts at boot is the
+# administrator's to ask for, by systemctl enable.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
+
 # CHANGELOG.md is the package's changelog.gz, the name Debian gives an
 # upstream changelog and lintian asks for. It is named here because Ubuntu's
 # debhelper installs an upstream changelog only when it is told which file

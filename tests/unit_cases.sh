@@ -2694,6 +2694,7 @@ io 8:0 rbps=1048576
 swap 1G
 base -
 ttl -
+restart no
 id -
 profile -
 workdir -
@@ -2814,6 +2815,51 @@ config_ttl_key() {
     case $got in "refused: $D/web/.conf: line 7: "*) ;; *) return 1 ;; esac
 }
 t_config_ttl_key() { in_config_dir config_ttl_key; }
+
+# restart= (ROADMAP M.2) is no, always, on-failure or on-failure:<n> of 1 to
+# 1000, once at most; without it, no. on-failure alone is 5 tries.
+config_restart_key() {
+    head='version=1\nmem=64M\npids=32\ncpu=1\noom_score=0\n'
+    # shellcheck disable=SC2059     # the head is a format of its own
+    conf() { printf "$head$1" > "$D/web/.conf"; got=$(config); printf '%s\n' "$got"; }
+    conf ''
+    printf '%s\n' "$got" | grep -qx 'restart no' || return 1
+    for pair in 'no=no' 'always=always' 'on-failure=on-failure:5' 'on-failure:1=on-failure:1' \
+                'on-failure:1000=on-failure:1000'; do
+        conf "restart=${pair%%=*}\\n"
+        printf '%s\n' "$got" | grep -qx "restart ${pair#*=}" || { echo "restart=${pair%%=*}"; return 1; }
+    done
+    for wrong in '' No ALWAYS yes on-failure: on-failure:0 on-failure:01 on-failure:1001 on-failure:-1 \
+                 'on-failure:2 ' on-failure:x unless-stopped; do
+        conf "restart=$wrong\\n"
+        [ "$got" = "refused: $D/web/.conf: line 6: restart is not no, always, on-failure or on-failure:<n> of 1 to 1000" ] ||
+            { echo "restart=$wrong"; return 1; }
+    done
+    conf 'restart=always\nrestart=no\n'
+    case $got in "refused: $D/web/.conf: line 7: "*) ;; *) return 1 ;; esac
+}
+t_config_restart_key() { in_config_dir config_restart_key; }
+
+# The wait before a box is started again (ROADMAP M.2): 1 s, doubled with
+# each restart in a row, 60 s at most; a run of 60 s or more begins the row
+# again. on-failure counts its tries and gives up; an end by --ttl, and an
+# exit of 0 under on-failure, are not followed by a restart.
+t_restart_backoff() {
+    for line in 'always exited 0 0=wait 1000 after 0' 'always failed 0 3=wait 8000 after 3' \
+                'always failed 0 6=wait 60000 after 6' 'always failed 0 9=wait 60000 after 9' \
+                'always failed 59999 9=wait 60000 after 9' 'always failed 60000 9=wait 1000 after 0' \
+                'always exited 0 -4=wait 1000 after 0' \
+                'on-failure failed 0 0=wait 1000 after 0' 'on-failure failed 0 4=wait 16000 after 4' \
+                'on-failure failed 100 5=given up' 'on-failure failed 60000 5=wait 1000 after 0' \
+                'on-failure exited 0 0=none' 'on-failure:2 failed 0 1=wait 2000 after 1' \
+                'on-failure:2 failed 0 2=given up' 'always expired 0 0=none' 'on-failure expired 0 0=none' \
+                'no failed 0 0=none' 'no exited 0 0=none' 'on-failure:0 failed 0 0=refused' \
+                'sometimes failed 0 0=refused'; do
+        # shellcheck disable=SC2086     # the arguments, split
+        got=$("$UNIT" backoff ${line%%=*} 2>&1)
+        [ "$got" = "${line#*=}" ] || { echo "backoff ${line%%=*}: $got"; return 1; }
+    done
+}
 
 # id= (ROADMAP 8.9) is 16 lowercase hex digits, once at most; without it,
 # none, as for a box made before boxes had one.
@@ -2950,6 +2996,7 @@ io -
 swap -
 base -
 ttl -
+restart no
 id -
 profile -
 workdir -
@@ -3086,6 +3133,7 @@ io -
 swap -
 base -
 ttl -
+restart no
 id -
 profile -
 workdir -
@@ -3123,7 +3171,7 @@ vol=/srv/data:/data
 link=db' ] || { echo "the file is not what was put in"; bad=1; }
     [ "$(stat -c %a "$D/web/.conf")" = 600 ] || { echo "the file's mode is $(stat -c %a "$D/web/.conf")"; bad=1; }
     got=$(config | tr '\n' ' ')
-    case $got in 'version 1 mem 1G pids max cpu 0.25 oom_score 500 '*'seccomp deny net nat dns - io 8:0 wbps=1024 swap 64M base - ttl - id - profile - workdir - userns - vol /srv/data -> /data rw link db ') ;;
+    case $got in 'version 1 mem 1G pids max cpu 0.25 oom_score 500 '*'seccomp deny net nat dns - io 8:0 wbps=1024 swap 64M base - ttl - restart no id - profile - workdir - userns - vol /srv/data -> /data rw link db ') ;;
         *) echo "read back: $got"; bad=1 ;; esac
     # --ttl as it was given, read back as the same duration
     got=$(written mem=1G pids=max cpu=1 ttl=1.5h)
@@ -3540,6 +3588,8 @@ check 'userns=1 is read with a uid_start and a gid_start, and refused without' t
 check 'seccomp= is allow or deny, and the deny-list without it' t_config_seccomp_key
 check 'net= is nat, outside or none, nat without it, and dns= up to three addresses' t_config_net_keys
 check 'ttl= is a duration from 1 ms to 365 days, once at most, and none without it' t_config_ttl_key
+check 'restart= is no, always or on-failure[:<n>], once at most, and no without it' t_config_restart_key
+check 'the wait before a restart doubles from 1 s to 60 s, and on-failure gives up after its tries' t_restart_backoff
 check 'id= is 16 lowercase hex digits, once at most, and none without it' t_config_id_key
 check 'profile= is agent and workdir= an absolute path, each once at most, and none without them' t_config_profile_keys
 check 'a new container gets the first range of /etc/subuid and /etc/subgid that is free' t_userns_ranges

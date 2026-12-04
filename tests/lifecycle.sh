@@ -1563,6 +1563,161 @@ t_monitor_keeps_the_ttl() {
         { echo "the log does not say why"; return 1; }
 }
 
+# --restart (ROADMAP M.2): what a box's state is while its monitor waits to
+# start it again, and a box that runs again with an init that is not this one.
+restarting() { [ "$(state_of "$1")" = restarting ]; }                              # name
+again()      { [ "$(state_of "$1")" = running ] && [ "$(pid_of "$1")" != "$2" ]; }  # name, the init before
+
+# --restart always: an init that a kill -9 ended is started again by its
+# monitor, with no command run: restarting for a second, and then running,
+# with a new init and a new monitor, and the old monitor has ended; the log
+# says so. The monitor holds what M.1's holds and the sealed copy of
+# lightbox it runs start from. The second restart in a row waits 2 s, which
+# ls shows; setup --teardown refuses then, and a stop ends the wait: the box
+# is stopped as failed, the monitor that waited ends, nothing starts it
+# after, and it is no longer started at boot.
+t_restart_always() {
+    local pid mon new fds said
+    up ra --restart always || return 1
+    [ -e "$C/ra/.boot" ] || { echo "a box of always that runs is not marked to start at boot"; return 1; }
+    pid=$(pid_of ra)
+    mon=$(monitor_of ra)
+    fds=$(for f in /proc/"$mon"/fd/*; do readlink "$f"; done | sort | paste -sd'|')
+    echo "the monitor's descriptors: $fds"
+    [ "$fds" = "$(printf '%s\n' "$C/ra/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' \
+                  '/memfd:lightbox (deleted)' | sort | paste -sd'|')" ] ||
+        { echo "the monitor holds more, or not the sealed copy"; return 1; }
+    kill -KILL "$pid"
+    wait_until 10 again ra "$pid" || { echo "state: $(state_of ra)"; tail -n 5 "$C/ra/console.log"; return 1; }
+    settled ra || return 1
+    new=$(monitor_of ra)
+    [ "$new" != "$mon" ] && [ "$(cat "/proc/$new/comm")" = lightbox-mon ] ||
+        { echo "the init started again has no monitor of its own"; return 1; }
+    wait_until 5 gone "$mon" || { echo "the monitor that started it again did not end"; return 1; }
+    grep -q 'ended by itself; its monitor starts it again in 1 s, restart 1 in a row of its --restart always' \
+        "$C/ra/console.log" || { echo "the log does not say so"; return 1; }
+    [ "$(sh_in ra 'echo back')" = back ] || return 1
+    # the second in a row
+    pid=$(pid_of ra)
+    mon=$(monitor_of ra)
+    kill -KILL "$pid"
+    wait_until 3 restarting ra || { echo "state: $(state_of ra)"; return 1; }
+    lb ls | grep -Eq '^ra +[0-9.]+ +restarting' || { lb ls; echo "ls does not show it restarting"; return 1; }
+    grep -q 'starts it again in 2 s, restart 2 in a row' "$C/ra/console.log" || { echo "the wait is not 2 s"; return 1; }
+    said=$(lb setup --teardown 2>&1) && { echo "setup --teardown went on while a monitor waited"; return 1; }
+    case $said in *"'ra' is waiting to be started again; stop it"*) ;; *) printf '%s\n' "$said"; return 1 ;; esac
+    said=$(lb stop ra 2>&1) || { printf '%s\n' "$said"; return 1; }
+    printf '%s\n' "$said"
+    case $said in *"'ra' stopped: it was waiting to be started again"*) ;; *) return 1 ;; esac
+    wait_until 5 gone "$mon" || { echo "the monitor that waited did not end"; return 1; }
+    sleep 3
+    [ "$(state_of ra)" = failed ] && nothing_left ra || { echo "state after the stop: $(state_of ra)"; return 1; }
+    [ ! -e "$C/ra/.boot" ] || { echo "a box that was stopped is still marked to start at boot"; return 1; }
+}
+
+# --restart on-failure:1: an init that ends with 0, as a SIGTERM from inside
+# ends it, is not started again; one that a kill ended is, once, and the
+# second kill in a row is not: failed, with nothing left, and the log says
+# that its tries are spent. Such a box is not started at boot.
+t_restart_on_failure() {
+    local pid
+    quietly_cleared() { nothing_left "$1" >/dev/null 2>&1 && [ "$(state_of "$1")" = "$2" ]; }    # name, state
+    up rf --restart on-failure:1 || return 1
+    [ ! -e "$C/rf/.boot" ] || { echo "a box of on-failure is marked to start at boot"; return 1; }
+    sh_in rf 'kill -TERM 1' >/dev/null 2>&1
+    wait_until 15 quietly_cleared rf exited || { nothing_left rf; echo "state: $(state_of rf)"; return 1; }
+    sleep 2
+    [ "$(state_of rf)" = exited ] || { echo "an end with 0 was followed by a restart: $(state_of rf)"; return 1; }
+    start rf || return 1
+    pid=$(pid_of rf)
+    kill -KILL "$pid"
+    wait_until 10 again rf "$pid" || { echo "state: $(state_of rf)"; tail -n 5 "$C/rf/console.log"; return 1; }
+    settled rf || return 1
+    pid=$(pid_of rf)
+    kill -KILL "$pid"
+    wait_until 3 quietly_cleared rf failed || { nothing_left rf; echo "state: $(state_of rf)"; return 1; }
+    sleep 2
+    [ "$(state_of rf)" = failed ] || { echo "started again past its tries: $(state_of rf)"; return 1; }
+    grep -q 'failed again, and its --restart on-failure:1 has no tries left; it stays stopped' "$C/rf/console.log" ||
+        { tail -n 5 "$C/rf/console.log"; echo "the log does not say that its tries are spent"; return 1; }
+}
+
+# --restart on-failure:2, and a hook that fails 2 s in, after the start that
+# stopped waiting for it at 1 s: init ends with 1, and its monitor starts the
+# box again; that start fails with the hook, and the monitor tries once more
+# after 2 s, and then gives up: failed, with nothing left, and the log says
+# each step.
+t_restart_on_failure_gives_up() {
+    quietly_cleared() { nothing_left "$1" >/dev/null 2>&1 && [ "$(state_of "$1")" = "$2" ]; }    # name, state
+    gave_up() { grep -q 'has no tries left; it stays stopped' "$C/rg/console.log"; }
+    box rg --restart on-failure:2 || return 1
+    hook rg <<'EOF'
+sleep 2
+exit 1
+EOF
+    lb start rg -t 1 >"$OUT/rg.start" 2>&1 </dev/null || { cat "$OUT/rg.start"; return 1; }
+    wait_until 40 gave_up || { tail -n 8 "$C/rg/console.log"; echo "state: $(state_of rg)"; return 1; }
+    grep '^lightbox: ' "$C/rg/console.log"
+    [ "$(grep -c '^lightbox: .* again in ' "$C/rg/console.log")" = 2 ] || { echo "not two restarts"; return 1; }
+    grep -q 'its monitor starts it again in 1 s, restart 1 in a row of its --restart on-failure:2' "$C/rg/console.log" &&
+        grep -q 'the start did not start the container; its monitor tries again in 2 s, restart 2 in a row' "$C/rg/console.log" ||
+        { echo "the log does not say each step"; return 1; }
+    wait_until 5 quietly_cleared rg failed || { nothing_left rg; echo "state: $(state_of rg)"; return 1; }
+    sleep 3
+    [ "$(state_of rg)" = failed ] || { echo "started again past its tries: $(state_of rg)"; return 1; }
+}
+
+# A start of a box whose monitor waits to start it again ends that wait, and
+# starts the box itself: the monitor that waited ends, and nothing starts the
+# box a second time after.
+t_restart_wait_taken_over() {
+    local pid mon
+    up rt --restart always || return 1
+    pid=$(pid_of rt)
+    kill -KILL "$pid"
+    wait_until 10 again rt "$pid" && settled rt || { echo "state: $(state_of rt)"; return 1; }
+    # the second in a row, for a wait of 2 s
+    pid=$(pid_of rt)
+    mon=$(monitor_of rt)
+    kill -KILL "$pid"
+    wait_until 3 restarting rt || { echo "state: $(state_of rt)"; return 1; }
+    start rt || return 1
+    wait_until 5 gone "$mon" || { echo "the monitor that waited did not end"; return 1; }
+    pid=$(pid_of rt)
+    sleep 3
+    [ "$(state_of rt)" = running ] && [ "$(pid_of rt)" = "$pid" ] ||
+        { echo "started a second time: $(state_of rt), init $(pid_of rt) and not $pid"; return 1; }
+}
+
+# boot (ROADMAP M.2) starts the boxes of --restart always that ran and that
+# no stop stopped, after a reboot as far as one can be made here: monitors
+# and inits gone, and run_dir emptied. Not one that a stop stopped, one of
+# on-failure, or one that never ran; and a second boot finds nothing to do.
+t_boot() {
+    local b pid said
+    up ba --restart always && up bs --restart always && up bf --restart on-failure && box bn --restart always ||
+        return 1
+    lb stop bs >/dev/null || return 1
+    sleep 2
+    [ "$(state_of bs)" != running ] && ! restarting bs || { echo "a box of always that stop stopped runs again"; return 1; }
+    for b in ba bf; do
+        unmonitor "$b" || return 1
+        pid=$(pid_of "$b")
+        kill -KILL "$pid"
+        wait_until 5 gone "$pid" && wait_until 5 no_link "$(port_of "$b")" || return 1
+    done
+    rm -rf -- "$RUN"
+    said=$(lb boot 2>&1) || { printf '%s\n' "$said"; return 1; }
+    printf '%s\n' "$said"
+    case $said in *'Starting 1 container of --restart always'*) ;; *) return 1 ;; esac
+    [ "$(state_of ba)" = running ] && settled ba || { echo "ba: $(state_of ba)"; return 1; }
+    for b in bs bf bn; do
+        [ "$(state_of "$b")" = stopped ] || { echo "boot started $b: $(state_of "$b")"; return 1; }
+    done
+    said=$(lb boot 2>&1) || { printf '%s\n' "$said"; return 1; }
+    [ "$said" = 'No container of --restart always is to be started' ] || { printf '%s\n' "$said"; return 1; }
+}
+
 # stop is a command that changes a container, so it is where the record of a
 # dead init gets cleaned up, as start is.
 t_stop_of_a_dead_container_cleans_up() {
@@ -5233,6 +5388,11 @@ if [ "$MODE" = inside ]; then
     check "a container's monitor clears away what it leaves within a second, with no command run" t_monitor_clears_away
     check "a container's monitor is in a cgroup of lightbox's, and outlives the cgroup of what ran start" t_monitor_outlives_its_caller
     check 'a --ttl that init does not keep, as it was stopped, is kept by its monitor from the host' t_monitor_keeps_the_ttl
+    check 'a box of --restart always is started again by its monitor, and a stop ends the wait' t_restart_always
+    check 'a box of --restart on-failure:1 is not started again after an exit of 0, nor past its tries' t_restart_on_failure
+    check 'a box of --restart on-failure:2 whose hook fails is started again twice, and then stays failed' t_restart_on_failure_gives_up
+    check 'a start of a box whose monitor waits to start it ends the wait, and starts it once' t_restart_wait_taken_over
+    check 'boot starts the boxes of --restart always that ran and no stop stopped' t_boot
     check 'a container stopped from inside is exited, and cleared away by the next command' t_stopped_from_inside_is_exited
     check 'after a reboot containers are stopped, and start'              t_after_a_reboot
     check 'a container started before the upgrade is seen, and stopped'   t_container_started_before_the_upgrade

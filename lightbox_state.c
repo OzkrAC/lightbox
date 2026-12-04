@@ -82,6 +82,103 @@ void container_exit_path(char *buf, const char *name)      { run_file_path(buf, 
 void container_firewall_path(char *buf, const char *name)  { run_file_path(buf, name, "firewall"); }
 void container_egress_path(char *buf, const char *name)    { run_file_path(buf, name, "egress"); }
 
+/* ─── Restarts (ROADMAP M.2) ────────────────────────────────────────────── */
+
+/*
+ * A box that waits for its monitor to start it again is "restarting" on
+ * record, with the monitor that waits, by its pid and start time, how the
+ * box ended, "exited" or "failed", and the restarts it has had in a row: in
+ * <run_dir>/<name>/monitor and restarts. A command that ends the wait takes
+ * them away, and so does the start that the monitor runs.
+ */
+#define RESTART_MONITOR_FILE  "monitor"
+#define RESTART_COUNT_FILE    "restarts"
+
+static int read_run_record(const char *name, const char *file, char *buf, size_t bufsz) {
+    char path[MAX_PATH];
+    run_file_path(path, name, file);
+    int n = read_file(path, buf, bufsz);
+    if (n <= 0)
+        return -1;
+    for (size_t i = 0; buf[i]; i++) {
+        if (buf[i] == '\n') { buf[i] = '\0'; break; }
+    }
+    return (int)lc_string_length(buf);
+}
+
+int container_record_restart(const char *name, int pid, const char *ended, int restarts) {
+    char started[32], text[96], path[MAX_PATH];
+    if (proc_starttime(pid, started, sizeof(started)) < 0 || container_run_dir_make(name) != 0 ||
+        LC_FORMAT(text, sizeof(text), pid, " ", started, " ", ended, "\n").error)
+        return -1;
+    run_file_path(path, name, RESTART_COUNT_FILE);
+    char count[16];
+    if (LC_FORMAT(count, sizeof(count), restarts, "\n").error ||
+        write_text(path, count, MODE_PRIVATE_FILE, WRITE_RECORD).error)
+        return -1;
+    run_file_path(path, name, RESTART_MONITOR_FILE);
+    return write_text(path, text, MODE_PRIVATE_FILE, WRITE_RECORD).error ? -1 : 0;
+}
+
+bool container_restart_waiter(const char *name, int *pid, char started[32], char ended[16]) {
+    char text[96];
+    if (read_run_record(name, RESTART_MONITOR_FILE, text, sizeof(text)) <= 0)
+        return false;
+    /* "<pid> <start time> <exited|failed>" */
+    char *start = text;
+    while (*start && *start != ' ')
+        start++;
+    if (*start != ' ')
+        return false;
+    *start++ = '\0';
+    char *end = start;
+    while (*end && *end != ' ')
+        end++;
+    if (*end != ' ')
+        return false;
+    *end++ = '\0';
+    return parse_int_in(text, 1, PIDS_LIMIT_MAX, pid) && lc_string_length(start) < 32 && start[0] &&
+           (streq(end, "exited") || streq(end, "failed")) &&
+           str_copy(started, start, 32) && str_copy(ended, end, 16);
+}
+
+int container_restart_monitor(const char *name, char ended[16]) {
+    int pid;
+    char started[32], now[32];
+    str_copy_or_die(ended, "failed", 16, "how a container ended");
+    if (!container_restart_waiter(name, &pid, started, ended))
+        return 0;
+    return proc_starttime(pid, now, sizeof(now)) == 0 && streq(now, started) ? pid : 0;
+}
+
+int container_restarts(const char *name) {
+    char text[16];
+    int restarts;
+    return read_run_record(name, RESTART_COUNT_FILE, text, sizeof(text)) > 0 &&
+           parse_int_in(text, 0, INT32_MAX, &restarts) ? restarts : 0;
+}
+
+void container_forget_restart(const char *name) {
+    char path[MAX_PATH];
+    run_file_path(path, name, RESTART_MONITOR_FILE);
+    lc_kernel_unlinkat(AT_FDCWD, path, 0);
+    run_file_path(path, name, RESTART_COUNT_FILE);
+    lc_kernel_unlinkat(AT_FDCWD, path, 0);
+}
+
+/*
+ * A box of restart=always that was started and that no stop stopped since,
+ * which boot starts (ROADMAP M.2): an empty file in its directory, .boot,
+ * that a start makes and a stop removes. It is made without a sync, as a
+ * start makes none (ROADMAP 5.5): an empty file is its directory's entry
+ * alone, on the disk with the filesystem's next commit.
+ */
+void container_boot_path(char *buf, const char *name) {
+    char base[MAX_PATH];
+    container_dir_path(base, name);
+    path_join_or_die(buf, MAX_PATH, base, ".boot");
+}
+
 /*
  * Before 0.5 these records were files in the container's directory: .pid,
  * .pid_start and .state. A container that an older lightbox started, and
@@ -161,6 +258,7 @@ int container_run_dir_make(const char *name) {
 void container_forget_run(const char *name) {
     char path[MAX_PATH];
     container_forget_pid(name);
+    container_forget_restart(name);
     container_state_path(path, name);
     lc_kernel_unlinkat(AT_FDCWD, path, 0);
     forget_old_record(name, ".state");
@@ -330,6 +428,13 @@ void container_shown_state(const char *name, container_liveness live, char *buf,
         return;
     }
     get_container_state(name, buf, bufsz);
+    /* waiting for a monitor that is gone, which a kill or a shutdown ended:
+     * as the box ended (ROADMAP M.2) */
+    char ended[16];
+    if (streq(buf, "restarting") && container_restart_monitor(name, ended) == 0) {
+        str_copy_or_die(buf, ended, bufsz, "a container's state");
+        return;
+    }
     if (live == CONTAINER_DEAD || streq(buf, "running")) {
         /* init says so when --ttl ended it (ROADMAP 8.8) */
         int status = 0;

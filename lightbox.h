@@ -44,6 +44,18 @@
 enum { NET_NAT = 0, NET_OUTSIDE = 1, NET_NONE = 2, NET_PROXY = 3 };
 #define NET_MODE_TEXT_MAX 12    /* "proxy:65535" and its NUL */
 
+/* What a box's monitor does when the box ends by itself (ROADMAP M.2): no
+ * restart; one after an end that was a failure, at most a number of times in
+ * a row; or one after every end but a stop's, and a start at boot unless a
+ * stop stopped it. An end at the end of --ttl is never restarted. A .conf
+ * without the line is of a box with none, as every box before 0.12 was. */
+enum { RESTART_NO = 0, RESTART_ON_FAILURE = 1, RESTART_ALWAYS = 2 };
+#define RESTART_TRIES_DEFAULT 5         /* on-failure without :<n> */
+#define RESTART_TRIES_MAX     1000
+#define RESTART_TEXT_MAX      16        /* "on-failure:1000" and its NUL */
+#define RESTART_BACKOFF_MS    1000      /* the first wait before a restart, doubled at each in a row */
+#define RESTART_BACKOFF_MAX_MS 60000    /* the longest, and the time a box runs to count from 0 again */
+
 /* The largest legal container .conf: MAX_VOLS volumes and MAX_DEVICES
  * devices of two MAX_PATH paths each, MAX_LINKS links and the scalar keys.
  * The reader and the writer of a .conf use a buffer of exactly this size, so
@@ -204,6 +216,8 @@ typedef struct {
     int  profile;               /* PROFILE_NONE, or PROFILE_AGENT: made with --profile agent */
     char workdir[MAX_PATH];     /* where exec runs a command without --workdir; empty: / */
     int64_t ttl_ms;             /* its lifetime from each start, or 0 */
+    int  restart;               /* RESTART_NO, RESTART_ON_FAILURE or RESTART_ALWAYS */
+    int  restart_tries;         /* RESTART_ON_FAILURE: at most this many restarts in a row */
     bool userns;                /* uid and gid 0 are uid_start and gid_start on the host */
     uint32_t uid_start;
     uint32_t gid_start;
@@ -239,6 +253,19 @@ typedef struct {
  * and the text of one */
 [[nodiscard]] bool parse_net_mode(const char *text, int *mode, int *proxy_port);
 void net_mode_text(char out[NET_MODE_TEXT_MAX], int mode, int proxy_port);
+/* "no", "always", "on-failure" or "on-failure:<n>", n from 1 to
+ * RESTART_TRIES_MAX, as --restart and the file give it, and the text of one,
+ * which always names n */
+[[nodiscard]] bool parse_restart_policy(const char *text, int *policy, int *tries);
+void restart_policy_text(char out[RESTART_TEXT_MAX], int policy, int tries);
+/* Whether a monitor restarts a box that ended, failed or not, at the end of
+ * its --ttl or not, after *restarts restarts in a row: 0, with the wait
+ * before it in *wait_ms; -1 for none, by the policy or as the end was the
+ * --ttl's; -2 where on-failure's tries are used up. A box that ran
+ * RESTART_BACKOFF_MAX_MS since its start counts from 0 again, which
+ * *restarts says afterwards. */
+[[nodiscard]] int restart_backoff(const container_config *config, bool failed, bool expired, int64_t ran_ms,
+                                  int *restarts, int64_t *wait_ms);
 
 /*
  * A volume as it is written: src:dst[:ro]. NULL when it is one, with both
@@ -1079,6 +1106,19 @@ int get_container_pid(const char *name);
 int get_container_pid_starttime(const char *name, char *buf, size_t bufsz);
 /* a process's start time, field 22 of /proc/<pid>/stat, as digits: 0, or -1 */
 [[nodiscard]] int proc_starttime(int pid, char *buf, size_t bufsz);
+/* A box waiting to be restarted (ROADMAP M.2): record it, with its monitor's
+ * pid, how the box ended, "exited" or "failed", and its restarts in a row: 0,
+ * or -1. Read the monitor and the end back: false for none on record. The
+ * restarts in a row, 0 for none. Forget both. */
+[[nodiscard]] int container_record_restart(const char *name, int pid, const char *ended, int restarts);
+[[nodiscard]] bool container_restart_waiter(const char *name, int *pid, char started[32], char ended[16]);
+int container_restarts(const char *name);
+void container_forget_restart(const char *name);
+/* The monitor on record that waits, alive with the start time on record: its
+ * pid, or 0 for none; how the box ended in ended, "failed" where unknown. */
+int container_restart_monitor(const char *name, char ended[16]);
+/* <container_dir>/<name>/.boot: a box of restart=always that boot starts */
+void container_boot_path(char *buf, const char *name);
 /* record a running init, its start time before its PID: 0, or -1 */
 [[nodiscard]] int container_record_pid(const char *name, int pid);
 /* forget which process init was and what it said when it ended */

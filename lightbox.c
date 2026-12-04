@@ -1345,6 +1345,7 @@ static const char *make_resolv(container_config *cfg, char dns[MAX_DNS][16], int
 static const char *const create_value_options[] = {
     "--mem", "--swap", "--pids", "--cpu", "--io-max", "--vol", "--rootfs", "--base", "--seccomp", "--net",
     "--oom-score", "--ttl", "--link", "--dns", "--profile", "--workspace", "--device", "-p", "--publish",
+    "--restart",
 };
 static const char *const create_flag_options[] = { "--userns", "--read-only", "--copy", "--privileged", "--gpu" };
 
@@ -1672,6 +1673,11 @@ static void cmd_create(int argc, char **argv) {
             const char *value = option_value(argc, argv, &i);
             if (!parse_duration_ms(value, &cfg.ttl_ms) || !str_copy(cfg.ttl, value, sizeof(cfg.ttl)))
                 die2("Error: --ttl takes a duration above 0 and up to 365d, such as 30m or 8h: ", value);
+        } else if (streq(opt, "--restart")) {
+            const char *value = option_value(argc, argv, &i);
+            if (!parse_restart_policy(value, &cfg.restart, &cfg.restart_tries))
+                die2("Error: --restart takes no, always, on-failure or on-failure:<n> of 1 to "
+                     STRINGIFY(RESTART_TRIES_MAX) ": ", value);
         } else if (streq(opt, "--vol")) {
             const char *value = option_value(argc, argv, &i);
             volume_spec vol = {0};
@@ -2166,6 +2172,9 @@ struct child_args {
     int          prefix;
     uint32_t     gateway;                   /* the bridge's, eth0's default route */
     int          stop_grace;                /* seconds the container gets to end, unless a stop says otherwise */
+    bool         can_restart;               /* the monitor holds restart_fd, a sealed copy of lightbox (M.2) */
+    int32_t      restart_fd;
+    int          restarts;                  /* the restarts in a row this start is the last of */
     int          privileged;
     int          read_only;
     bool         seccomp_allow;             /* the allow-list profile; false: the deny-list */
@@ -4060,20 +4069,150 @@ static void close_container_streams(int32_t *null_fd, int32_t *log_fd) {
     return failed;
 }
 
+/* How a box's init ended, as its monitor saw it (ROADMAP M.1, M.2). */
+struct monitor_end {
+    const char *name;
+    int32_t pid;                        /* init's */
+    const char *started;                /* and its start time */
+    const lc_wait_status *status;
+    bool expired;                       /* the monitor ended it, past its --ttl */
+    int32_t log_fd;
+    const container_config *config;
+    bool can_restart;                   /* with a sealed copy to restart from (M.2) */
+    int restarts;                       /* in a row, before this start; and after, when one is due */
+    int64_t ran_ms;                     /* since the start was done */
+    int64_t wait_ms;                    /* before the restart, when one is due */
+};
+
+/* What a monitor does when init ended: true when the box is to be started
+ * again, as end->wait_ms and end->restarts then say. */
+typedef bool (*init_ended_fn)(struct monitor_end *end);
+
+/* The mark in the environment of a start that a monitor runs (ROADMAP M.2):
+ * the monitor's pid. Such a start starts the box only where the record says
+ * that this monitor waits to restart it. */
+#define RESTART_MARK "LIGHTBOX_RESTART_BY="
+
+/* Is this process, by its pid and start time, the monitor that the record
+ * says waits to restart the box? */
+static bool restart_waiter_is(const char *name, int pid) {
+    char ended[16];
+    return container_restart_monitor(name, ended) == pid;
+}
+
+/* "lightbox: <what> again in <n> s, restart <m> in a row of its --restart <policy>", in the box's log */
+static void say_restart(int32_t log_fd, const char *what, const struct monitor_end *end) {
+    char policy[RESTART_TEXT_MAX];
+    restart_policy_text(policy, end->config->restart, end->config->restart_tries);
+    if (log_fd >= 0)
+        (void)LC_PRINT_LINE(log_fd, "lightbox: ", what, " again in ", end->wait_ms / 1000, " s, restart ",
+                            end->restarts, " in a row of its --restart ", policy);
+}
+
+/*
+ * A monitor whose box is to be started again (ROADMAP M.2): it waits, and
+ * then runs start of the box from the sealed copy of the binary that started
+ * the box, so that what runs as root then is what root ran, whatever became
+ * of the file since; with the configuration and the environment that start
+ * had, and the mark of this monitor. A start that did not start the box is
+ * tried again after the next wait, while the policy lets it and the record
+ * still names this monitor. A stop, an rm or a start ends the wait with a
+ * SIGTERM, which this process does not hold back, and takes the record
+ * away, under the box's lock: a start that this monitor ran after that finds
+ * the record gone, and leaves the box as that command left it.
+ */
+[[noreturn]] static void monitor_restart(const struct child_args *ca, struct monitor_end *end) {
+    static char *argv[6], *env[256];
+    static char mark[sizeof(RESTART_MARK) + 16];
+    static char lightbox[] = "lightbox", config_option[] = "--config", start[] = "start";
+    int self = lc_kernel_get_process_id();
+    int a = 0;
+    argv[a++] = lightbox;
+    if (caller_argv && caller_argv[0] && caller_argv[1] && streq(caller_argv[1], "--config") && caller_argv[2]) {
+        argv[a++] = config_option;
+        argv[a++] = caller_argv[2];
+    }
+    argv[a++] = start;
+    argv[a++] = (char *)(uintptr_t)end->name;
+    argv[a] = NULL;
+    size_t n = 0, head = sizeof(RESTART_MARK) - 1;
+    for (size_t i = 0; caller_env && caller_env[i] && n < 254; i++) {
+        if (!lc_string_starts_with(caller_env[i], lc_string_length(caller_env[i]), RESTART_MARK, head))
+            env[n++] = caller_env[i];
+    }
+    if (LC_FORMAT(mark, sizeof(mark), RESTART_MARK, self).error)
+        lc_kernel_exit(failure_status);
+    env[n++] = mark;
+    env[n] = NULL;
+
+    for (;;) {
+        lc_time_sleep_milliseconds(end->wait_ms);
+        lc_sysret child = lc_kernel_fork();
+        if (child == 0) {
+            if (end->log_fd >= 0) {
+                (void)lc_kernel_duplicate_fd(end->log_fd, STDOUT, 0);
+                (void)lc_kernel_duplicate_fd(end->log_fd, STDERR, 0);
+            }
+            (void)lc_kernel_execveat(ca->restart_fd, "", argv, env, AT_EMPTY_PATH);
+            lc_kernel_exit(failure_status);
+        }
+        lc_wait_status status;
+        if (child > 0 && wait_child((int32_t)child, &status) == 0 && lc_wait_status_exit_code(&status) == 0)
+            lc_kernel_exit(0);      /* started, with a monitor of its own; or taken over by a command */
+
+        /* a start that did not start the box: once more, while the policy
+         * lets it and no command took the box over */
+        for (;;) {
+            if (!restart_waiter_is(end->name, self))
+                lc_kernel_exit(0);
+            int32_t lock = container_lock_try(end->name);
+            if (lock < 0) {
+                char dir[MAX_PATH];
+                container_dir_path(dir, end->name);
+                if (!lc_file_is_directory(dir).value)
+                    lc_kernel_exit(0);      /* removed: nothing is left to start */
+                lc_time_sleep_milliseconds(20);
+                continue;
+            }
+            if (!restart_waiter_is(end->name, self)) {
+                lc_kernel_close_file(lock);
+                lc_kernel_exit(0);
+            }
+            end->restarts = container_restarts(end->name);
+            int got = restart_backoff(end->config, true, false, 0, &end->restarts, &end->wait_ms);
+            if (got == 0 && container_record_restart(end->name, self, "failed", end->restarts + 1) == 0 &&
+                record_container_state(end->name, "restarting\n") == 0) {
+                end->restarts++;
+                say_restart(end->log_fd, "the start did not start the container; its monitor tries", end);
+                lc_kernel_close_file(lock);
+                break;
+            }
+            container_forget_restart(end->name);
+            (void)record_container_state(end->name, "failed\n");
+            if (end->log_fd >= 0)
+                print_str(end->log_fd, got == -2 ? "lightbox: the start did not start the container, and its "
+                                                   "--restart has no tries left; it stays stopped\n"
+                                                 : "lightbox: the start did not start the container, and its "
+                                                   "monitor cannot record another restart; it stays stopped\n");
+            lc_kernel_close_file(lock);
+            lc_kernel_exit(0);
+        }
+    }
+}
+
 /*
  * The monitor of a container (ROADMAP M.1): a process of the host's, forked
  * by start, that clones init, so that init is its child and the kernel tells
  * it how init ended, however it ends; and then does what ended says of it,
  * once start is done with init, which it says by closing the control pipe.
  * Until then init is not reaped, and its pid is init's for start to use. It
- * keeps nothing of start's but the container's log: no lock, no descriptor
- * of a volume or a device, no terminal. It is a session of its own, not
- * dumpable, and holds no signal back, so that a SIGTERM ends it; the
- * container then goes on, and the next command clears away what it leaves,
- * as before the monitor.
+ * keeps nothing of start's but the container's log, and for a box with a
+ * --restart the sealed copy of lightbox a restart runs from (ROADMAP M.2):
+ * no lock, no descriptor of a volume or a device, no terminal. It is a
+ * session of its own, not dumpable, and holds no signal back, so that a
+ * SIGTERM ends it; the container then goes on, and the next command clears
+ * away what it leaves, as before the monitor.
  */
-typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started, const lc_wait_status *status,
-                              bool expired, int32_t log_fd);
 
 /* How long past its --ttl and its grace the monitor lets init go on before
  * it ends it from the host; init ends the container at the deadline itself. */
@@ -4113,12 +4252,14 @@ typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started
         (void)lc_kernel_duplicate_fd((int32_t)null, i, 0);
     for (int i = 0; i < 4; i++)
         lc_kernel_close_file(ends[i]);
-    int32_t keep[6] = { 0, 1, 2, control_rd };
+    int32_t keep[7] = { 0, 1, 2, control_rd };
     size_t nkeep = 4;
     if (pidfd >= 0)
         keep[nkeep++] = (int32_t)pidfd;
     if (ca->log_fd >= 0)
         keep[nkeep++] = ca->log_fd;
+    if (ca->can_restart)
+        keep[nkeep++] = ca->restart_fd;
     close_all_but(keep, nkeep);
     uint64_t no_signals = 0;
     lc_kernel_set_signal_mask(LC_SIG_SETMASK, &no_signals, NULL);
@@ -4130,6 +4271,7 @@ typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started
     while (lc_kernel_read_retry(control_rd, &byte, 1) > 0)
         ;
     lc_kernel_close_file(control_rd);
+    int64_t start_done = lc_time_monotonic_ms();
 
     /* --ttl, kept from the host as well: init ends the container at its
      * deadline, and where init has not ended its grace and a margin after
@@ -4161,7 +4303,20 @@ typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started
         lc_kernel_close_file((int32_t)pidfd);
     if (waited != 0)
         lc_kernel_exit(failure_status);
-    ended(ca->name, (int32_t)pid, started, &status, expired, ca->log_fd);
+    struct monitor_end end = {
+        .name = ca->name,
+        .pid = (int32_t)pid,
+        .started = started,
+        .status = &status,
+        .expired = expired,
+        .log_fd = ca->log_fd,
+        .config = ca->config,
+        .can_restart = ca->can_restart,
+        .restarts = ca->restarts,
+        .ran_ms = lc_time_monotonic_ms() - start_done,
+    };
+    if (ended(&end) && ca->can_restart)
+        monitor_restart(ca, &end);
     lc_kernel_exit(0);
 }
 
@@ -4175,18 +4330,23 @@ static bool reconcile(const char *name);
  * by its lock. A stop clears away all of it itself, and the monitor then
  * finds nothing; a container that was removed meanwhile ends the monitor at
  * its lock. Without the monitor this waited for the next lightbox command.
+ *
+ * A box that ended by itself, and was not stopped, is then started again
+ * where its --restart says so (ROADMAP M.2): it is "restarting" on record,
+ * with this monitor, under the same lock, and true is returned. One that
+ * came to the end of its --ttl is not, and is not started at boot either.
  */
-static void monitor_cleanup(const char *name, int32_t pid, const char *started, const lc_wait_status *status,
-                            bool expired, int32_t log_fd) {
-    int signal = status->state == LC_CHILD_KILLED ? status->signal : 0;
-    if (expired && log_fd >= 0) {
-        print_str(log_fd, "lightbox: the container was still running past its --ttl and its grace; its monitor ended it\n");
-    } else if (signal && log_fd >= 0) {
+static bool monitor_cleanup(struct monitor_end *end) {
+    const char *name = end->name;
+    int signal = end->status->state == LC_CHILD_KILLED ? end->status->signal : 0;
+    if (end->expired && end->log_fd >= 0) {
+        print_str(end->log_fd, "lightbox: the container was still running past its --ttl and its grace; its monitor ended it\n");
+    } else if (signal && end->log_fd >= 0) {
         char digits[16];
         fmt_int(digits, signal);
-        print_str(log_fd, "lightbox: the container's init was killed by signal ");
-        print_str(log_fd, digits);
-        print_str(log_fd, "; its monitor clears away what it left\n");
+        print_str(end->log_fd, "lightbox: the container's init was killed by signal ");
+        print_str(end->log_fd, digits);
+        print_str(end->log_fd, "; its monitor clears away what it left\n");
     }
     /* Only while the record says this init and no command has cleared it
      * away: a stop, an rm or a start after it does, under the lock, and then
@@ -4197,26 +4357,64 @@ static void monitor_cleanup(const char *name, int32_t pid, const char *started, 
     for (;;) {
         char recorded[32], state[32];
         int on_record = get_container_pid(name);
-        if (on_record > 0 && (on_record != pid || get_container_pid_starttime(name, recorded, sizeof(recorded)) < 0 ||
-                              !streq(recorded, started)))
-            return;                     /* another init's, since */
+        if (on_record > 0 && (on_record != end->pid || get_container_pid_starttime(name, recorded, sizeof(recorded)) < 0 ||
+                              !streq(recorded, end->started)))
+            return false;               /* another init's, since */
         if (on_record <= 0) {
             get_container_state(name, state, sizeof(state));
             if (!streq(state, "starting") && !streq(state, "running") && !streq(state, "stopping"))
-                return;                 /* cleared away by a command */
+                return false;           /* cleared away by a command */
         }
         int32_t lock = container_lock_try(name);
         if (lock >= 0) {
             /* what init would have said, had it ended the container itself */
             int said;
             char path[MAX_PATH];
-            if (expired && !container_exit_report(name, &said)) {
+            if (end->expired && !container_exit_report(name, &said)) {
                 container_exit_path(path, name);
                 (void)write_text(path, STRINGIFY(INIT_EXPIRED) "\n", MODE_PRIVATE_FILE, WRITE_RECORD);
             }
-            (void)reconcile(name);
+            /* running, and not starting or stopping, which a command that
+             * died there left: it ended by itself */
+            char before[32], after[32];
+            get_container_state(name, before, sizeof(before));
+            bool cleared = reconcile(name);
+            get_container_state(name, after, sizeof(after));
+            bool restart = false;
+            if (streq(after, "expired")) {
+                container_boot_path(path, name);
+                lc_kernel_unlinkat(AT_FDCWD, path, 0);
+            }
+            if (cleared && streq(before, "running") && end->config) {
+                int got = restart_backoff(end->config, streq(after, "failed"), streq(after, "expired"),
+                                          end->ran_ms, &end->restarts, &end->wait_ms);
+                if (got == -2 && end->log_fd >= 0) {
+                    char policy[RESTART_TEXT_MAX];
+                    restart_policy_text(policy, end->config->restart, end->config->restart_tries);
+                    (void)LC_PRINT_LINE(end->log_fd, "lightbox: the container failed again, and its --restart ", policy,
+                                        " has no tries left; it stays stopped");
+                } else if (got == 0 && !end->can_restart) {
+                    if (end->log_fd >= 0)
+                        print_str(end->log_fd, "lightbox: the container is not started again: its start could not "
+                                               "make the sealed copy of lightbox a restart runs from\n");
+                } else if (got == 0) {
+                    int self = lc_kernel_get_process_id();
+                    restart = container_record_restart(name, self, after, end->restarts + 1) == 0 &&
+                              record_container_state(name, "restarting\n") == 0;
+                    if (restart) {
+                        end->restarts++;
+                        say_restart(end->log_fd, "the container ended by itself; its monitor starts it", end);
+                    } else {
+                        container_forget_restart(name);
+                        (void)record_container_state(name, streq(after, "exited") ? "exited\n" : "failed\n");
+                        if (end->log_fd >= 0)
+                            print_str(end->log_fd, "lightbox: the container is not started again: its monitor "
+                                                   "cannot record the restart\n");
+                    }
+                }
+            }
             lc_kernel_close_file(lock);
-            return;
+            return restart;
         }
         lc_timespec moment = { .seconds = 0, .nanoseconds = 20000000 };
         lc_kernel_sleep(&moment);
@@ -4483,6 +4681,19 @@ static bool reconcile(const char *name) {
 
     char state[32];
     get_container_state(name, state, sizeof(state));
+    /* waiting to be started again by a monitor that is gone (ROADMAP M.2):
+     * the box is as it ended */
+    char ended[16];
+    if (streq(state, "restarting")) {
+        if (container_restart_monitor(name, ended) > 0)
+            return false;
+        container_forget_restart(name);
+        (void)record_container_state(name, streq(ended, "exited") ? "exited\n" : "failed\n");
+        print_str(STDERR, "Note: container '");
+        print_str(STDERR, name);
+        print_str(STDERR, "' was to be started again by a monitor that is gone; it stays stopped\n");
+        return true;
+    }
     bool cut_short = streq(state, "starting") || streq(state, "running") || streq(state, "stopping");
     if (live != CONTAINER_DEAD && !cut_short)
         return false;
@@ -5166,6 +5377,31 @@ static const char *relay_start(const char *name, int pid, const container_config
     return failed;
 }
 
+/*
+ * End the wait of a monitor that is to start the box again (ROADMAP M.2), for
+ * a command that takes the box over, with its lock held: the monitor is sent
+ * SIGTERM, through a pidfd opened before its start time is looked at, and
+ * the record of the wait is taken away, with the box's state as it ended.
+ * True when a monitor waited.
+ */
+static bool end_restart_wait(const char *name) {
+    int pid;
+    char started[32], ended[16], now[32];
+    if (!container_restart_waiter(name, &pid, started, ended)) {
+        container_forget_restart(name);     /* a record that is not one */
+        return false;
+    }
+    lc_sysret pidfd = lc_kernel_pidfd_open(pid, 0);
+    if (pidfd >= 0) {
+        if (proc_starttime(pid, now, sizeof(now)) == 0 && streq(now, started))
+            (void)lc_kernel_pidfd_send_signal((int32_t)pidfd, SIGTERM, NULL, 0);
+        lc_kernel_close_file((int32_t)pidfd);
+    }
+    container_forget_restart(name);
+    (void)record_container_state(name, streq(ended, "exited") ? "exited\n" : "failed\n");
+    return true;
+}
+
 static void start_one(const char *name, int hook_wait) {
     require_root("start");
 
@@ -5184,6 +5420,24 @@ static void start_one(const char *name, int hook_wait) {
     char root[MAX_PATH];
     container_root(root, name);
     if (!lc_file_exists(root).value) die2("Error: container does not exist: ", name);
+
+    /* A monitor that waits to start it again (ROADMAP M.2): this is the
+     * start that monitor runs, which goes on only while the record names
+     * that monitor; or another, which ends the wait and takes the box over. */
+    int restarts = 0;
+    const char *restart_by = env_get(caller_env, "LIGHTBOX_RESTART_BY");
+    if (restart_by) {
+        int monitor;
+        if (!parse_int_in(restart_by, 1, PIDS_LIMIT_MAX, &monitor) || !restart_waiter_is(name, monitor)) {
+            print_str(STDOUT, "Note: no monitor waits to start container '");
+            print_str(STDOUT, name);
+            print_str(STDOUT, "' again: a command took it over\n");
+            lc_kernel_exit(0);
+        }
+        restarts = container_restarts(name);
+    } else {
+        (void)end_restart_wait(name);
+    }
 
     if (is_running(name)) die2("Error: container is already running: ", name);
     /* cgroup v2 at cgroup_root, which a reboot took where setup mounted it;
@@ -5507,6 +5761,17 @@ static void start_one(const char *name, int hook_wait) {
         goto fail_start;
     }
 
+    /* --restart (ROADMAP M.2): the sealed copy of lightbox that the monitor
+     * starts the box again from, which it holds as long as it runs */
+    lc_sysret restart_copy = -1;
+    if (config.restart != RESTART_NO) {
+        restart_copy = memfd_exec_refused() ? -LC_ERR_ACCES : sealed_copy();
+        if (restart_copy < 0)
+            say_with_number("Warning: this start of the container is not followed by a restart: lightbox cannot "
+                            "make the\nsealed copy of itself a restart runs from (errno ", (int)-restart_copy,
+                            "); lightbox doctor says why\n");
+    }
+
     /* clone init; it waits for its first byte */
     struct child_args ca = {
         .starter_signals = signal_fd,
@@ -5531,6 +5796,9 @@ static void start_one(const char *name, int hook_wait) {
         .prefix = net.prefix,
         .gateway = net.gateway,
         .stop_grace = cfg_global.stop_timeout,
+        .can_restart = restart_copy >= 0,
+        .restart_fd = (int32_t)restart_copy,
+        .restarts = restarts,
         .privileged = privileged,
         .read_only = read_only,
         .seccomp_allow = config.seccomp_allow,
@@ -5539,6 +5807,8 @@ static void start_one(const char *name, int hook_wait) {
                       (config.userns ? CLONE_NEWUSER : 0);
 
     start_err = init_spawn_monitored(&init, &ca, clone_flags, container_child, monitor_cleanup, monitor_cg);
+    if (restart_copy >= 0)
+        lc_kernel_close_file((int32_t)restart_copy);     /* the monitor's alone */
     close_container_streams(&null_fd, &log_fd);     /* init has its own copies */
     close_volumes(userns_volumes, nuserns_volumes);
     lc_kernel_close_file(exit_fd);
@@ -5724,6 +5994,18 @@ static void start_one(const char *name, int hook_wait) {
         goto fail_start;
     }
     init_link_close(&init);
+    /* the restart, if this was one, is done; with --restart always the box
+     * is started at boot, until a stop (ROADMAP M.2) */
+    container_forget_restart(name);
+    if (config.restart == RESTART_ALWAYS) {
+        char boot[MAX_PATH];
+        container_boot_path(boot, name);
+        lc_sysret mark = lc_kernel_open_file(boot, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, MODE_PRIVATE_FILE);
+        if (mark < 0)
+            print_str(STDERR, "Warning: the container is not started at boot: cannot record that it runs\n");
+        else
+            lc_kernel_close_file((int32_t)mark);
+    }
 
     print_str(STDOUT,"Container '");
     print_str(STDOUT,name);
@@ -5810,10 +6092,26 @@ static bool ask_init_to_stop(int32_t pidfd, int seconds) {
     return rc >= 0;
 }
 
+/* A box of restart=always is not started at boot once a command stopped it
+ * (ROADMAP M.2). */
+static void forget_boot(const char *name) {
+    char boot[MAX_PATH];
+    container_boot_path(boot, name);
+    lc_kernel_unlinkat(AT_FDCWD, boot, 0);
+}
+
 static void stop_one(const char *name, int seconds) {
     require_root("stop");
     container_lock(name);
+    forget_boot(name);
 
+    /* one that waits to be started again stays stopped (ROADMAP M.2) */
+    if (end_restart_wait(name)) {
+        print_str(STDOUT, "Container '");
+        print_str(STDOUT, name);
+        print_str(STDOUT, "' stopped: it was waiting to be started again\n");
+        return;
+    }
     if (!is_running(name)) {
         (void)reconcile(name);      /* one that ended without a stop is cleared away here */
         die2("Error: container is not running: ", name);
@@ -5959,6 +6257,8 @@ static void reset_one(const char *name, int seconds) {
     container_lock(name);
     if (is_running(name))
         die2("Error: the container was started again before it could be reset: ", name);
+    if (end_restart_wait(name))     /* it stays stopped, as stop leaves it (ROADMAP M.2) */
+        forget_boot(name);
     (void)reconcile(name);      /* one that ended without a stop is cleared away first */
     container_config_load_or_die(name, &cfg);
     if (!cfg.base[0])
@@ -6387,6 +6687,7 @@ static void rm_one(const char *name, int force) {
     container_lock(name);
 
     if (is_running(name)) die2("Error: container is running (stop it first): ", name);
+    (void)end_restart_wait(name);   /* one that waits to be started again is not (ROADMAP M.2) */
 
     /* one that ended without a stop still has a cgroup and firewall rules:
      * cleared away, and the rules of a command that was cut short with them */
@@ -7040,6 +7341,9 @@ static void run_split(int argc, char **argv, struct run_box *box) {
                         streq(arg, "--workdir") || streq(arg, "-w") || streq(arg, "--timeout");
         bool takes_value = for_exec || in_list(arg, create_value_options,
                                                sizeof(create_value_options) / sizeof(create_value_options[0]));
+        /* its box is removed when its command ends, and is not started again */
+        if (streq(arg, "--restart"))
+            die("Error: run removes its box when its command ends, and takes no --restart");
         if (!takes_value && !in_list(arg, create_flag_options, sizeof(create_flag_options) / sizeof(create_flag_options[0]))) {
             print_str(STDERR, "Error: unknown option: ");
             print_str(STDERR, arg);
@@ -7284,6 +7588,45 @@ static void cmd_run(int argc, char **argv) {
 
 /* ─── cmd_ls ────────────────────────────────────────────────────────────── */
 
+/* ─── cmd_boot ──────────────────────────────────────────────────────────── */
+
+/*
+ * boot (ROADMAP M.2): start every box of restart=always that was started and
+ * that no stop stopped since, as a host's init system asks at boot, once a
+ * reboot emptied run_dir. Each as start starts it, in a process of its own,
+ * one after the other; one that fails is named at the end, and the others
+ * are started all the same. One that runs is left as it is. start makes the
+ * host network again, so that boot needs no setup before it.
+ */
+static void cmd_boot(int argc, char **argv) {
+    if (argc > 0)
+        die2(argv[0][0] == '-' ? "Error: unknown option: " : "Error: unexpected argument: ", argv[0]);
+    require_root("boot");
+    static char names[MAX_LISTED][NAME_MAX_LEN + 1];
+    static char *chosen[MAX_LISTED];
+    bool more = false;
+    int count = list_containers(names, MAX_LISTED, &more);
+    if (more)
+        print_str(STDERR, "Warning: there are more containers than boot can look at; it starts the first "
+                          STRINGIFY(MAX_LISTED) " by name\n");
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        static container_config config;
+        char boot[MAX_PATH];
+        container_boot_path(boot, names[i]);
+        if (!lc_file_exists(boot).value || container_config_load(names[i], &config) != NULL ||
+            config.restart != RESTART_ALWAYS || is_running(names[i]))
+            continue;
+        chosen[n++] = names[i];
+    }
+    if (n == 0) {
+        print_str(STDOUT, "No container of --restart always is to be started\n");
+        lc_kernel_exit(0);
+    }
+    (void)LC_PRINT_LINE(STDOUT, "Starting ", n, n == 1 ? " container" : " containers", " of --restart always");
+    each_container("not started at boot", n, chosen, start_one, cfg_global.start_timeout);
+}
+
 /* ─── setup --teardown ──────────────────────────────────────────────────── */
 
 /*
@@ -7305,11 +7648,16 @@ static void cmd_teardown(void) {
     for (int i = 0; i < count; i++) {
         int32_t lock = container_lock_try(names[i]);
         bool running = lock < 0 || is_running(names[i]);
-        if (running) {
+        /* a monitor that waits to start one again is in the monitors' cgroup,
+         * which goes with the host network (ROADMAP M.2) */
+        char ended[16];
+        bool waiting = !running && container_restart_monitor(names[i], ended) > 0;
+        if (running || waiting) {
             print_str(STDERR, lock < 0 ? "Error: a lightbox command is working on container '"
                                        : "Error: container '");
             print_str(STDERR, names[i]);
-            print_str(STDERR, lock < 0 ? "'\n" : "' is running\n");
+            print_str(STDERR, lock < 0 ? "'\n" : waiting ? "' is waiting to be started again; stop it\n"
+                                                         : "' is running\n");
             busy++;
         } else {
             (void)reconcile(names[i]);
@@ -7361,6 +7709,10 @@ static const struct { const char *name; const char *text; } command_help[] = {
         "         --oom-score <n>        OOM score adjustment (default: 500)\n"
         "         --ttl <duration>       How long it may run from each start, such as 30m or 8h; then\n"
         "                                it stops as stop stops it, and is expired\n"
+        "         --restart <policy>     When its monitor starts it again after it ended by itself:\n"
+        "                                no (default); on-failure[:<n>], after a failure, n times in a\n"
+        "                                row (default: 5); always, after any end, and at boot unless\n"
+        "                                stop stopped it. Never after its --ttl\n"
         "         --link <name>          Allow network to another container\n"
         "         --dns <address>        A name server for the container (up to 3; default: the host's)\n"
         "         -p, --publish [<address>:]<host port>:<box port>\n"
@@ -7454,6 +7806,9 @@ static const struct { const char *name; const char *text; } command_help[] = {
     { "reload",
         "  reload                        Put lightbox's firewall rules and bridge in again, and the links\n"
         "                                of running containers, after a firewall's reload took them\n" },
+    { "boot",
+        "  boot                          Start the containers of --restart always that ran and that no\n"
+        "                                stop stopped, as a host's init system asks at boot\n" },
 };
 #define COMMANDS (sizeof(command_help) / sizeof(command_help[0]))
 
@@ -7607,6 +7962,7 @@ int main(int argc, char **argv, char **envp) {
     else if (streq(cmd, "import")) cmd_import(sub_argc, sub_argv);
     else if (streq(cmd, "base"))   cmd_base(sub_argc, sub_argv);
     else if (streq(cmd, "reload")) cmd_reload(sub_argc, sub_argv);
+    else if (streq(cmd, "boot"))   cmd_boot(sub_argc, sub_argv);
     else {
         print_str(STDERR, "Error: unknown command: ");
         print_str(STDERR, cmd);

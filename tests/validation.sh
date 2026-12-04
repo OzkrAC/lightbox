@@ -307,7 +307,10 @@ t_run_options() {
             msg=$(lb run "$opt" -- /bin/true 2>&1)
         fi
         rc=$?
-        [ "$msg" = "$root" ] && [ $rc -eq 125 ] || { echo "run $opt: $rc, $msg"; bad=1; }
+        # its box goes when its command ends, and is not started again (M.2)
+        want=$root
+        [ "$opt" != --restart ] || want='Error: run removes its box when its command ends, and takes no --restart'
+        [ "$msg" = "$want" ] && [ $rc -eq 125 ] || { echo "run $opt: $rc, $msg"; bad=1; }
     done <<EOF
 $(lb create --help | awk '$1 ~ /^--/ { print $1, (($2 ~ /^</ || $2 ~ /\|/) ? "value" : "flag") }')
 EOF
@@ -637,6 +640,34 @@ t_ttl_option() {
     msg=$(lb create e --ttl 2>&1) && return 1
     echo "--ttl without a value: $msg"
     [ ! -e "$C/e" ]
+}
+
+# --restart (ROADMAP M.2): no, always, on-failure or on-failure:<n> of 1 to
+# 1000, stored as restart= where it is not no, on-failure as its 5 tries,
+# and shown by inspect. What is not one is refused, and leaves no container.
+t_restart_option() {
+    local msg value
+    lb create a --restart always && lb create b && lb create c --restart on-failure &&
+        lb create d --restart on-failure:3 && lb create f --restart no || return 1
+    conf_has a 'restart=always' && conf_has c 'restart=on-failure:5' && conf_has d 'restart=on-failure:3' ||
+        { echo "the policy is not stored"; return 1; }
+    ! grep -q '^restart=' "$C/b/.conf" "$C/f/.conf" || { echo "no is stored"; return 1; }
+    lb inspect a | grep -qx 'restart: always' && lb inspect b | grep -qx 'restart: no' &&
+        lb inspect d | grep -qx 'restart: on-failure:3' || { echo "inspect does not show it"; return 1; }
+    command -v python3 >/dev/null 2>&1 && {
+        lb inspect c --json | python3 -I -c 'import json, sys; assert json.load(sys.stdin)[0]["restart"] == "on-failure:5"' ||
+            { echo "inspect --json does not say it"; return 1; }
+    }
+    for value in '' yes No always: on-failure: on-failure:0 on-failure:01 on-failure:1001 on-failure:x unless-stopped; do
+        msg=$(lb create e --restart "$value" 2>&1) && { echo "--restart '$value' was taken"; return 1; }
+        [ "$msg" = "Error: --restart takes no, always, on-failure or on-failure:<n> of 1 to 1000: $value" ] ||
+            { echo "--restart '$value': $msg"; return 1; }
+        [ ! -e "$C/e" ] || { echo "--restart '$value' left a container"; return 1; }
+    done
+    echo 'restart=sometimes' >> "$C/b/.conf"
+    msg=$(lb inspect b 2>&1) && { echo "a .conf of restart=sometimes was used"; return 1; }
+    printf '%s\n' "$msg"
+    case $msg in *'restart is not no, always, on-failure or on-failure:<n> of 1 to 1000'*) ;; *) return 1 ;; esac
 }
 
 # create draws an id for each box (ROADMAP 8.9), which .conf keeps as id= and
@@ -1403,7 +1434,7 @@ t_root_is_asked_for_first() {
     chmod 755 "$W/data" "$C"
     before=$(kept_sum)
     bad=0
-    for words in setup 'setup --teardown' reload 'start web' 'stop web' 'exec web /bin/true' 'reset web'; do
+    for words in setup 'setup --teardown' reload boot 'start web' 'stop web' 'exec web /bin/true' 'reset web'; do
         # shellcheck disable=SC2086
         msg=$(lb $words 2>&1) && { echo "lightbox $words succeeded"; bad=1; }
         echo "lightbox $words: $msg"
@@ -1894,6 +1925,8 @@ t_surplus_arguments_are_errors() {
     expect 'Error: unexpected argument: extra' doctor extra
     expect 'Error: unexpected argument: all' reload all
     expect 'Error: unknown option: --all' reload --all
+    expect 'Error: unexpected argument: web' boot web
+    expect 'Error: unknown option: --all' boot --all
     expect 'Error: unknown option: --jsno' ls --jsno
     expect 'Error: unexpected argument: all' ls all
     expect 'Error: unexpected argument: /mnt' add-vol web /tmp:/srv /mnt
@@ -2528,6 +2561,7 @@ check '--swap takes what --mem does and 0, and is none unless given' t_swap_opti
 check '--seccomp takes allow or deny, allow is the default, and it is stored and shown' t_seccomp_option
 check '--net takes nat, outside, none or proxy:<port>, outside is the default, and it is stored and shown' t_net_option
 check '--ttl takes a duration, which is stored as given and shown'  t_ttl_option
+check '--restart takes no, always or on-failure[:<n>], stored and shown' t_restart_option
 check 'create draws an id for each box, which is stored and shown'  t_box_id
 check '--profile agent refuses what would undo it by its name, and its agent_* settings are checked' t_profile_option
 check '--workspace is a volume at /workspace and the workdir, and what is not a directory is refused' t_workspace_option

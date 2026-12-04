@@ -224,6 +224,55 @@ void net_mode_text(char out[NET_MODE_TEXT_MAX], int mode, int proxy_port) {
     lc_bytes_copy(out, name, lc_string_length(name) + 1);
 }
 
+#define RESTART_ON_FAILURE_TEXT "on-failure"
+
+bool parse_restart_policy(const char *text, int *policy, int *tries) {
+    size_t head = sizeof(RESTART_ON_FAILURE_TEXT) - 1, length = lc_string_length(text);
+    *tries = 0;
+    if (streq(text, "no")) {
+        *policy = RESTART_NO;
+        return true;
+    }
+    if (streq(text, "always")) {
+        *policy = RESTART_ALWAYS;
+        return true;
+    }
+    if (!lc_string_starts_with(text, length, RESTART_ON_FAILURE_TEXT, head))
+        return false;
+    if (text[head] == '\0') {
+        *tries = RESTART_TRIES_DEFAULT;
+    } else if (text[head] != ':' || !parse_int_in(text + head + 1, 1, RESTART_TRIES_MAX, tries)) {
+        *tries = 0;
+        return false;
+    }
+    *policy = RESTART_ON_FAILURE;
+    return true;
+}
+
+void restart_policy_text(char out[RESTART_TEXT_MAX], int policy, int tries) {
+    if (policy == RESTART_ON_FAILURE && tries >= 1 && tries <= RESTART_TRIES_MAX) {
+        (void)LC_FORMAT(out, RESTART_TEXT_MAX, RESTART_ON_FAILURE_TEXT ":", tries);
+        return;
+    }
+    const char *name = policy == RESTART_ALWAYS ? "always" : policy == RESTART_NO ? "no" : "?";
+    lc_bytes_copy(out, name, lc_string_length(name) + 1);
+}
+
+int restart_backoff(const container_config *config, bool failed, bool expired, int64_t ran_ms,
+                    int *restarts, int64_t *wait_ms) {
+    if (expired || config->restart == RESTART_NO || (config->restart == RESTART_ON_FAILURE && !failed))
+        return -1;
+    if (*restarts < 0 || ran_ms >= RESTART_BACKOFF_MAX_MS)
+        *restarts = 0;
+    if (config->restart == RESTART_ON_FAILURE && *restarts >= config->restart_tries)
+        return -2;
+    int64_t wait = RESTART_BACKOFF_MS;
+    for (int i = 0; i < *restarts && wait < RESTART_BACKOFF_MAX_MS; i++)
+        wait *= 2;
+    *wait_ms = wait < RESTART_BACKOFF_MAX_MS ? wait : RESTART_BACKOFF_MAX_MS;
+    return 0;
+}
+
 /* "a,b,c": one to MAX_DNS IPv4 addresses, each in the form format_ipv4 writes */
 static bool parse_dns_list(const char *text, container_config *config) {
     int n = 0;
@@ -770,6 +819,7 @@ enum {
     KEY_UID_START = 1 << 7, KEY_IO = 1 << 8, KEY_SWAP = 1 << 9, KEY_BASE = 1 << 10,
     KEY_GID_START = 1 << 11, KEY_SECCOMP = 1 << 12, KEY_NET = 1 << 13, KEY_DNS = 1 << 14,
     KEY_TTL = 1 << 15, KEY_ID = 1 << 16, KEY_PROFILE = 1 << 17, KEY_WORKDIR = 1 << 18, KEY_GPU = 1 << 19,
+    KEY_RESTART = 1 << 20,
 };
 
 static unsigned key_bit(const char *key) {
@@ -780,6 +830,7 @@ static unsigned key_bit(const char *key) {
         { "gid_start", KEY_GID_START }, { "seccomp", KEY_SECCOMP }, { "net", KEY_NET },
         { "dns", KEY_DNS }, { "ttl", KEY_TTL }, { "id", KEY_ID },
         { "profile", KEY_PROFILE }, { "workdir", KEY_WORKDIR }, { "gpu", KEY_GPU },
+        { "restart", KEY_RESTART },
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         if (streq(key, keys[i].name))
@@ -925,6 +976,9 @@ static const char *config_line(container_config *config, char *line, unsigned *s
             return (parse_duration_ms(value, &config->ttl_ms) || ttl_of_before(value, &config->ttl_ms)) &&
                    str_copy(config->ttl, value, sizeof(config->ttl))
                    ? NULL : "ttl is not a duration from 1 ms to 365 days, such as 30m or 8h";
+        case KEY_RESTART:
+            return parse_restart_policy(value, &config->restart, &config->restart_tries)
+                   ? NULL : "restart is not no, always, on-failure or on-failure:<n> of 1 to " STRINGIFY(RESTART_TRIES_MAX);
         case KEY_ID:
             return box_id_ok(value) && str_copy(config->id, value, sizeof(config->id))
                    ? NULL : "id is not " STRINGIFY(BOX_ID_LEN) " lowercase hex digits";
@@ -1044,6 +1098,7 @@ static bool same_config(const container_config *a, const container_config *b) {
         a->uid_start != b->uid_start || a->gid_start != b->gid_start ||
         a->seccomp_allow != b->seccomp_allow || a->net != b->net || a->proxy_port != b->proxy_port ||
         a->ndns != b->ndns || !streq(a->ttl, b->ttl) || a->ttl_ms != b->ttl_ms || !streq(a->id, b->id) ||
+        a->restart != b->restart || a->restart_tries != b->restart_tries ||
         a->profile != b->profile || !streq(a->workdir, b->workdir) || a->gpu != b->gpu ||
         a->nvols != b->nvols || a->ndevs != b->ndevs || a->nports != b->nports || a->nlinks != b->nlinks)
         return false;
@@ -1120,6 +1175,12 @@ const char *container_config_save(const char *name, const container_config *conf
         put_line(&out, "base", config->base);
     if (config->ttl[0])
         put_line(&out, "ttl", config->ttl);
+    /* without the line, none: what every container had before 0.12 */
+    if (config->restart != RESTART_NO) {
+        char policy[RESTART_TEXT_MAX];
+        restart_policy_text(policy, config->restart, config->restart_tries);
+        put_line(&out, "restart", policy);
+    }
     if (config->id[0])
         put_line(&out, "id", config->id);
     if (config->profile == PROFILE_AGENT)

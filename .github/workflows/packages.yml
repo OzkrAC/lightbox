@@ -148,6 +148,7 @@ jobs:
               test "$(stat -c %a /var/lib/lightbox)" = 700
               test "$(stat -c %a /var/lib/lightbox/containers)" = 700
               test -f /etc/lightbox/lightbox.conf
+              dpkg -L lightbox | grep -q "/systemd/system/lightbox\.service$"
               lightbox doctor || true
               apt-get purge -y -q lightbox
               test ! -e /usr/bin/lightbox
@@ -179,6 +180,12 @@ jobs:
           test "$(sudo stat -c %a /var/lib/lightbox/containers)" = 700
           test "$(sudo stat -c %a /var/lib/lightbox/rootfs)" = 755
           test ! -e /run/lightbox
+          # lightbox boot's unit (ROADMAP M.2): systemd reads it without a
+          # complaint, and the package neither enables nor starts it
+          unit=$(dpkg -L lightbox | grep '/systemd/system/lightbox\.service$')
+          systemd-analyze verify "$unit"
+          test "$(systemctl is-enabled lightbox.service || true)" = disabled
+          test "$(systemctl is-active lightbox.service || true)" = inactive
       # What doctor says of a runner with the package on it. A runner has no
       # base in /var/lib/lightbox/rootfs, so a check fails, and that is no
       # failure of the package.
@@ -285,6 +292,11 @@ jobs:
             test "$(stat -c %a /var/lib/lightbox)" = 700
             test "$(stat -c %a /var/lib/lightbox/containers)" = 700
             test "$(stat -c %a /var/lib/lightbox/rootfs)" = 755
+            # lightbox boot as a runit service (ROADMAP M.2), not enabled
+            test -x /etc/sv/lightbox/run
+            sh -n /etc/sv/lightbox/run
+            test "$(readlink /etc/sv/lightbox/supervise)" = /run/runit/supervise.lightbox
+            test ! -e /var/service/lightbox
             {
               gcc --version | head -n 1
               lightbox --version

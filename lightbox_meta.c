@@ -465,6 +465,9 @@ void cmd_inspect(int argc, char **argv) {
         net_mode_text(mode, config.net, config.proxy_port);
         report_text(&r, "net", mode);
         report_text(&r, "ttl", config.ttl[0] ? config.ttl : NULL);
+        char restart[RESTART_TEXT_MAX];
+        restart_policy_text(restart, config.restart, config.restart_tries);
+        report_text(&r, "restart", restart);
         report_text(&r, "id", config.id[0] ? config.id : NULL);
         report_text(&r, "profile", config.profile == PROFILE_AGENT ? "agent" : NULL);
         report_text(&r, "workdir", config.workdir[0] ? config.workdir : NULL);

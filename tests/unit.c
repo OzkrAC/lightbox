@@ -71,6 +71,12 @@
  *   unit maskproc                             mask_proc_paths
  *   unit noipv6  <pid>                        netns_disable_ipv6
  *   unit seconds <text>                       parse_seconds
+ *   unit backoff <policy> failed|exited|expired <ran ms> <restarts>
+ *                                             restart_backoff of a box of that --restart that
+ *                                             ended so, after it ran that long, after that many
+ *                                             restarts in a row: "wait <ms> after <restarts>",
+ *                                             "none" or "given up"; "refused" for a policy that
+ *                                             is none
  *   unit number  <text> <min> <max>           lc_parse_int64, as lightbox reads a number:
  *                                             the number, or "refused"
  *   unit limit   mem|pids|cpu|oom <text>      the check that an option, a setting and a .conf
@@ -86,8 +92,9 @@
  *   unit config-write <dir> <name> [<field>=<value>...]
  *                                             container_config_save of a configuration with these
  *                                             values put in unchecked, as no command would: mem,
- *                                             pids, cpu, io, link, and src and dst for a volume.
- *                                             "written", or "refused: <why>"
+ *                                             pids, cpu, io, link, src and dst for a volume, swap,
+ *                                             ttl, id, profile, workdir, and restart, a policy or
+ *                                             "broken". "written", or "refused: <why>"
  *   unit streams <file>                       reserve_standard_streams, then the number
  *                                             the next descriptor gets, written to <file>
  *   unit init    <how> confined|open <seconds> <hook script | -> <log file | -> [<grace>]
@@ -454,6 +461,9 @@ static void put_config(const container_config *config) {
     } else {
         put("ttl -\n");
     }
+    char restart[RESTART_TEXT_MAX];
+    restart_policy_text(restart, config->restart, config->restart_tries);
+    put_line("restart ", restart);
     put_line("id ", config->id[0] ? config->id : "-");
     put_line("profile ", config->profile == PROFILE_AGENT ? "agent" : "-");
     put_line("workdir ", config->workdir[0] ? config->workdir : "-");
@@ -481,7 +491,8 @@ static void put_config(const container_config *config) {
 /* A field of a configuration set to a value as it is, however long it is
  * allowed to be and whatever is in it. */
 static void set_unchecked(container_config *config, const char *assignment) {
-    static const char *const fields[] = { "mem=", "pids=", "cpu=", "io=", "link=", "src=", "dst=", "swap=", "ttl=", "id=", "profile=", "workdir=" };
+    static const char *const fields[] = { "mem=", "pids=", "cpu=", "io=", "link=", "src=", "dst=", "swap=", "ttl=", "id=", "profile=", "workdir=",
+                                          "restart=" };
     size_t which = 0, len = 0;
     for (; which < sizeof(fields) / sizeof(fields[0]); which++) {
         len = lc_string_length(fields[which]);
@@ -516,6 +527,15 @@ static void set_unchecked(container_config *config, const char *assignment) {
         /* agent, the one profile there is */
         case 10: config->profile = PROFILE_AGENT; fits = streq(value, "agent"); break;
         case 11: fits = str_copy(config->workdir, value, sizeof(config->workdir)); break;
+        /* a policy, or "broken": on-failure with no tries, which no reader takes */
+        case 12: if (streq(value, "broken")) {
+                     config->restart = RESTART_ON_FAILURE;
+                     config->restart_tries = 0;
+                     fits = true;
+                 } else {
+                     fits = parse_restart_policy(value, &config->restart, &config->restart_tries);
+                 }
+                 break;
         default: break;
     }
     if (!fits)
@@ -763,17 +783,14 @@ static int unit_sleeper(void *arg) {
 
 /* What the monitor saw, into the file that the name is (ROADMAP M.1): the
  * exit code of its child, and the descriptors it holds. */
-static void unit_monitor_ended(const char *record, int32_t pid, const char *started, const lc_wait_status *status,
-                               bool expired, int32_t log_fd) {
-    (void)log_fd;
-    (void)pid;
-    (void)started;
+static bool unit_monitor_ended(struct monitor_end *end) {
+    const char *record = end->name;
     char text[256], digits[16];
     bool cut = false;
-    fmt_int(digits, lc_wait_status_exit_code(status));
+    fmt_int(digits, lc_wait_status_exit_code(end->status));
     size_t pos = str_append(text, 0, "status ", sizeof(text), &cut);
     pos = str_append(text, pos, digits, sizeof(text), &cut);
-    if (expired)
+    if (end->expired)
         pos = str_append(text, pos, " expired", sizeof(text), &cut);
     pos = str_append(text, pos, " fds", sizeof(text), &cut);
     lc_sysret dir = lc_kernel_open_file("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
@@ -794,6 +811,7 @@ static void unit_monitor_ended(const char *record, int32_t pid, const char *star
     }
     str_append(text, pos, "\n", sizeof(text), &cut);
     (void)lc_file_write_all(record, text, lc_string_length(text));
+    return false;
 }
 
 static int unit_init_child(void *arg) {
@@ -1539,6 +1557,26 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc == 3 && streq(argv[1], "noipv6")) {
         put_result(netns_disable_ipv6(number_arg(argv[2])));
+        return 0;
+    }
+    if (argc == 6 && streq(argv[1], "backoff")) {
+        container_config config;
+        container_config_init(&config);
+        if (!parse_restart_policy(argv[2], &config.restart, &config.restart_tries)) {
+            put("refused\n");
+            return 0;
+        }
+        lc_result ran = lc_parse_int64(argv[4], lc_string_length(argv[4]), 0, INT64_MAX);
+        int restarts = number_arg(argv[5]);
+        if (ran.error || (!streq(argv[3], "failed") && !streq(argv[3], "exited") && !streq(argv[3], "expired")))
+            die("unit: backoff <policy> failed|exited|expired <ran ms> <restarts>");
+        int64_t wait = 0;
+        int got = restart_backoff(&config, streq(argv[3], "failed"), streq(argv[3], "expired"), ran.value,
+                                  &restarts, &wait);
+        if (got == 0)
+            (void)LC_PRINT_LINE(STDOUT, "wait ", wait, " after ", restarts);
+        else
+            put(got == -2 ? "given up\n" : "none\n");
         return 0;
     }
     if (argc == 3 && streq(argv[1], "seconds")) {
@@ -2571,7 +2609,7 @@ int main(int argc, char **argv, char **envp) {
         put_result(each_listed_pid(argv[2], put_pid));
         return 0;
     }
-    die("usage: unit run|quiet <program> [args...] | unit capture <size> <program> [args...] | unit status <n>\n"
+    die("usage: unit run|quiet <program> [args...] | unit capture <size> <program> [args...]\n"
         "       unit mount <source> <target> <fstype> <flags> <data> | unit mkdirs <path> | unit loopback\n"
         "       unit caps | unit sandbox <program> [args...] | unit maskproc | unit noipv6 <pid>\n"
         "       unit seconds <text> | unit streams <file> | unit init <how> confined|open <seconds> <hook script | -> <log file | -> [<grace>]\n"
