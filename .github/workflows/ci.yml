@@ -201,11 +201,12 @@ jobs:
           sudo apt-get install -y ninja-build gcc-aarch64-linux-gnu
       - name: Build
         run: make CC=aarch64-linux-gnu-gcc
-      - name: The result is a static aarch64 executable
+      - name: The result is a static PIE for aarch64, with the stack protector
         run: |
           file lightbox
           file lightbox | grep -q 'ARM aarch64'
-          file lightbox | grep -q 'statically linked'
+          file lightbox | grep -q 'static-pie linked'
+          make CC=aarch64-linux-gnu-gcc test-binary
 
   # The .deb and the .xbps, for both architectures: each is built, installed
   # and used, and kept as an artifact of the run. packages.yml has the jobs.

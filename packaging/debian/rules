@@ -1,11 +1,14 @@
 #!/usr/bin/make -f
 #
-# lightbox is a static program without a C library. It cannot be a PIE yet,
-# has no stack protector, as lightc sets up no canary, and is not built with
-# link-time optimisation, which no suite has run. Its Makefile holds to that
-# whatever flags it is given; this line keeps dpkg from asking for what it
-# would not get.
-export DEB_BUILD_MAINT_OPTIONS = hardening=+all,-pie,-stackprotector optimize=-lto
+# lightbox is a static PIE without a C library, built with the stack
+# protector, and not with link-time optimisation, which no suite has run. Its
+# Makefile holds to that whatever flags it is given. dpkg's hardening is all
+# on: its stack protector is the one lightbox has, and its PIE adds nothing on
+# amd64 and arm64, where the compiler makes PIEs unasked. Turned off, it would
+# hand the link -no-pie, through dpkg's no-pie-link.specs, as the link names no
+# -fPIE, and gcc takes the last of -static-pie and -no-pie: lightbox would not
+# be a PIE.
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all optimize=-lto
 
 %:
 	dh $@

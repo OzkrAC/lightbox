@@ -60,8 +60,8 @@ CSTD := $(or $(call cc-option,-std=c23),-std=c2x)
 WARN := -Wall -Wextra -Wpedantic
 
 # Hardening that needs no runtime support. The non-executable stack marking
-# comes from lightc's linker script; the stack protector needs lightc's canary
-# setup and is not available yet.
+# comes from lightc's linker script. The stack protector and the static PIE,
+# which need lightc's start-up, are in LB_CFLAGS and LB_LDFLAGS below.
 HARDEN := $(call cc-option,-fstack-clash-protection) \
           $(call cc-option,-ftrivial-auto-var-init=zero)
 ifeq ($(ARCH),x86_64)
@@ -79,14 +79,18 @@ CFLAGS  ?= -O2
 LDFLAGS ?=
 
 # What lightbox is compiled and linked with. What it needs comes after CFLAGS
-# and LDFLAGS, so that it holds whatever those say: a freestanding, static
-# program without a C library; no stack protector, as lightc sets up no canary
-# yet; and no link-time optimisation, which no suite has run.
+# and LDFLAGS, so that it holds whatever those say: a freestanding program
+# without a C library; a static PIE, which the kernel loads at an address of
+# its choosing, different at every start, and lightc's _start_pie relocates
+# before anything else runs, laid out by lightc-pie.ld; the stack protector,
+# whose canary lightc's start-up takes from the random bytes the kernel hands
+# every program, before main; and no link-time optimisation, which no suite
+# has run.
 LB_CFLAGS  = $(CSTD) -DNDEBUG $(WARN) $(HARDEN) $(ARCH_CFLAGS) $(CFLAGS) $(EXTRA_CFLAGS) \
              -ffreestanding -nostdlib -nostartfiles -nodefaultlibs \
-             -fno-stack-protector -fno-lto -I$(LIGHTC)/include
-LB_LDFLAGS = $(LDFLAGS) -static -no-pie -nostdlib -nostartfiles -nodefaultlibs \
-             -fno-lto -T $(LIGHTC)/lightc.ld
+             -fstack-protector-strong -fPIE -fno-lto -I$(LIGHTC)/include
+LB_LDFLAGS = $(LDFLAGS) -static-pie -Wl,-e,_start_pie -nostdlib -nostartfiles -nodefaultlibs \
+             -fno-lto -T $(LIGHTC)/lightc-pie.ld
 
 SRCS = lightbox.c lightbox_meta.c lightbox_state.c lightbox_container.c lightbox_net.c lightbox_config.c lightbox_util.c lightbox_base.c lightbox_netlink.c lightbox_userns.c lightbox_audit.c lightbox_sha256.c lightbox_tar.c lightbox_gpu.c lightbox_json.c lightbox_image.c lightbox_relay.c
 OBJS = $(SRCS:.c=.o)
@@ -98,29 +102,36 @@ lightbox: $(OBJS) $(LIGHTC_LIB)
 	$(CC) $(LB_LDFLAGS) $(OBJS) $(LIGHTC_LIB) -o $@
 	$(STRIP) $@
 
-%.o: %.c | $(LIGHTC_HDR)
+# An object depends on this Makefile too, which holds the flags it is compiled
+# with: when they change, as when the stack protector came, every object is
+# compiled again, and none is linked as the old flags made it.
+%.o: %.c Makefile | $(LIGHTC_HDR)
 	$(CC) $(LB_CFLAGS) -MMD -MP -c $< -o $@
 
 -include $(DEPS) tests/seccomp_profile.d tests/unit.d
 
 ifeq ($(LIGHTC_KIND),submodule)
 
-# lightc is built as lightc builds itself: the flags this make was given are
-# lightbox's, and are kept from its configure. It is built again when what it
-# is built from changes, as it does when the pin moves to another release:
-# configure is run again, as a release of lightc asks, and ninja builds what
-# changed. A library of an older pin is never linked with newer headers.
+# lightc is built as lightc builds itself, configured --pie, as lightbox is a
+# static PIE: the flags this make was given are lightbox's, and are kept from
+# its configure. It is built again when what it is built from changes, as it
+# does when the pin moves to another release, and when this Makefile does,
+# which holds the line that configures it: configure is run again, as a
+# release of lightc asks, and ninja builds what changed. The library is then
+# touched, as ninja leaves it as it is when none of its sources changed, as
+# when only a linker script did, which lightbox has to be linked again with.
+# A library of an older pin is never linked with newer headers.
 LIGHTC_SRC := $(wildcard $(LIGHTC)/configure $(LIGHTC)/*.ld $(LIGHTC)/src/*.c $(LIGHTC)/src/*.h \
                          $(LIGHTC)/include/lightc/*.h $(LIGHTC)/arch/*/*.S $(LIGHTC)/arch/*/*.c)
-$(LIGHTC_LIB): $(LIGHTC_SRC)
-	cd $(LIGHTC) && CFLAGS= LDFLAGS= ARCH=$(ARCH) CC=$(CC) AR=$(AR) ./configure release && ninja build/liblightc.a
+$(LIGHTC_LIB): $(LIGHTC_SRC) Makefile
+	cd $(LIGHTC) && CFLAGS= LDFLAGS= ARCH=$(ARCH) CC=$(CC) AR=$(AR) ./configure release --pie && ninja build/liblightc.a && touch build/liblightc.a
 
 else ifeq ($(LIGHTC_KIND),external)
 
 $(LIGHTC_LIB):
 	@echo "lightbox: $(LIGHTC_LIB) does not exist." >&2
 	@echo "  $(LIGHTC) is not lightbox's own submodule, so lightbox will not configure or build it." >&2
-	@echo "  Build it yourself:   (cd $(LIGHTC) && ./configure release && ninja build/liblightc.a)" >&2
+	@echo "  Build it yourself:   (cd $(LIGHTC) && ./configure release --pie && ninja build/liblightc.a)" >&2
 	@echo "  or use the pinned copy:   git submodule update --init" >&2
 	@false
 
@@ -166,10 +177,11 @@ check-sys:
 	done
 
 # ─── Tests ──────────────────────────────────────────────────────────────────
-# The unit, validation and seccomp suites run as an ordinary user and start no
-# container; "make test" runs those three. The lifecycle suite, further down,
-# starts containers and needs root. In all of them an open finding is an
-# expected failure that names its ledger id in ROADMAP.md; see tests/lib.sh.
+# The unit, validation, seccomp and binary suites run as an ordinary user and
+# start no container; "make test" runs those four. The lifecycle suite,
+# further down, starts containers and needs root. In all of them an open
+# finding is an expected failure that names its ledger id in ROADMAP.md; see
+# tests/lib.sh.
 
 # Compiler for the one hosted test program (it needs a C library and threads).
 HOSTCC ?= cc
@@ -214,7 +226,13 @@ SECCOMP_TESTS = tests/seccomp_profile tests/seccomp_thread \
 test-seccomp: $(SECCOMP_TESTS)
 	bash tests/seccomp_cases.sh tests/seccomp_profile tests/seccomp_thread
 
-test: test-unit test-validation test-seccomp
+# The program's headers and its objects' symbols, as readelf reads them: a
+# static PIE, no writable code, and the stack protector. It runs nothing, so
+# it checks a lightbox built for another architecture too.
+test-binary: lightbox
+	bash tests/binary.sh ./lightbox $(OBJS)
+
+test: test-unit test-validation test-seccomp test-binary
 
 # The suite that starts containers. It needs root, a kernel with bridge, veth
 # and cgroup v2, and a static busybox, and it runs in private network, mount
@@ -302,4 +320,4 @@ clean:
 	rm -f $(SECCOMP_TESTS) tests/seccomp_profile.o tests/seccomp_profile.d
 	rm -f tests/unit tests/unit.o tests/unit.d tests/devices_filter
 
-.PHONY: analyze bench check check-sys clean dist install test test-lifecycle test-seccomp test-unit test-validation uninstall
+.PHONY: analyze bench check check-sys clean dist install test test-binary test-lifecycle test-seccomp test-unit test-validation uninstall
