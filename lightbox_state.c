@@ -173,7 +173,7 @@ int record_container_state(const char *name, const char *state) {
     if (container_run_dir_make(name) != 0)
         return -1;
     container_state_path(path, name);
-    if (write_file_volatile(path, state) < 0)
+    if (write_text(path, state, MODE_PRIVATE_FILE, WRITE_RECORD).error)
         return -1;
     forget_old_record(name, ".state");      /* what an older lightbox last said */
     return 0;
@@ -194,7 +194,7 @@ void get_container_state(const char *name, char *buf, size_t bufsz) {
     if (read_record(name, "state", ".state", buf, bufsz) > 0)
         return;
     container_creating_path(path, name);
-    str_copy_or_die(buf, path_exists(path) ? "creating" : "stopped", bufsz, "a container's state");
+    str_copy_or_die(buf, lc_file_exists(path).value ? "creating" : "stopped", bufsz, "a container's state");
 }
 
 /* What init said when it ended: its exit status. False when it said
@@ -219,38 +219,16 @@ int get_container_pid(const char *name) {
     return parse_int_in(buf, 1, PIDS_LIMIT_MAX, &pid) ? pid : -1;
 }
 
+/* A process's start time, field 22 of /proc/<pid>/stat, read by lightc's
+ * lc_process_start_time, in the digits a record keeps: 0, or -1. For a pid
+ * above 0 only, as lightc reads 0 as this process. */
 int proc_starttime(int pid, char *buf, size_t bufsz) {
-    char path[64], statbuf[512];
-    if (!proc_pid_path(path, sizeof(path), pid, "/stat") ||
-        read_file(path, statbuf, sizeof(statbuf)) <= 0)
+    lc_result started = pid > 0 ? lc_process_start_time(pid) : (lc_result){ .error = LC_ERR_SRCH };
+    if (started.error || LC_FORMAT(buf, bufsz, (uint64_t)started.value).error) {
+        if (bufsz > 0)
+            buf[0] = '\0';
         return -1;
-
-    char *p = statbuf;
-    char *last_paren = NULL;
-    while (*p) {
-        if (*p == ')') last_paren = p;
-        p++;
     }
-    if (!last_paren) return -1;
-
-    p = last_paren + 1;
-    while (*p == ' ') p++;
-
-    for (int field = 3; field < 22; field++) {
-        while (*p && *p != ' ') p++;
-        while (*p == ' ') p++;
-    }
-
-    if (!*p) return -1;
-
-    size_t len = 0;
-    while (p[len] && p[len] != ' ' && p[len] != '\n')
-        len++;
-    if (len == 0 || len >= bufsz)
-        return -1;
-
-    lc_bytes_copy(buf, p, len);
-    buf[len] = '\0';
     return 0;
 }
 
@@ -267,11 +245,11 @@ int container_record_pid(const char *name, int pid) {
     if (container_run_dir_make(name) != 0)
         return -1;
     container_pid_start_path(path, name);
-    if (write_file_volatile(path, started) < 0)
+    if (write_text(path, started, MODE_PRIVATE_FILE, WRITE_RECORD).error)
         return -1;
     fmt_int(pidbuf, pid);
     container_pid_path(path, name);
-    if (write_file_volatile(path, pidbuf) < 0)
+    if (write_text(path, pidbuf, MODE_PRIVATE_FILE, WRITE_RECORD).error)
         return -1;
     return 0;
 }

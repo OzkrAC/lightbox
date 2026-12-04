@@ -150,45 +150,31 @@ bool name_is_valid(const char *name) {
 
 /* ─── Time ──────────────────────────────────────────────────────────────── */
 
-static int64_t monotonic_ms(void) {
-    lc_timespec now = { 0, 0 };
-    lc_kernel_get_clock(LC_CLOCK_MONOTONIC, &now);
-    return now.seconds * 1000 + now.nanoseconds / 1000000;
-}
-
-static void sleep_ms(int64_t ms) {
-    lc_timespec nap = { .seconds = ms / 1000, .nanoseconds = (ms % 1000) * 1000000 };
-    lc_kernel_sleep(&nap);
-}
-
-/* Wait until a descriptor has something to read, for at most ms milliseconds. */
+/* Wait until a descriptor has something to read, or has hung up, for at
+ * most ms milliseconds, by lightc's lc_wait_fd: again to the same deadline
+ * after each signal that ends the wait, as lightc leaves to its caller. */
 static bool readable_within(int32_t fd, int64_t ms) {
-    int64_t deadline = monotonic_ms() + ms;
-    for (;;) {
-        int64_t left = deadline - monotonic_ms();
-        if (left < 0)
-            left = 0;
-        lc_timespec limit = { .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
-        lc_pollfd one = { .fd = fd, .events = POLLIN, .revents = 0 };
-        lc_sysret n = lc_kernel_ppoll(&one, 1, &limit, NULL, 0);
-        if (n == -LC_ERR_INTR)
-            continue;
-        return n > 0;
-    }
+    int64_t deadline = lc_time_now_ns(LC_CLOCK_MONOTONIC) + ms * 1000000;
+    lc_result ready;
+    do
+        ready = lc_wait_fd(fd, LC_POLLIN, deadline);
+    while (ready.error == LC_ERR_INTR);
+    return !ready.error;
 }
 
 /* ─── Cgroup management ─────────────────────────────────────────────────── */
 
 [[nodiscard]] static bool cgroup_path(char *buf, const char *name) {
-    return path_join(buf, MAX_PATH, cfg_global.cgroup_base, name);
+    return !lc_path_join(buf, MAX_PATH, cfg_global.cgroup_base, name).error;
 }
 
-/* Write one of a cgroup's files: 0, or -1. */
+/* Write one of a cgroup's files, which is never made where it is missing,
+ * as for a controller that is not enabled: 0, or -1. */
 [[nodiscard]] static int cgroup_write(const char *cg, const char *file, const char *value) {
     char path[MAX_PATH];
-    if (!path_join(path, sizeof(path), cg, file))
+    if (lc_path_join(path, sizeof(path), cg, file).error)
         return -1;
-    return write_file(path, value);
+    return write_text(path, value, 0, LC_FILE_WRITE_EXISTING).error ? -1 : 0;
 }
 
 /* The controllers a container's cgroup can have, in the order they are enabled. */
@@ -329,7 +315,7 @@ static const char *device_filter_attach(const char *cg, const struct lb_dev_row 
 static const char *cgroup_create(const char *name, int pid, const container_config *config,
                                  const struct lb_dev_row *given) {
     char cg[MAX_PATH], path[MAX_PATH];
-    if (!cgroup_path(cg, name) || !path_join(path, sizeof(path), cg, "cgroup.controllers"))
+    if (!cgroup_path(cg, name) || lc_path_join(path, sizeof(path), cg, "cgroup.controllers").error)
         return "the path of the container's cgroup is too long";
 
     /* The controllers one at a time, at the root and below it: one that a
@@ -359,7 +345,7 @@ static const char *cgroup_create(const char *name, int pid, const container_conf
          * limit a process is killed, and does not go on in swap. */
         if (cgroup_write(cg, "memory.swap.max", config->swap[0] ? config->swap : "0") < 0) {
             char swap_path[MAX_PATH];
-            if (!path_join(swap_path, sizeof(swap_path), cg, "memory.swap.max") || path_exists(swap_path))
+            if (lc_path_join(swap_path, sizeof(swap_path), cg, "memory.swap.max").error || lc_file_exists(swap_path).value)
                 return "failed to set the swap limit";
             if (config->swap[0] && !streq(config->swap, "max"))
                 return "this kernel does not count swap for cgroups, and the container has a swap limit";
@@ -459,7 +445,7 @@ static void kill_pid(int pid) {
 /* Does the cgroup's own account say that no process is left in it? */
 static bool cgroup_is_empty(const char *cg) {
     char path[MAX_PATH], events[256];
-    if (!path_join(path, MAX_PATH, cg, "cgroup.events") ||
+    if (lc_path_join(path, MAX_PATH, cg, "cgroup.events").error ||
         read_file(path, events, sizeof(events)) <= 0)
         return false;
     for (const char *line = events; *line; ) {
@@ -512,7 +498,7 @@ static void each_cgroup_below(const char *cg, int depth, void (*fn)(const char *
             pos += reclen;
             bool dot = entry[0] == '.' && (entry[1] == '\0' || (entry[1] == '.' && entry[2] == '\0'));
             char path[MAX_PATH];
-            if (dot || type != CG_DIRENT_DIR || !path_join(path, sizeof(path), cg, entry))
+            if (dot || type != CG_DIRENT_DIR || lc_path_join(path, sizeof(path), cg, entry).error)
                 continue;
             each_cgroup_below(path, depth - 1, fn);
             fn(path, entry);
@@ -524,7 +510,7 @@ static void each_cgroup_below(const char *cg, int depth, void (*fn)(const char *
 static void kill_listed_in(const char *path, const char *entry) {
     (void)entry;
     char procs[MAX_PATH];
-    if (path_join(procs, sizeof(procs), path, "cgroup.procs"))
+    if (!lc_path_join(procs, sizeof(procs), path, "cgroup.procs").error)
         (void)each_listed_pid(procs, kill_pid);
 }
 
@@ -542,7 +528,7 @@ static bool cgroup_kill_all(const char *cg) {
     if (cgroup_write(cg, "cgroup.kill", "1") == 0)
         return true;
     char procs[MAX_PATH];
-    if (path_join(procs, sizeof(procs), cg, "cgroup.procs"))
+    if (!lc_path_join(procs, sizeof(procs), cg, "cgroup.procs").error)
         (void)each_listed_pid(procs, kill_pid);
     each_cgroup_below(cg, CGROUP_DEPTH_MAX, kill_listed_in);
     return false;
@@ -555,8 +541,8 @@ static bool cgroup_kill_all(const char *cg) {
  */
 static bool cgroup_end_all(const char *cg, int64_t deadline) {
     bool at_once = cgroup_kill_all(cg);
-    while (!cgroup_is_empty(cg) && monotonic_ms() < deadline) {
-        sleep_ms(10);
+    while (!cgroup_is_empty(cg) && lc_time_monotonic_ms() < deadline) {
+        lc_time_sleep_milliseconds(10);
         if (!at_once)
             (void)cgroup_kill_all(cg);
     }
@@ -573,9 +559,9 @@ static lc_sysret cgroup_remove_all(const char *cg, int64_t deadline) {
     for (;;) {
         each_cgroup_below(cg, CGROUP_DEPTH_MAX, remove_cgroup_dir);
         lc_sysret rc = lc_kernel_unlinkat(AT_FDCWD, cg, AT_REMOVEDIR);
-        if (rc != -LC_ERR_BUSY || monotonic_ms() >= deadline)
+        if (rc != -LC_ERR_BUSY || lc_time_monotonic_ms() >= deadline)
             return rc;
-        sleep_ms(10);
+        lc_time_sleep_milliseconds(10);
         if (!cgroup_is_empty(cg))
             (void)cgroup_kill_all(cg);
     }
@@ -594,9 +580,9 @@ static int cgroup_destroy(const char *name) {
         return -1;
     }
 
-    if (!path_exists(cg)) return 0;
+    if (!lc_file_exists(cg).value) return 0;
 
-    int64_t deadline = monotonic_ms() + CGROUP_EMPTY_MS;
+    int64_t deadline = lc_time_monotonic_ms() + CGROUP_EMPTY_MS;
     (void)cgroup_end_all(cg, deadline);
     lc_sysret rc = cgroup_remove_all(cg, deadline);
     if (rc < 0 && rc != -LC_ERR_NOENT) {
@@ -671,7 +657,7 @@ static void exec_cgroup_make(const char *name, char cg[MAX_PATH]) {
     at = str_append(entry, at, self, sizeof(entry), &cut);
     at = str_append(entry, at, "-", sizeof(entry), &cut);
     (void)str_append(entry, at, started, sizeof(entry), &cut);
-    if (cut || !cgroup_path(container_cg, name) || !path_join(cg, MAX_PATH, container_cg, entry))
+    if (cut || !cgroup_path(container_cg, name) || lc_path_join(cg, MAX_PATH, container_cg, entry).error)
         die("Error: the path of the exec's cgroup is too long");
     lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, cg, 0755);
     if (rc < 0) {
@@ -692,9 +678,9 @@ static void exec_cgroup_make(const char *name, char cg[MAX_PATH]) {
  */
 static void exec_cgroup_end(const char *name, const char *cg, bool limited) {
     if (limited)
-        (void)cgroup_end_all(cg, monotonic_ms() + CGROUP_EMPTY_MS);
+        (void)cgroup_end_all(cg, lc_time_monotonic_ms() + CGROUP_EMPTY_MS);
     if (cgroup_is_empty(cg))
-        (void)cgroup_remove_all(cg, monotonic_ms() + 1000);
+        (void)cgroup_remove_all(cg, lc_time_monotonic_ms() + 1000);
     char container_cg[MAX_PATH];
     if (cgroup_path(container_cg, name))
         each_cgroup_below(container_cg, 1, remove_exec_cgroup_left);
@@ -711,7 +697,7 @@ static void exec_cgroup_end(const char *name, const char *cg, bool limited) {
  * it is kept as the monitors come and go; setup --teardown takes it away.
  */
 static void monitor_cgroup_make(char cg[MAX_PATH]) {
-    if (!path_join(cg, MAX_PATH, cfg_global.cgroup_base, MONITOR_CGROUP))
+    if (lc_path_join(cg, MAX_PATH, cfg_global.cgroup_base, MONITOR_CGROUP).error)
         die("Error: the path of the containers' monitors' cgroup is too long");
     (void)lc_kernel_mkdirat(AT_FDCWD, cfg_global.cgroup_base, 0755);
     lc_sysret rc = lc_kernel_mkdirat(AT_FDCWD, cg, 0755);
@@ -732,7 +718,7 @@ static void monitor_cgroup_make(char cg[MAX_PATH]) {
  * has no cgroup.procs to write to. */
 static lc_sysret cgroup_enter(const char *cg) {
     char path[MAX_PATH], self[16];
-    if (!path_join(path, sizeof(path), cg, "cgroup.procs"))
+    if (lc_path_join(path, sizeof(path), cg, "cgroup.procs").error)
         return -LC_ERR_NAMETOOLONG;
     lc_sysret fd = lc_kernel_open_file(path, O_WRONLY | O_CLOEXEC, 0);
     if (fd < 0)
@@ -888,7 +874,7 @@ static void mask_proc_paths(void) {
         "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys",
     };
     for (size_t i = 0; i < sizeof(read_only) / sizeof(read_only[0]); i++) {
-        if (!path_exists(read_only[i]))
+        if (!lc_file_exists(read_only[i]).value)
             continue;
         require_mount(read_only[i], read_only[i], NULL, MS_BIND, NULL);
         require_mount(NULL, read_only[i], NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
@@ -929,10 +915,10 @@ static const char *io_disk_problem(const char *limit) {
     while (limit[i] && limit[i] != ' ' && pos + 1 < sizeof(path))
         path[pos++] = limit[i++];
     path[pos] = '\0';
-    if (!path_exists(path))
+    if (!lc_file_exists(path).value)
         return "there is no block device with that number on this host";
     char partition[80];
-    if (!path_join(partition, sizeof(partition), path, "partition") || path_exists(partition))
+    if (lc_path_join(partition, sizeof(partition), path, "partition").error || lc_file_exists(partition).value)
         return "that is a partition, and the kernel limits only whole disks";
     return NULL;
 }
@@ -1108,7 +1094,7 @@ static const char *write_etc_files(const char *root, const char *name, const cha
 static bool overlay_dirs(const char *name, char work[MAX_PATH], char merged[MAX_PATH]) {
     char cdir[MAX_PATH];
     container_dir_path(cdir, name);
-    return path_join(work, MAX_PATH, cdir, ".work") && path_join(merged, MAX_PATH, cdir, ".merged");
+    return !lc_path_join(work, MAX_PATH, cdir, ".work").error && !lc_path_join(merged, MAX_PATH, cdir, ".merged").error;
 }
 
 #define OVERLAY_CANNOT_MOUNT 3
@@ -1219,19 +1205,17 @@ static int in_overlay(const struct overlay_job *job) {
         }
         lc_kernel_exit(0);
     }
-    int32_t status = 0;
-    lc_sysret got;
-    do {
-        got = lc_kernel_wait_for_child((int32_t)child, &status, 0);
-    } while (got == -LC_ERR_INTR);
-    return got == child ? exit_code_from_status(status) : 1;
+    lc_wait_status status;
+    return wait_child((int32_t)child, &status) == 0 ? lc_wait_status_exit_code(&status) : 1;
 }
 
 static bool overlay_mounts_here(const char *name, const container_config *userns) {
     char cdir[MAX_PATH], lower[MAX_PATH], upper[MAX_PATH], work[MAX_PATH], merged[MAX_PATH], options[4 * MAX_PATH];
     container_dir_path(cdir, name);
-    if (!path_join(lower, sizeof(lower), cdir, ".try-lower") || !path_join(upper, sizeof(upper), cdir, ".try-upper") ||
-        !path_join(work, sizeof(work), cdir, ".try-work") || !path_join(merged, sizeof(merged), cdir, ".try-root"))
+    if (lc_path_join(lower, sizeof(lower), cdir, ".try-lower").error ||
+        lc_path_join(upper, sizeof(upper), cdir, ".try-upper").error ||
+        lc_path_join(work, sizeof(work), cdir, ".try-work").error ||
+        lc_path_join(merged, sizeof(merged), cdir, ".try-root").error)
         return false;
     const char *dirs[] = { lower, upper, work, merged };
     bool made = true;
@@ -1252,7 +1236,7 @@ static bool overlay_mounts_here(const char *name, const container_config *userns
     };
     bool mounts = made && !cut && in_overlay(&job) == 0;
     for (size_t i = 0; i < 4; i++)
-        if (path_exists(dirs[i]))
+        if (lc_file_exists(dirs[i]).value)
             require_rm_rf(dirs[i]);
     return mounts;
 }
@@ -1295,7 +1279,7 @@ static int overlay_etc(const char *name, const container_config *cfg, const char
     if (code == OVERLAY_CANNOT_MOUNT) {
         /* nothing was written: the copy goes where the upper layer was */
         (void)lc_kernel_unlinkat(AT_FDCWD, merged, AT_REMOVEDIR);
-        if (path_exists(work))
+        if (lc_file_exists(work).value)
             require_rm_rf(work);
     }
     return code;
@@ -1426,7 +1410,7 @@ static void add_workspace(container_config *cfg, const char *dir) {
         if (*c == ':')
             die2("Error: --workspace takes a directory whose path has no ':', as a volume's has none: ", dir);
     }
-    if (!path_is_directory(dir))
+    if (!lc_file_is_directory(dir).value)
         die2("Error: --workspace takes a directory that is there: ", dir);
     char spec[MAX_PATH + sizeof(WORKSPACE_DIR) + 1];
     size_t at = 0;
@@ -1507,7 +1491,7 @@ static int upper_whole_keep(const char *name);
 enum { LIMIT_MEM, LIMIT_SWAP, LIMIT_PIDS, LIMIT_CPU };
 
 static bool limit_amount(int kind, const char *text, uint64_t *amount) {
-    int64_t count;
+    int count;
     int quota;
     switch (kind) {
     case LIMIT_MEM:
@@ -1518,7 +1502,7 @@ static bool limit_amount(int kind, const char *text, uint64_t *amount) {
             *amount = UINT64_MAX;
             return true;
         }
-        if (!pids_limit_ok(text) || !parse_number(text, 1, PIDS_LIMIT_MAX, &count))
+        if (!pids_limit_ok(text) || !parse_int_in(text, 1, PIDS_LIMIT_MAX, &count))
             return false;
         *amount = (uint64_t)count;
         return true;
@@ -1789,7 +1773,7 @@ static void cmd_create(int argc, char **argv) {
     char cdir[MAX_PATH], root[MAX_PATH];
     container_dir_path(cdir, name);
     container_root(root, name);
-    if (path_exists(cdir)) die2("Error: container already exists: ", name);
+    if (lc_file_exists(cdir).value) die2("Error: container already exists: ", name);
 
     /* The base must be a directory with something in it. A link to one is
      * followed. Checked before anything is created, so a refusal leaves
@@ -1797,7 +1781,7 @@ static void cmd_create(int argc, char **argv) {
     if (base_id) {
         /* the snapshot's files are the base, for a copy too; it is looked at
          * once more with the store locked, when no base rm can come between */
-        if (!base_rootfs_path(cfg_global.rootfs, base_id) || !path_is_directory(cfg_global.rootfs))
+        if (!base_rootfs_path(cfg_global.rootfs, base_id) || !lc_file_is_directory(cfg_global.rootfs).value)
             die2("Error: there is no base snapshot ", base_id);
     } else if (!create_image) {
         lc_file_info stx;
@@ -1805,10 +1789,10 @@ static void cmd_create(int argc, char **argv) {
             die2("Error: base rootfs does not exist: ", cfg_global.rootfs);
         if (stx.type != LC_DT_DIR)
             die2("Error: base rootfs is not a directory: ", cfg_global.rootfs);
-        int empty = dir_is_empty(cfg_global.rootfs);
-        if (empty < 0)
+        lc_result empty = lc_directory_is_empty(cfg_global.rootfs);
+        if (empty.error)
             die2("Error: base rootfs cannot be read: ", cfg_global.rootfs);
-        if (empty)
+        if (empty.value)
             die2("Error: base rootfs is empty: ", cfg_global.rootfs);
         if (image_layout_at(cfg_global.rootfs)) {
             print_str(STDERR, "Error: the base is an image and no root filesystem: ");
@@ -1822,7 +1806,7 @@ static void cmd_create(int argc, char **argv) {
     /* One create at a time: what one decides about names and addresses holds
      * until it is done. */
     store_lock();
-    if (base_id && !path_is_directory(cfg_global.rootfs))
+    if (base_id && !lc_file_is_directory(cfg_global.rootfs).value)
         die2("Error: there is no base snapshot ", base_id);
     /* A link to a container of --net proxy would be a way out of it. The
      * firewall drops what the bridge would switch to or from one, whatever
@@ -1831,7 +1815,7 @@ static void cmd_create(int argc, char **argv) {
         static container_config peer;
         char peer_dir[MAX_PATH];
         container_dir_path(peer_dir, cfg.links[i]);
-        if (path_exists(peer_dir) && container_config_load(cfg.links[i], &peer) == NULL && peer.net == NET_PROXY)
+        if (lc_file_exists(peer_dir).value && container_config_load(cfg.links[i], &peer) == NULL && peer.net == NET_PROXY)
             die2("Error: --link names a container of --net proxy, which reaches its proxy and nothing else: ",
                  cfg.links[i]);
     }
@@ -1883,14 +1867,14 @@ static void cmd_create(int argc, char **argv) {
     container_forget_run(name);
     char creating[MAX_PATH];
     container_creating_path(creating, name);
-    if (write_file_atomic(creating, "", MODE_PRIVATE_FILE) != 0) {
+    if (write_text(creating, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
         create_err = "failed to mark the container as being created";
         goto fail_create;
     }
     if (create_runner[0]) {
         char runner[MAX_PATH];
         container_runner_path(runner, name);
-        if (write_file_atomic(runner, create_runner, MODE_PRIVATE_FILE) != 0) {
+        if (write_text(runner, create_runner, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
             create_err = "failed to write which run the box is of";
             goto fail_create;
         }
@@ -1969,11 +1953,11 @@ static void cmd_create(int argc, char **argv) {
          * that link, and everything written to it would land in the base. A
          * reflink where the filesystem has them. */
         char base_contents[MAX_PATH + 4];
-        if (!path_join(base_contents, sizeof(base_contents), cfg_global.rootfs, ".")) {
+        if (lc_path_join(base_contents, sizeof(base_contents), cfg_global.rootfs, ".").error) {
             create_err = "the path of the base is too long";
             goto fail_create;
         }
-        if (path_exists(root))
+        if (lc_file_exists(root).value)
             require_rm_rf(root);
         /* a copy for a container with --userns is idmapped when it starts:
          * the filesystem has to have idmapped mounts, which is looked at
@@ -1984,8 +1968,8 @@ static void cmd_create(int argc, char **argv) {
                 lc_kernel_exit(lc_kernel_unshare(CLONE_NEWNS) == 0 &&
                                lc_kernel_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 &&
                                idmap_in_place(cdir, cfg.uid_start, cfg.gid_start, false) == 0 ? 0 : 1);
-            int32_t status = 1;
-            if (pid < 0 || wait_child((int32_t)pid, &status) < 0 || exit_code_from_status(status) != 0)
+            lc_wait_status status;
+            if (pid < 0 || wait_child((int32_t)pid, &status) < 0 || lc_wait_status_exit_code(&status) != 0)
                 goto fail_create;   /* said */
         }
         const char *reflink[] = { "cp", "-a", "--reflink=auto", base_contents, root, NULL };
@@ -2000,7 +1984,7 @@ static void cmd_create(int argc, char **argv) {
                 goto fail_create;
             }
         } else if (run_cmd_quiet(tool_path_cp(), reflink) != 0) {
-            if (path_exists(root))
+            if (lc_file_exists(root).value)
                 require_rm_rf(root);
             if (run_cmd(tool_path_cp(), plain) != 0) {
                 create_err = "failed to copy rootfs";
@@ -2015,7 +1999,7 @@ static void cmd_create(int argc, char **argv) {
     /* store IP: none for --net none */
     char ip_path[MAX_PATH];
     container_ip_path(ip_path, name);
-    if (ip[0] && write_file_atomic(ip_path, ip, MODE_PRIVATE_FILE) < 0) {
+    if (ip[0] && write_text(ip_path, ip, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
         create_err = "failed to write IP metadata";
         goto fail_create;
     }
@@ -2023,16 +2007,17 @@ static void cmd_create(int argc, char **argv) {
     /* what it was given to ask for names, for reset to write again */
     char resolv_path[MAX_PATH];
     container_resolv_path(resolv_path, name);
-    if (write_file_atomic(resolv_path, resolv, MODE_PRIVATE_FILE) < 0) {
+    if (write_text(resolv_path, resolv, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
         create_err = "failed to keep what the container's resolv.conf says";
         goto fail_create;
     }
 
     /* write config, with the id the audit log knows the box by */
-    if (!random_hex(cfg.id, BOX_ID_LEN / 2)) {
+    if (lc_random_hex(cfg.id, BOX_ID_LEN).error) {
         create_err = "cannot draw an id for the container";
         goto fail_create;
     }
+    cfg.id[BOX_ID_LEN] = '\0';
     create_err = container_config_save(name, &cfg);
     if (create_err)
         goto fail_create;
@@ -2050,7 +2035,7 @@ static void cmd_create(int argc, char **argv) {
     }
 
     /* made: and with no runtime record, stopped */
-    if (remove_file_durably(creating) != 0) {
+    if (lc_file_remove_durable(creating).error) {
         create_err = "failed to mark the container as created";
         goto fail_create;
     }
@@ -2294,14 +2279,15 @@ static void init_begin(const struct child_args *ca) {
 }
 
 /* Reap every child that has ended. True when the hook was one of them, with
- * its wait status in *hook_status. */
-static bool reap_children(int32_t hook_pid, int32_t *hook_status) {
+ * how it ended in *hook_status. */
+static bool reap_children(int32_t hook_pid, lc_wait_status *hook_status) {
     bool hook_ended = false;
     for (;;) {
-        int32_t status;
-        lc_sysret pid = lc_kernel_wait_for_child(-1, &status, WNOHANG);
-        if (pid <= 0)
+        lc_wait_status status;
+        lc_result reaped = lc_process_wait_pid(-1, LC_WAIT_NOHANG, &status);
+        if (reaped.error || reaped.value <= 0)
             break;
+        int32_t pid = (int32_t)reaped.value;
         if (hook_pid > 0 && pid == hook_pid) {
             hook_ended = true;
             *hook_status = status;
@@ -2363,7 +2349,7 @@ static int proxy_environment(const container_config *config, uint32_t gateway,
 #define NVIDIA_PATH_ENV  BOX_PATH_ENV ":" NVIDIA_DIR "/bin"
 #define NVIDIA_LIB_ENV   "LD_LIBRARY_PATH=" NVIDIA_DIR "/lib"
 static bool nvidia_given(bool gpu) {
-    return gpu && path_is_directory(NVIDIA_DIR "/lib");
+    return gpu && lc_file_is_directory(NVIDIA_DIR "/lib").value;
 }
 
 /*
@@ -2406,7 +2392,7 @@ static void cleanup_old_root_or_die(void) {
         die("Error: failed to unmount /.old_root");
     if (lc_kernel_unlinkat(AT_FDCWD, "/.old_root", AT_REMOVEDIR) < 0)
         die("Error: failed to remove /.old_root");
-    if (path_exists("/.old_root"))
+    if (lc_file_exists("/.old_root").value)
         die("Error: /.old_root is still reachable after cleanup");
 }
 
@@ -2434,14 +2420,14 @@ static void shut_down(int32_t sfd, int grace_seconds) {
     lc_kernel_send_signal(-1, SIGTERM);
     lc_kernel_send_signal(-1, LC_SIGCONT);
 
-    int64_t deadline = monotonic_ms() + (int64_t)grace_seconds * 1000;
+    int64_t deadline = lc_time_monotonic_ms() + (int64_t)grace_seconds * 1000;
     for (;;) {
-        int32_t unused = 0;
+        lc_wait_status unused;
         (void)reap_children(0, &unused);
         if (lc_kernel_send_signal(-1, 0) == -LC_ERR_SRCH)
             return;
 
-        int64_t left = deadline - monotonic_ms();
+        int64_t left = deadline - lc_time_monotonic_ms();
         if (left <= 0) {
             say_with_number("lightbox: not everything in the container ended within ", grace_seconds,
                             " s of SIGTERM; killing what is left\n");
@@ -2469,13 +2455,6 @@ static void shut_down(int32_t sfd, int grace_seconds) {
  *
  * hook_pid is 0 when there is no hook; report_fd is then not used.
  */
-/* Milliseconds since boot, suspended time included: what --ttl counts. */
-static int64_t boottime_ms(void) {
-    lc_timespec now = { 0, 0 };
-    lc_kernel_get_clock(LC_CLOCK_BOOTTIME, &now);
-    return now.seconds * 1000 + now.nanoseconds / 1000000;
-}
-
 /*
  * Init's loop: reap, see the hook end, and shut down when asked or, with
  * --ttl, at the deadline (0: none), when it returns INIT_EXPIRED. Init is
@@ -2486,7 +2465,7 @@ static int64_t boottime_ms(void) {
 static int supervisor_loop(int32_t sfd, int32_t report_fd, int32_t hook_pid, int stop_grace, int64_t deadline) {
     for (;;) {
         if (deadline) {
-            int64_t left = deadline - boottime_ms();
+            int64_t left = deadline - lc_time_boottime_ms();
             if (left <= 0) {
                 print_str(STDERR, "lightbox: the container's --ttl is over; it stops\n");
                 shut_down(sfd, stop_grace);
@@ -2507,12 +2486,12 @@ static int supervisor_loop(int32_t sfd, int32_t report_fd, int32_t hook_pid, int
 
         switch (si.signal) {
             case SIGCHLD: {
-                int32_t hook_status = 0;
+                lc_wait_status hook_status = { 0 };
                 if (!reap_children(hook_pid, &hook_status))
                     break;
                 hook_pid = 0;
 
-                int code = exit_code_from_status(hook_status);
+                int code = lc_wait_status_exit_code(&hook_status);
                 bool heard = report_to_starter(report_fd, START_HOOK_DONE, code);
                 lc_kernel_close_file(report_fd);
                 if (code != 0) {
@@ -2553,8 +2532,9 @@ static int init_main(const struct child_args *ca) {
      * configures the network needs a privileged container. */
     if (!ca->privileged)
         apply_sandbox(ca->seccomp_allow);
-    /* a lifetime counts from the moment the container is built */
-    int64_t deadline = ca->config && ca->config->ttl_ms ? boottime_ms() + ca->config->ttl_ms : 0;
+    /* a lifetime counts from the moment the container is built, on the boot
+     * clock, which counts the time suspended too */
+    int64_t deadline = ca->config && ca->config->ttl_ms ? lc_time_boottime_ms() + ca->config->ttl_ms : 0;
 
     uint64_t mask = supervisor_signal_mask();
     lc_sysret sfd = lc_kernel_create_signal_fd(-1, &mask, SFD_CLOEXEC);
@@ -2582,7 +2562,7 @@ static int init_main(const struct child_args *ca) {
     lc_kernel_close_file(ca->go_rd);
 
     int32_t hook_pid = 0;
-    if (ca->hook && path_exists(ca->hook)) {
+    if (ca->hook && lc_file_exists(ca->hook).value) {
         hook_pid = start_hook(ca->hook, ca->config, ca->gateway);
         if (hook_pid < 0) {
             (void)report_to_starter(ca->report_wr, START_HOOK_DONE, 126);
@@ -2621,18 +2601,18 @@ static int netns_disable_ipv6(int target_pid) {
         int fd = open_target_path(target_pid, "/ns/net");
         if (fd < 0 || lc_kernel_setns(fd, CLONE_NEWNET) < 0)
             lc_kernel_exit(failure_status);
-        if (!path_exists("/proc/sys/net/ipv6/conf"))
+        if (!lc_file_exists("/proc/sys/net/ipv6/conf").value)
             lc_kernel_exit(0);      /* a kernel without IPv6 has nothing to switch off */
-        if (write_file("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1") < 0 ||
-            write_file("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1") < 0)
+        if (write_text("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1", 0, LC_FILE_WRITE_EXISTING).error ||
+            write_text("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1", 0, LC_FILE_WRITE_EXISTING).error)
             lc_kernel_exit(failure_status);
         lc_kernel_exit(0);
     }
 
-    int32_t status;
+    lc_wait_status status;
     if (wait_child((int32_t)child, &status) < 0)
         return -1;
-    return exit_code_from_status(status) == 0 ? 0 : -1;
+    return lc_wait_status_exit_code(&status) == 0 ? 0 : -1;
 }
 
 static void require_setns_fd(int fd, int nstype, const char *name) {
@@ -3566,7 +3546,8 @@ static uint64_t relay_signal_mask(void) {
 }
 
 /*
- * Carry the command's streams until the command has ended: its wait status.
+ * Carry the command's streams until the command has ended: its exit status,
+ * as a shell gives it.
  *
  * A direction is read only when nothing of it is waiting to be written, and
  * written only when its descriptor takes something, so neither side can hold
@@ -3601,12 +3582,12 @@ static void keeper_open(struct exec_keeper *k, const char *cg, const struct exec
     k->caller_fd = req->caller_fd;
     k->deadline = req->keeper_deadline;
     k->kill_fd = -1;
-    if (path_join(path, sizeof(path), cg, "cgroup.kill")) {
+    if (!lc_path_join(path, sizeof(path), cg, "cgroup.kill").error) {
         lc_sysret fd = lc_kernel_open_file(path, O_WRONLY | O_CLOEXEC, 0);
         if (fd >= 0)
             k->kill_fd = (int32_t)fd;
     }
-    lc_sysret procs = path_join(path, sizeof(path), cg, "cgroup.procs")
+    lc_sysret procs = !lc_path_join(path, sizeof(path), cg, "cgroup.procs").error
                           ? lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0) : -1;
     if (procs < 0)
         die("Error: cannot open the cgroup.procs of the exec, to keep its --timeout with");
@@ -3625,16 +3606,16 @@ static void kill_unless_keeper(int pid) {
     if (k->kill_fd >= 0)
         (void)lc_kernel_write_bytes(k->kill_fd, "1", 1);   /* this process with the rest */
     keeper_self = lc_kernel_get_process_id();
-    int64_t until = monotonic_ms() + CGROUP_EMPTY_MS;
-    while (each_listed_pid_in(k->procs_fd, kill_unless_keeper) > 1 && monotonic_ms() < until)
-        sleep_ms(10);
+    int64_t until = lc_time_monotonic_ms() + CGROUP_EMPTY_MS;
+    while (each_listed_pid_in(k->procs_fd, kill_unless_keeper) > 1 && lc_time_monotonic_ms() < until)
+        lc_time_sleep_milliseconds(10);
     lc_kernel_send_signal(keeper_self, SIGKILL);
     lc_kernel_exit(EXEC_TIMED_OUT);
 }
 
-static int32_t relay_until_exit(struct exec_streams *st, int32_t command, int32_t signal_fd,
-                                const struct exec_keeper *keeper) {
-    int32_t status = 0;
+static int relay_until_exit(struct exec_streams *st, int32_t command, int32_t signal_fd,
+                            const struct exec_keeper *keeper) {
+    lc_wait_status status = { 0 };
     bool ended = false;
 
     while (!ended) {
@@ -3651,7 +3632,7 @@ static int32_t relay_until_exit(struct exec_streams *st, int32_t command, int32_
             fds[count] = (lc_pollfd){ .fd = keeper->caller_fd, .events = POLLIN, .revents = 0 };
             writing[count] = false;
             of[count++] = NULL;
-            int64_t ms = keeper->deadline - monotonic_ms();
+            int64_t ms = keeper->deadline - lc_time_monotonic_ms();
             if (ms <= 0)
                 keeper_end(keeper);
             left.seconds = ms / 1000;
@@ -3683,7 +3664,7 @@ static int32_t relay_until_exit(struct exec_streams *st, int32_t command, int32_
             lc_signal_info si;
             if (lc_kernel_read_retry(signal_fd, &si, sizeof(si)) == (lc_sysret)sizeof(si)) {
                 if (si.signal == SIGCHLD) {
-                    if (lc_kernel_wait_for_child(command, &status, WNOHANG) == command)
+                    if (child_ended(command, &status))
                         ended = true;
                 } else if (si.signal == LC_SIGWINCH) {
                     if (st->master >= 0)
@@ -3718,7 +3699,7 @@ static int32_t relay_until_exit(struct exec_streams *st, int32_t command, int32_
             c->have = (size_t)n;
         }
     }
-    return status;
+    return lc_wait_status_exit_code(&status);
 }
 
 /*
@@ -3727,8 +3708,8 @@ static int32_t relay_until_exit(struct exec_streams *st, int32_t command, int32_
  * time, and gets its modes back at the end; the process that ran exec keeps
  * them too and puts them back once more, in case this one is killed.
  */
-static int32_t serve_command(struct exec_streams *st, int32_t command, int32_t signal_fd,
-                             const struct exec_keeper *keeper) {
+static int serve_command(struct exec_streams *st, int32_t command, int32_t signal_fd,
+                         const struct exec_keeper *keeper) {
     release_command_ends(st);
 
     lc_termios saved, raw;
@@ -3739,11 +3720,11 @@ static int32_t serve_command(struct exec_streams *st, int32_t command, int32_t s
         lc_kernel_device_control(STDIN, TCSETS, &raw);
     }
 
-    int32_t status = relay_until_exit(st, command, signal_fd, keeper);
+    int code = relay_until_exit(st, command, signal_fd, keeper);
 
     if (restore)
         lc_kernel_device_control(STDIN, TCSETS, &saved);
-    return status;
+    return code;
 }
 
 /* Hold back the signals that a command's streams are carried around, and
@@ -3760,12 +3741,14 @@ static int32_t hold_relay_signals(void) {
 
 /*
  * A worker killed past the deadline was ended for its time limit, by its own
- * keeper when this process was held up: *timed_out says so.
+ * keeper when this process was held up: *timed_out says so. Its exit status,
+ * as a shell gives it.
  */
-static int32_t worker_status(int32_t status, int64_t deadline, bool *timed_out) {
-    if (deadline && (status & 0x7f) == SIGKILL && monotonic_ms() >= deadline)
+static int worker_code(const lc_wait_status *status, int64_t deadline, bool *timed_out) {
+    if (deadline && status->state == LC_CHILD_KILLED && status->signal == SIGKILL &&
+        lc_time_monotonic_ms() >= deadline)
         *timed_out = true;
-    return status;
+    return lc_wait_status_exit_code(status);
 }
 
 /*
@@ -3774,19 +3757,19 @@ static int32_t worker_status(int32_t status, int64_t deadline, bool *timed_out) 
  * itself, since both are in the terminal's foreground, so only the ones a
  * process sent are passed on. At the deadline, when there is one, everything
  * in the exec's cgroup is ended, the worker with it, and *timed_out is set.
- * The worker's wait status.
+ * The worker's exit status, as a shell gives it.
  */
-static int32_t attend_worker(int32_t worker, int32_t signal_fd, const char *cg, int64_t deadline,
-                             bool *timed_out) {
-    int32_t status = 0;
+static int attend_worker(int32_t worker, int32_t signal_fd, const char *cg, int64_t deadline,
+                         bool *timed_out) {
+    lc_wait_status status;
     for (;;) {
         lc_timespec left, *wait = NULL;
         if (deadline && !*timed_out) {
-            int64_t ms = deadline - monotonic_ms();
+            int64_t ms = deadline - lc_time_monotonic_ms();
             if (ms <= 0) {
                 /* a command that ended just now has its own status */
-                if (lc_kernel_wait_for_child(worker, &status, WNOHANG) == worker)
-                    return worker_status(status, deadline, timed_out);
+                if (child_ended(worker, &status))
+                    return worker_code(&status, deadline, timed_out);
                 *timed_out = true;
                 if (cg)
                     (void)cgroup_kill_all(cg);
@@ -3807,8 +3790,8 @@ static int32_t attend_worker(int32_t worker, int32_t signal_fd, const char *cg, 
         if (lc_kernel_read_retry(signal_fd, &si, sizeof(si)) != (lc_sysret)sizeof(si))
             continue;
         if (si.signal == SIGCHLD) {
-            if (lc_kernel_wait_for_child(worker, &status, WNOHANG) == worker)
-                return worker_status(status, deadline, timed_out);
+            if (child_ended(worker, &status))
+                return worker_code(&status, deadline, timed_out);
         } else if (si.signal != LC_SIGWINCH && si.code <= 0) {
             lc_kernel_send_signal(worker, (int32_t)si.signal);
         }
@@ -3825,12 +3808,12 @@ static int32_t attend_worker(int32_t worker, int32_t signal_fd, const char *cg, 
 static int finish_exec(int32_t worker, int32_t signal_fd, const lc_termios *modes,
                        const char *cg, int64_t deadline, bool *timed_out) {
     *timed_out = false;
-    int32_t status = attend_worker(worker, signal_fd, cg, deadline, timed_out);
+    int code = attend_worker(worker, signal_fd, cg, deadline, timed_out);
     if (modes) {
         lc_termios back = *modes;
         lc_kernel_device_control(STDIN, TCSETS, &back);
     }
-    return exit_code_from_status(status);
+    return code;
 }
 
 /* ─── exec: entering the container ──────────────────────────────────────── */
@@ -3882,7 +3865,7 @@ static int exec_inside_container(const char *cg, int target_pid, int privileged,
     {
         char score[16];
         fmt_int(score, oom_score);
-        if (write_file("/proc/self/oom_score_adj", score) < 0)
+        if (write_text("/proc/self/oom_score_adj", score, 0, LC_FILE_WRITE_EXISTING).error)
             die("Error: failed to give the command the container's OOM score");
     }
 
@@ -4089,8 +4072,8 @@ static void close_container_streams(int32_t *null_fd, int32_t *log_fd) {
  * container then goes on, and the next command clears away what it leaves,
  * as before the monitor.
  */
-typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started, int32_t status, bool expired,
-                              int32_t log_fd);
+typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started, const lc_wait_status *status,
+                              bool expired, int32_t log_fd);
 
 /* How long past its --ttl and its grace the monitor lets init go on before
  * it ends it from the host; init ends the container at the deadline itself. */
@@ -4155,9 +4138,9 @@ typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started
      * here, when start is done, which is after init began to count. */
     bool expired = false;
     int64_t deadline = ca->config && ca->config->ttl_ms && pidfd >= 0
-                       ? boottime_ms() + ca->config->ttl_ms + (int64_t)ca->stop_grace * 1000 + MONITOR_TTL_MARGIN_MS : 0;
+                       ? lc_time_boottime_ms() + ca->config->ttl_ms + (int64_t)ca->stop_grace * 1000 + MONITOR_TTL_MARGIN_MS : 0;
     while (deadline) {
-        int64_t left = deadline - boottime_ms();
+        int64_t left = deadline - lc_time_boottime_ms();
         if (left <= 0) {
             (void)lc_kernel_pidfd_send_signal((int32_t)pidfd, SIGKILL, NULL, 0);
             expired = true;
@@ -4172,13 +4155,13 @@ typedef void (*init_ended_fn)(const char *name, int32_t pid, const char *started
 
     /* init's pidfd is held until init is reaped, with a --ttl or not: what
      * the monitor holds is the same for all of init's life */
-    int32_t status = 0;
+    lc_wait_status status;
     int waited = wait_child((int32_t)pid, &status);
     if (pidfd >= 0)
         lc_kernel_close_file((int32_t)pidfd);
     if (waited != 0)
         lc_kernel_exit(failure_status);
-    ended(ca->name, (int32_t)pid, started, status, expired, ca->log_fd);
+    ended(ca->name, (int32_t)pid, started, &status, expired, ca->log_fd);
     lc_kernel_exit(0);
 }
 
@@ -4193,9 +4176,9 @@ static bool reconcile(const char *name);
  * finds nothing; a container that was removed meanwhile ends the monitor at
  * its lock. Without the monitor this waited for the next lightbox command.
  */
-static void monitor_cleanup(const char *name, int32_t pid, const char *started, int32_t status, bool expired,
-                            int32_t log_fd) {
-    int signal = status & 0x7f;
+static void monitor_cleanup(const char *name, int32_t pid, const char *started, const lc_wait_status *status,
+                            bool expired, int32_t log_fd) {
+    int signal = status->state == LC_CHILD_KILLED ? status->signal : 0;
     if (expired && log_fd >= 0) {
         print_str(log_fd, "lightbox: the container was still running past its --ttl and its grace; its monitor ended it\n");
     } else if (signal && log_fd >= 0) {
@@ -4229,7 +4212,7 @@ static void monitor_cleanup(const char *name, int32_t pid, const char *started, 
             char path[MAX_PATH];
             if (expired && !container_exit_report(name, &said)) {
                 container_exit_path(path, name);
-                (void)write_file(path, STRINGIFY(INIT_EXPIRED) "\n");
+                (void)write_text(path, STRINGIFY(INIT_EXPIRED) "\n", MODE_PRIVATE_FILE, WRITE_RECORD);
             }
             (void)reconcile(name);
             lc_kernel_close_file(lock);
@@ -4362,7 +4345,7 @@ static void init_abandon(struct init_link *link) {
             ;
         link->pid = -1;
     } else if (link->pid > 0) {
-        int32_t status;
+        lc_wait_status status;
         lc_kernel_send_signal(link->pid, SIGKILL);
         (void)wait_child(link->pid, &status);
         link->pid = -1;
@@ -4386,10 +4369,10 @@ enum await_result {
  */
 static enum await_result await_report(int32_t report_fd, int32_t signal_fd, int seconds,
                                       struct start_report *report, int *signal) {
-    int64_t deadline = monotonic_ms() + (int64_t)seconds * 1000;
+    int64_t deadline = lc_time_monotonic_ms() + (int64_t)seconds * 1000;
 
     for (;;) {
-        int64_t left = deadline - monotonic_ms();
+        int64_t left = deadline - lc_time_monotonic_ms();
         if (left < 0)
             left = 0;
         lc_timespec limit = { .seconds = left / 1000, .nanoseconds = (left % 1000) * 1000000 };
@@ -4593,7 +4576,7 @@ static const char *open_userns_volume(const volume_spec *vol, uint32_t uid_start
         return volume_failure("cannot take the volume's source (errno ", (int)rc, "): ", vol->src);
     }
 
-    id_map uids, gids;
+    lc_id_range uids, gids;
     if (volume_maps(stx.uid, stx.gid, uid_start, gid_start, &uids, &gids)) {
         int ns = userns_fd_mapped(&uids, &gids);
         if (ns < 0) {
@@ -4659,7 +4642,7 @@ static void attach_volumes(const struct volume_mount *vols, int count) {
                 lc_kernel_exit(failure_status);
         } else {
             char parent[MAX_PATH];
-            if (!parent_dir(parent, sizeof(parent), dst))
+            if (lc_path_parent(parent, sizeof(parent), dst).error)
                 die2("Error: invalid path: ", dst);
             if (make_dirs(parent) != 0)
                 lc_kernel_exit(failure_status);
@@ -4874,7 +4857,7 @@ static void build_container(const struct child_args *ca) {
     if (ca->nnvidia > 0) {
         static const char *const dirs[] = { "/run/lightbox", NVIDIA_DIR, NVIDIA_DIR "/lib", NVIDIA_DIR "/bin" };
         for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
-            if (lc_kernel_mkdirat(AT_FDCWD, dirs[i], 0755) < 0 && !path_is_directory(dirs[i]))
+            if (lc_kernel_mkdirat(AT_FDCWD, dirs[i], 0755) < 0 && !lc_file_is_directory(dirs[i]).value)
                 die2("Error: cannot make the directory of NVIDIA's libraries: ", dirs[i]);
         for (int i = 0; i < ca->nnvidia; i++) {
             char at[MAX_PATH];
@@ -5001,12 +4984,8 @@ typedef void (*per_container)(const char *name, int seconds);
             one(names[i], seconds);
             lc_kernel_exit(0);
         }
-        int32_t status = 0;
-        lc_sysret got;
-        do {
-            got = lc_kernel_wait_for_child((int32_t)pid, &status, 0);
-        } while (got == -LC_ERR_INTR);
-        int code = got == pid ? exit_code_from_status(status) : 1;
+        lc_wait_status status;
+        int code = wait_child((int32_t)pid, &status) == 0 ? lc_wait_status_exit_code(&status) : 1;
         if (code != 0) {
             if (!first)
                 first = code;
@@ -5037,19 +5016,21 @@ typedef void (*per_container)(const char *name, int seconds);
 static bool upper_whole_path(char out[MAX_PATH], const char *name) {
     char cdir[MAX_PATH];
     container_dir_path(cdir, name);
-    return path_join(out, MAX_PATH, cdir, ".overlay-whole");
+    return !lc_path_join(out, MAX_PATH, cdir, ".overlay-whole").error;
 }
 
 static int upper_whole_keep(const char *name) {
     char path[MAX_PATH];
-    return upper_whole_path(path, name) ? write_file_atomic(path, "", MODE_PRIVATE_FILE) : -1;
+    if (!upper_whole_path(path, name))
+        return -1;
+    return write_text(path, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error ? -1 : 0;
 }
 
 static void require_upper_whole(const char *name, const char *root) {
     char path[MAX_PATH], found[MAX_PATH];
     if (!upper_whole_path(path, name))
         die2("Error: the path of the container's directory is too long: ", name);
-    if (path_exists(path))
+    if (lc_file_exists(path).value)
         return;
     int whole = overlay_upper_whole(root, found, sizeof(found));
     if (whole < 0)
@@ -5059,7 +5040,7 @@ static void require_upper_whole(const char *name, const char *root) {
         print_str(STDERR, name);
         print_str(STDERR, "' has in its own files what an overlay leaves when it moves a directory of the\n"
                           "snapshot by a mark or keeps a file's bytes there, which lightbox's overlays no longer do:\n  ");
-        print_str(STDERR, has_control_chars(found) ? "(a name with control characters)" : found);
+        print_str(STDERR, lc_string_has_control(found, lc_string_length(found)) ? "(a name with control characters)" : found);
         print_str(STDERR, "\nMounted as lightbox mounts it now, that would be empty or holes, so it is not started.\n"
                           "It was made by a lightbox before 0.10 on a host with redirect_dir or metacopy on; copy\n"
                           "out what it has with a lightbox of that version, or create it again.\n");
@@ -5139,7 +5120,7 @@ static const char *relay_start(const char *name, int pid, const container_config
     int32_t ready[2] = { -1, -1 };
     const char *failed = NULL;
     int netns = -1;
-    if (!cgroup_path(cg, name) || !path_join(relay_cg, sizeof(relay_cg), cg, RELAY_CGROUP))
+    if (!cgroup_path(cg, name) || lc_path_join(relay_cg, sizeof(relay_cg), cg, RELAY_CGROUP).error)
         failed = "the path of the cgroup of the box's relay is too long";
     else if (!relay_cgroup_made(relay_cg))
         failed = "cannot make the cgroup of the relay of the box's ports";
@@ -5196,13 +5177,13 @@ static void start_one(const char *name, int hook_wait) {
     {
         char creating[MAX_PATH];
         container_creating_path(creating, name);
-        if (path_exists(creating))
+        if (lc_file_exists(creating).value)
             die2("Error: the container was not created completely; remove it and create it again: ", name);
     }
 
     char root[MAX_PATH];
     container_root(root, name);
-    if (!path_exists(root)) die2("Error: container does not exist: ", name);
+    if (!lc_file_exists(root).value) die2("Error: container does not exist: ", name);
 
     if (is_running(name)) die2("Error: container is already running: ", name);
     /* cgroup v2 at cgroup_root, which a reboot took where setup mounted it;
@@ -5369,7 +5350,7 @@ static void start_one(const char *name, int hook_wait) {
     const char *start_root = root;
     if (config.base[0]) {
         char lower[MAX_PATH], work[MAX_PATH];
-        if (!base_rootfs_path(lower, config.base) || !path_is_directory(lower))
+        if (!base_rootfs_path(lower, config.base) || !lc_file_is_directory(lower).value)
             die2("Error: the base snapshot that the container overlays is not there: ", config.base);
         if (!overlay_dirs(name, work, merged) || !overlay_options(overlay, sizeof(overlay), config.base, root, work))
             die2("Error: the paths of the container's overlay cannot go into its options: ", name);
@@ -5653,7 +5634,10 @@ static void start_one(const char *name, int hook_wait) {
         char oom_path[64], oom_buf[16];
         fmt_int(oom_buf, oom_score);
         if (!proc_pid_path(oom_path, sizeof(oom_path), child_pid, "/oom_score_adj") ||
-            write_file(oom_path, oom_buf) < 0) { start_err = "failed to set oom_score_adj"; goto fail_start; }
+            write_text(oom_path, oom_buf, 0, LC_FILE_WRITE_EXISTING).error) {
+            start_err = "failed to set oom_score_adj";
+            goto fail_start;
+        }
     }
 
     /* First byte: init builds the container, and says when it is built. */
@@ -5908,12 +5892,8 @@ static bool stop_if_running(const char *name, int seconds) {
         stop_one(name, seconds);
         lc_kernel_exit(0);
     }
-    int32_t status = 0;
-    lc_sysret got;
-    do {
-        got = lc_kernel_wait_for_child((int32_t)pid, &status, 0);
-    } while (got == -LC_ERR_INTR);
-    return got == pid && exit_code_from_status(status) == 0;
+    lc_wait_status status;
+    return wait_child((int32_t)pid, &status) == 0 && lc_wait_status_exit_code(&status) == 0;
 }
 
 /* restart: stopped, with -t as stop has it, if it runs, and started. */
@@ -5984,7 +5964,7 @@ static void reset_one(const char *name, int seconds) {
     if (!cfg.base[0])
         die2("Error: the container is a copy of its base, and has nothing to be reset to: ", name);
     char lower[MAX_PATH];
-    if (!base_rootfs_path(lower, cfg.base) || !path_is_directory(lower))
+    if (!base_rootfs_path(lower, cfg.base) || !lc_file_is_directory(lower).value)
         die2("Error: the base snapshot that the container overlays is not there: ", cfg.base);
     /* nothing is taken away before an overlay is known to mount */
     if (!overlay_mounts_here(name, cfg.userns ? &cfg : NULL))
@@ -6004,11 +5984,11 @@ static void reset_one(const char *name, int seconds) {
     print_str(STDOUT, "Resetting container '");
     print_str(STDOUT, name);
     print_str(STDOUT, "'...\n");
-    if (write_file_atomic(creating, "", MODE_PRIVATE_FILE) != 0)
+    if (write_text(creating, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error)
         die("Error: failed to mark the container as being reset");
     const char *dirs[] = { root, work, merged };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
-        if (path_exists(dirs[i]))
+        if (lc_file_exists(dirs[i]).value)
             require_rm_rf(dirs[i]);
     if (overlay_etc(name, &cfg, ip, resolv, NULL) != 0)
         die2("Error: failed to write the container's files in /etc; it is left half made, and reset\n"
@@ -6019,7 +5999,7 @@ static void reset_one(const char *name, int seconds) {
     /* it is not what its generation was written of any more (ROADMAP I.10) */
     if (generation_started(name) != 0)
         print_str(STDERR, "Warning: could not record that the container was reset since its generation was written\n");
-    if (remove_file_durably(creating) != 0)
+    if (lc_file_remove_durable(creating).error)
         die("Error: failed to mark the container as reset");
     print_str(STDOUT, "Container '");
     print_str(STDOUT, name);
@@ -6065,14 +6045,14 @@ static void import_replace(const image *img, const char *name, bool force) {
     container_creating_path(creating, name);
     container_dir_path(cdir, name);
     container_root(root, name);
-    if (path_exists(creating))
+    if (lc_file_exists(creating).value)
         die2("Error: the container was not created completely, and no image is put in its place; remove it with rm: ", name);
     if (is_running(name))
         die2("Error: container is running (stop it first): ", name);
     (void)reconcile(name);
     static container_config cfg;
     container_config_load_or_die(name, &cfg);
-    if (!path_is_directory(root))
+    if (!lc_file_is_directory(root).value)
         die2("Error: the container has no root filesystem to put an image in the place of: ", name);
 
     /* what the two are to each other */
@@ -6135,13 +6115,13 @@ static void import_replace(const image *img, const char *name, bool force) {
     /* nothing is taken away before an overlay is known to mount */
     if (overlay && !overlay_mounts_here(name, cfg.userns ? &cfg : NULL))
         die2("Error: no overlay can be mounted here, and the container is left as it was: ", name);
-    if (!overlay_dirs(name, work, merged) || !path_join(fresh, sizeof(fresh), cdir, ".rootfs.new") ||
-        !path_join(old, sizeof(old), cdir, ".rootfs.old"))
+    if (!overlay_dirs(name, work, merged) || lc_path_join(fresh, sizeof(fresh), cdir, ".rootfs.new").error ||
+        lc_path_join(old, sizeof(old), cdir, ".rootfs.old").error)
         die2("Error: the paths of the container are too long: ", name);
     /* what a replace that was killed left: files that were no container's yet, or no longer */
-    if (path_exists(fresh))
+    if (lc_file_exists(fresh).value)
         require_rm_rf(fresh);
-    if (path_exists(old))
+    if (lc_file_exists(old).value)
         require_rm_rf(old);
 
     print_str(STDOUT, "Replacing container '");
@@ -6170,7 +6150,7 @@ static void import_replace(const image *img, const char *name, bool force) {
         unpacked_whole = image_unpack(img, 0, img->nlayers, fresh, TAR_INTO_TREE, 0, 0, &unpacked) == 0;
     }
     if (!unpacked_whole) {
-        if (path_exists(fresh))
+        if (lc_file_exists(fresh).value)
             require_rm_rf(fresh);
         if (taken_base[0])
             base_discard(taken_base);
@@ -6178,7 +6158,7 @@ static void import_replace(const image *img, const char *name, bool force) {
     }
 
     /* and in their place: from here to the end the container is half made */
-    if (write_file_atomic(creating, "", MODE_PRIVATE_FILE) != 0) {
+    if (write_text(creating, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
         require_rm_rf(fresh);
         if (taken_base[0])
             base_discard(taken_base);
@@ -6186,7 +6166,7 @@ static void import_replace(const image *img, const char *name, bool force) {
     }
     const char *dirs[] = { work, merged };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
-        if (path_exists(dirs[i]))
+        if (lc_file_exists(dirs[i]).value)
             require_rm_rf(dirs[i]);
     if (lc_kernel_renameat2(AT_FDCWD, root, AT_FDCWD, old, 0) < 0 || lc_kernel_renameat2(AT_FDCWD, fresh, AT_FDCWD, root, 0) < 0)
         replace_failed("failed to put the image's files in the place of the container's", name);
@@ -6205,7 +6185,7 @@ static void import_replace(const image *img, const char *name, bool force) {
     container_forget_run(name);
     if (overlay && upper_whole_keep(name) != 0)
         replace_failed("failed to record that the container's own files are whole", name);
-    if (remove_file_durably(creating) != 0)
+    if (lc_file_remove_durable(creating).error)
         die("Error: failed to mark the container as replaced");
     require_rm_rf(old);
 
@@ -6325,7 +6305,7 @@ static void cmd_add_vol(int argc, char **argv) {
     /* read, add and write back as one step: a second add-vol waits for it */
     container_lock(name);
 
-    if (!path_exists(vol.src))
+    if (!lc_file_exists(vol.src).value)
         die2("Error: volume source does not exist: ", vol.src);
 
     static container_config config;
@@ -6476,7 +6456,7 @@ static void audit_failed(const char *what, int rc) {
 static void exec_audit_end(int status, bool timed_out) {
     on_failure(NULL);
     exec_audit.status = status;
-    exec_audit.duration_ms = monotonic_ms() - exec_audit_started;
+    exec_audit.duration_ms = lc_time_monotonic_ms() - exec_audit_started;
     exec_audit.timed_out = timed_out;
     int rc = audit_record_end(&exec_audit);
     if (rc < 0) {
@@ -6521,7 +6501,7 @@ static bool exec_audit_start(const char *name, const container_config *config, c
 
 static void cmd_exec(int argc, char **argv) {
     /* from the first moment the time limit can be counted from */
-    int64_t started = monotonic_ms();
+    int64_t started = lc_time_monotonic_ms();
     if (argc < 1)
         die("Usage: lightbox exec <name> [--user <name|uid[:gid]>] [--env KEY=VALUE]... [--workdir <dir>] [--timeout <duration>] [--] [cmd [args...]]");
     const char *name = argv[0];
@@ -6605,9 +6585,8 @@ static void cmd_exec(int argc, char **argv) {
          * whose PID in the container's namespace says nothing */
         on_failure(NULL);
         lc_kernel_close_file(signal_fd);
-        int status = exec_inside_container(cg, pid, privileged, config.userns, config.seccomp_allow,
-                                           config.oom_score, &req);
-        lc_kernel_exit(exit_code_from_status(status));
+        lc_kernel_exit(exec_inside_container(cg, pid, privileged, config.userns, config.seccomp_allow,
+                                             config.oom_score, &req));
     }
 
     bool timed_out;
@@ -6663,7 +6642,7 @@ static void cp_end_parse(const char *arg, struct cp_end *e) {
             path = colon + 1;
         }
     }
-    if (!path[0] || has_control_chars(path) || !str_copy(e->path, path, sizeof(e->path)))
+    if (!path[0] || lc_string_has_control(path, lc_string_length(path)) || !str_copy(e->path, path, sizeof(e->path)))
         die2("Error: cp takes a path of the host's, or <box>:<absolute path>, not: ", arg);
     size_t len = lc_string_length(e->path);
     while (len > 1 && e->path[len - 1] == '/')
@@ -6908,7 +6887,7 @@ static void cmd_cp(int argc, char **argv) {
     exec_via = "cp";
     const char *words[] = { "cp", args[0], args[1], NULL };
     struct exec_request req = { .argv = words };
-    if (!exec_audit_start(name, &config, cg, &req, monotonic_ms())) {
+    if (!exec_audit_start(name, &config, cg, &req, lc_time_monotonic_ms())) {
         exec_cgroup_end(name, cg, true);
         lc_kernel_exit(failure_status);
     }
@@ -6979,8 +6958,8 @@ static void cmd_cp(int argc, char **argv) {
         lc_kernel_close_file(data[1]);
     }
     lc_kernel_close_file(verdict[1]);
-    int32_t status = 0;
-    int helper_code = wait_child((int32_t)helper, &status) == 0 ? exit_code_from_status(status) : failure_status;
+    lc_wait_status status;
+    int helper_code = wait_child((int32_t)helper, &status) == 0 ? lc_wait_status_exit_code(&status) : failure_status;
     /* out of it: the host's reader says why where it failed first */
     if (src.in_box && rc != 0 && (helper_code == 0 || helper_code == CP_PIPE_BROKE))
         cp_say_read();
@@ -7093,8 +7072,9 @@ static void run_split(int argc, char **argv, struct run_box *box) {
 static void run_name(char out[NAME_MAX_LEN + 1]) {
     size_t at = lc_string_length(RUN_NAME_PREFIX);
     lc_bytes_copy(out, RUN_NAME_PREFIX, at);
-    if (!random_hex(out + at, 6))
+    if (lc_random_hex(out + at, 12).error)
         die("Error: cannot draw a name for the box");
+    out[at + 12] = '\0';
 }
 
 /* One step of run, in a child: the child's PID. All but exec's have /dev/null
@@ -7140,12 +7120,12 @@ static lc_sysret run_fork(enum run_step step, const struct run_box *box, const c
 static int run_wait(lc_sysret child, int32_t sfd, enum run_pass pass, int *asked, bool give_up) {
     int64_t deadline = 0;
     for (;;) {
-        int32_t status = 0;
-        if (lc_kernel_wait_for_child((int32_t)child, &status, WNOHANG) == child)
-            return exit_code_from_status(status);
+        lc_wait_status status;
+        if (child_ended((int32_t)child, &status))
+            return lc_wait_status_exit_code(&status);
         lc_timespec left, *wait = NULL;
         if (deadline) {
-            int64_t ms = deadline - monotonic_ms();
+            int64_t ms = deadline - lc_time_monotonic_ms();
             if (ms <= 0)
                 return -1;
             left.seconds = ms / 1000;
@@ -7166,7 +7146,7 @@ static int run_wait(lc_sysret child, int32_t sfd, enum run_pass pass, int *asked
         if (pass == PASS_ALL || (pass == PASS_SENT && si.code <= 0))
             lc_kernel_send_signal((int32_t)child, (int32_t)si.signal);
         if (give_up && !deadline)
-            deadline = monotonic_ms() + (int64_t)cfg_global.stop_timeout * 1000;
+            deadline = lc_time_monotonic_ms() + (int64_t)cfg_global.stop_timeout * 1000;
     }
 }
 
@@ -7177,7 +7157,7 @@ static bool run_remove(const struct run_box *box, const char *name) {
     int code = pid < 0 ? -1 : run_wait(pid, box->sfd, PASS_NONE, &ignored, false);
     char cdir[MAX_PATH];
     container_dir_path(cdir, name);
-    if (code == 0 && !path_exists(cdir))
+    if (code == 0 && !lc_file_exists(cdir).value)
         return true;
     print_str(STDERR, "Error: the box '");
     print_str(STDERR, name);
@@ -7272,7 +7252,7 @@ static void cmd_run(int argc, char **argv) {
     lc_sysret step = run_fork(RUN_CREATE, &box, box.name);
     int code = step < 0 ? -1 : run_wait(step, box.sfd, PASS_NONE, &asked, false);
     if (code != 0) {
-        if (path_exists(cdir))
+        if (lc_file_exists(cdir).value)
             (void)run_remove(&box, box.name);
         lc_kernel_exit(asked ? 128 + asked : EXEC_FAILED);
     }
@@ -7294,12 +7274,8 @@ static void cmd_run(int argc, char **argv) {
     if (code < 0) {
         /* asked to end, and the command has not: the box goes with it */
         (void)run_remove(&box, box.name);
-        int32_t status = 0;
-        lc_sysret got;
-        do {
-            got = lc_kernel_wait_for_child((int32_t)step, &status, 0);
-        } while (got == -LC_ERR_INTR);
-        code = got == step ? exit_code_from_status(status) : 128 + asked;
+        lc_wait_status status;
+        code = wait_child((int32_t)step, &status) == 0 ? lc_wait_status_exit_code(&status) : 128 + asked;
     } else {
         (void)run_remove(&box, box.name);
     }

@@ -8,6 +8,13 @@
 #include <lightc/format.h>
 #include <lightc/io.h>
 #include <lightc/digest.h>
+#include <lightc/event.h>
+#include <lightc/parse.h>
+#include <lightc/path.h>
+#include <lightc/process.h>
+#include <lightc/random.h>
+#include <lightc/time.h>
+#include <lightc/userns.h>
 
 #include "lightbox_sys.h"
 
@@ -372,32 +379,30 @@ bool streq(const char *a, const char *b);
 /*
  * Text that has to arrive whole. None of these cut: a source that does not
  * fit is not copied in part, and the caller is told and has to say what
- * happens then.
+ * happens then. lightc's lc_string_copy cuts, so str_copy is lightbox's;
+ * paths are joined by lightc's lc_path_join, which cuts nothing either.
  *
- * str_copy and path_join leave an empty string and return false. str_append
- * appends nothing and sets *overflow, which stays set, so a text can be put
+ * str_copy leaves an empty string and returns false. str_append appends
+ * nothing and sets *overflow, which stays set, so a text can be put
  * together from many pieces and asked once whether it is whole. The _or_die
  * forms end the process with the text named; they are for a command's own
  * arguments and settings, where too long is the user's to correct.
  */
 [[nodiscard]] bool str_copy(char *dst, const char *src, size_t max);
 size_t str_append(char *dst, size_t pos, const char *src, size_t max, bool *overflow);
-[[nodiscard]] bool path_join(char *buf, size_t bufsz, const char *a, const char *b);
 void str_copy_or_die(char *dst, const char *src, size_t max, const char *what);
 void path_join_or_die(char *buf, size_t bufsz, const char *a, const char *b);
-/* "/proc/<pid><suffix>" */
+/* "/proc/<pid><suffix>", for a pid above 0: lightc's lc_proc_path reads 0
+ * as the caller itself */
 [[nodiscard]] bool proc_pid_path(char *buf, size_t bufsz, int pid, const char *suffix);
-/* the directory a path's last component is in */
-[[nodiscard]] bool parent_dir(char *buf, size_t bufsz, const char *path);
-/* a byte below 0x20, or 0x7f: a newline among them */
-bool has_control_chars(const char *s);
 
 /*
- * A whole number in decimal from min to max: an optional minus sign and
- * digits, nothing else. Empty text, anything after the digits and a value
- * out of range are refused, and nothing wraps around.
+ * Numbers are lightc's (<lightc/parse.h>): a whole number in decimal, a
+ * minus sign before one below 0, no zero in front but in "0", and nothing
+ * else, so that no text is one number here and another, in octal, to a
+ * program that reads a zero in front so. parse_int_in reads a C string into
+ * an int from min to max.
  */
-[[nodiscard]] bool parse_number(const char *s, int64_t min, int64_t max, int64_t *out);
 [[nodiscard]] bool parse_int_in(const char *s, int min, int max, int *out);
 
 /* A time limit in whole seconds, as an option or a setting gives it: digits
@@ -408,17 +413,24 @@ bool has_control_chars(const char *s);
 [[nodiscard]] bool parse_seconds(const char *s, int *out);
 
 /*
- * A duration in milliseconds, above 0 and at most DURATION_MAX_MS: digits,
- * up to three more after a point, and a unit, s, m, h or d, or none for
- * seconds. "2s", "1.5m" and "90" are durations; "0", ".5", "1.", "1.2345s",
- * "-1", "+1", "1 s", "1ms" and "2x" are not.
+ * A duration in milliseconds, above 0 and at most DURATION_MAX_MS, as
+ * lightc's lc_parse_duration_ms reads one: a whole number, then up to three
+ * digits after a point, and a unit, ms, s, m, h or d, or none for seconds.
+ * "2s", "1.5m", "90" and "500ms" are durations; "0", ".5", "1.", "05s",
+ * "1.2345s", "1.5ms", "-1", "+1", "1 s" and "2x" are not.
  */
 #define DURATION_MAX_MS ((int64_t)365 * 86400 * 1000)
 [[nodiscard]] bool parse_duration_ms(const char *text, int64_t *ms);
 int fmt_int(char *buf, int val);
-[[nodiscard]] bool random_hex(char *out, size_t bytes);
-int write_file(const char *path, const char *data);
-void require_write_file(const char *path, const char *data);
+
+/* A C string as the content of a file, by lightc's lc_file_write_all_flags
+ * with its flags: LC_FILE_WRITE_EXISTING for a file of the kernel's, of
+ * /proc, /sys or a cgroup, which is never made where it is missing;
+ * LC_FILE_WRITE_ATOMIC for a file given its content in one step, by a
+ * rename, so that a reader finds the old content or the new, on the disk
+ * when it returns; and with LC_FILE_WRITE_NO_SYNC as well for the records of
+ * what is running, which no reboot outlives anyway, in MODE_PRIVATE_FILE. */
+[[nodiscard]] lc_result write_text(const char *path, const char *text, int32_t mode, int32_t flags);
 
 /* Modes for what lightbox creates. Container storage is for root alone: root
  * filesystems hold setuid binaries and secrets other local users must not
@@ -427,16 +439,9 @@ void require_write_file(const char *path, const char *data);
 #define MODE_PRIVATE_FILE  0600
 #define MODE_PUBLIC_FILE   0644
 
-/* A file given its content in one step, by a rename: a reader finds the old
- * content or the new. write_file_atomic is for what has to outlast a power
- * cut, and is on the disk when it returns. write_file_volatile is for the
- * records of what is running, which no reboot outlives anyway: the same
- * step without the wait for the disk, always MODE_PRIVATE_FILE. */
-[[nodiscard]] int write_file_atomic(const char *path, const char *data, int32_t mode);
-[[nodiscard]] int write_file_volatile(const char *path, const char *data);
-/* Remove a file, and have it stay removed after a power cut. One that is
- * not there is removed. 0, or -1. */
-[[nodiscard]] int remove_file_durably(const char *path);
+/* write_text's flags for a record of what is running, under the run
+ * directory: whole or not there, and never synced, as no reboot outlives it */
+#define WRITE_RECORD (LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_NO_SYNC)
 
 /* Files in a root filesystem that is not this process's root: <root>/<dir>/<name>,
  * with every link on the way followed as that root's own processes would
@@ -467,9 +472,13 @@ const char *env_get(char **envp, const char *name);
 /* given: the path --config names, or NULL */
 void cfg_global_load(char **envp, const char *given);
 
+/* At most bufsz - 1 bytes of a file, in one read, and a NUL: the length, or
+ * -1. lightc's lc_file_read_all takes its buffer from the heap, which
+ * lightbox does not use. */
 int read_file(const char *path, char *buf, size_t bufsz);
-bool path_exists(const char *path);
-bool path_is_directory(const char *path);
+/* access(2)'s X_OK, by faccessat2, or faccessat before Linux 5.8, so that
+ * doctor works on a kernel below the floor to say so. Whether a file or a
+ * directory is there is lightc's: lc_file_exists, lc_file_is_directory. */
 bool path_executable(const char *path);
 /* A release as uname gives it, "6.12.117-x": at least want_major.want_minor?
  * What it reads goes in major and minor, -1 each when it reads nothing. */
@@ -477,11 +486,11 @@ bool kernel_release_at_least(const char *release, int want_major, int want_minor
 /* The kernel lightc and lightbox need. */
 #define KERNEL_FLOOR_MAJOR 5
 #define KERNEL_FLOOR_MINOR 10
-/* mkdir -p, in this process: 0, or -1 with the failure reported */
+/* mkdir -p, by lightc's lc_directory_create_all, mode 0755: 0, or -1 with
+ * the failure reported */
 [[nodiscard]] int make_dirs(const char *path);
 /* ip link set lo up, in this process: 0, or -1 with the failure reported */
 [[nodiscard]] int loopback_up(void);
-int dir_is_empty(const char *path);
 void require_rm_rf(const char *path);
 
 /* Running a program and waiting for it. The result is its exit status, 0 to
@@ -511,8 +520,13 @@ extern const char *const TOOL_ENV[];   /* what tools run with: a fixed PATH */
                                         char *out, size_t outsz);
 
 lc_sysret exec_program(const char *prog, const char *const argv[], const char *const envp[]);
-[[nodiscard]] int wait_child(int32_t pid, int32_t *status);
-int exit_code_from_status(int32_t status);
+/* lightc's wait for the child pid, again after each signal that ends it:
+ * 0 with *status filled in, or -1. lc_wait_status_exit_code gives the exit
+ * status a shell would. */
+[[nodiscard]] int wait_child(int32_t pid, lc_wait_status *status);
+/* Has the child pid ended? Reaped then, with how in *status, by lightc's
+ * wait without waiting. */
+[[nodiscard]] bool child_ended(int32_t pid, lc_wait_status *status);
 /* Close every descriptor of this process but a, b and c, which are open and
  * different: what a child that reads bytes somebody else wrote holds before
  * it is confined (ROADMAP I.12 and L.3). 0, or -1. */
@@ -582,24 +596,18 @@ int userns_range_count(void);
 /* The same from /etc/subuid, /etc/subgid and every container's .conf, under
  * the store's lock. NULL, or why there is none. */
 const char *userns_allocate(uint32_t *uid_start, uint32_t *gid_start);
-/* One line of a uid_map or gid_map: count ids from inside, in the
- * namespace, are the ids from outside in the one it was made in. To an
- * idmapped mount, inside is the id a file has on its filesystem and outside
- * the one it shows. */
-typedef struct {
-    uint32_t inside;
-    uint32_t outside;
-    uint32_t count;
-} id_map;
+/* A line of a uid_map or gid_map is lightc's lc_id_range: count ids from
+ * inside, in the namespace, are the ids from outside in the one it was made
+ * in. To an idmapped mount, inside is the id a file has on its filesystem
+ * and outside the one it shows. ID_MAP_LINE_MAX: the most bytes a line takes
+ * as the kernel prints it back, "%10u %10u %10u\n", with its NUL and room. */
 #define ID_MAP_LINE_MAX 36
-/* "<inside> <outside> <count>\n" */
-void id_map_line(char out[ID_MAP_LINE_MAX], const id_map *map);
 /* The maps of a volume of a container with --userns whose source is owned
  * by owner_uid and owner_gid on the host: they are its root, uid_start and
  * gid_start, and no other id is mapped. False for a source of host root's,
  * uid 0 or gid 0, which no container may stand for. */
 [[nodiscard]] bool volume_maps(uint32_t owner_uid, uint32_t owner_gid, uint32_t uid_start, uint32_t gid_start,
-                               id_map *uids, id_map *gids);
+                               lc_id_range *uids, lc_id_range *gids);
 /* uid_map and gid_map of a process in a new user namespace: 0, or minus an errno */
 [[nodiscard]] int userns_write_maps(int pid, uint32_t uid_start, uint32_t gid_start);
 /*
@@ -607,13 +615,15 @@ void id_map_line(char out[ID_MAP_LINE_MAX], const id_map *map);
  * only their group may open (ROADMAP G.2): each is one more line of its gid
  * map, of one gid, at USERNS_DEVICE_GID and on, past its range, and its
  * processes hold them. No id 0 of the host's is ever one of them.
- * userns_gid_map_text: the map, false when it does not fit; userns_write_maps_with:
- * both maps, the gid map with those lines; gid_map_device_groups: the gids
- * inside of those lines in the text of a gid_map, how many.
+ * userns_gid_map: the map's lines, how many, 0 for a group that may not be
+ * one or more than MAX_DEVICES; userns_write_maps_with: both maps, the gid
+ * map with those lines; gid_map_device_groups: the gids inside of those
+ * lines in the text of a gid_map, how many.
  */
 #define USERNS_DEVICE_GID USERNS_SIZE
 #define USERNS_MAP_TEXT_MAX (ID_MAP_LINE_MAX * (1 + MAX_DEVICES))
-[[nodiscard]] bool userns_gid_map_text(char *out, size_t max, uint32_t gid_start, const uint32_t *groups, size_t ngroups);
+[[nodiscard]] size_t userns_gid_map(lc_id_range map[1 + MAX_DEVICES], uint32_t gid_start, const uint32_t *groups,
+                                    size_t ngroups);
 [[nodiscard]] int userns_write_maps_with(int pid, uint32_t uid_start, uint32_t gid_start, const uint32_t *groups,
                                          size_t ngroups);
 int gid_map_device_groups(const char *text, uint32_t *inside, int max);
@@ -621,7 +631,7 @@ int gid_map_device_groups(const char *text, uint32_t *inside, int max);
  * descriptor, or minus an errno */
 [[nodiscard]] int userns_fd_with(uint32_t uid_start, uint32_t gid_start);
 /* The same with the maps given, a line each */
-[[nodiscard]] int userns_fd_mapped(const id_map *uids, const id_map *gids);
+[[nodiscard]] int userns_fd_mapped(const lc_id_range *uids, const lc_id_range *gids);
 /* An idmapped, nodev copy of the mount at path, attached nowhere; nosuid
  * unless privileged. Its descriptor, or minus an errno and *step the call. */
 [[nodiscard]] int idmapped_tree(const char *path, int userns_fd, bool privileged, const char **step);

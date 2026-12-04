@@ -126,12 +126,12 @@ const char *container_network_parse(const char *subnet, const char *gw, containe
     address[len] = '\0';
     if (!parse_ipv4(address, &base))
         return "is not <address>/<bits>";
-    int64_t bits;
-    if (slash[1] == '0' || !parse_number(slash + 1, SUBNET_PREFIX_MIN, SUBNET_PREFIX_MAX, &bits))
+    int bits;
+    if (!parse_int_in(slash + 1, SUBNET_PREFIX_MIN, SUBNET_PREFIX_MAX, &bits))
         return "takes " STRINGIFY(SUBNET_PREFIX_MIN) " to " STRINGIFY(SUBNET_PREFIX_MAX) " bits after the /";
 
-    uint32_t mask = 0xffffffffu << (32 - (int)bits);
-    net->prefix = (int)bits;
+    uint32_t mask = 0xffffffffu << (32 - bits);
+    net->prefix = bits;
     net->network = base & mask;
     net->broadcast = net->network | ~mask;
 
@@ -439,7 +439,7 @@ int firewall_remove_links(const char *name) {
     char record[MAX_PATH];
     static char recorded[FIREWALL_TEXT_MAX];
     container_firewall_path(record, name);
-    if (!path_exists(record))
+    if (!lc_file_exists(record).value)
         return 0;
     int n = read_file(record, recorded, sizeof(recorded));
     if (n > 0 && n < (int)sizeof(recorded) - 1 && lc_string_starts_with(recorded, (size_t)n, NFT_RECORD_HEAD,
@@ -504,8 +504,8 @@ static bool plain_ipv4(const char *text) {
 
 /* A port as fmt_int writes it, from 1 to 65535, and no other text. */
 static bool plain_port(const char *text) {
-    int64_t port;
-    return text[0] >= '1' && text[0] <= '9' && parse_number(text, 1, 65535, &port);
+    int port;
+    return parse_int_in(text, 1, 65535, &port);
 }
 
 /* The gateway of lightbox.conf, as format_ipv4 writes it: where the proxy of
@@ -770,7 +770,7 @@ int firewall_remove_egress(const char *name) {
     char record[MAX_PATH];
     static char recorded[FIREWALL_TEXT_MAX];
     container_egress_path(record, name);
-    if (!path_exists(record))
+    if (!lc_file_exists(record).value)
         return 0;
     int n = read_file(record, recorded, sizeof(recorded));
     if (n > 0 && n < (int)sizeof(recorded) - 1 &&
@@ -942,14 +942,14 @@ static int put_in(const char *name, struct rules_plan *links, struct rules_plan 
     }
     if (links) {
         container_firewall_path(record, name);
-        if (write_file_volatile(record, links->record) != 0) {
+        if (write_text(record, links->record, MODE_PRIVATE_FILE, WRITE_RECORD).error) {
             print_str(STDERR, "Error: cannot record the firewall rules of the container's links\n");
             return -1;
         }
     }
     if (egress) {
         container_egress_path(record, name);
-        if (write_file_volatile(record, egress->record) != 0) {
+        if (write_text(record, egress->record, MODE_PRIVATE_FILE, WRITE_RECORD).error) {
             print_str(STDERR, "Error: cannot record the firewall rules of the container's --net\n");
             return -1;
         }
@@ -1386,14 +1386,14 @@ void forward_drops_on_host(char *text, size_t max) {
     text[0] = '\0';
     static char listing[65536];
     bool iptables_drops = false;
-    if (path_exists(tool_path_iptables())) {
+    if (lc_file_exists(tool_path_iptables()).value) {
         const char *list[] = { "iptables", "-S", "FORWARD", NULL };
         iptables_drops = run_cmd_capture_quiet(tool_path_iptables(), list, listing, sizeof(listing)) == 0 &&
                          lc_string_starts_with(listing, lc_string_length(listing), "-P FORWARD DROP\n", 16);
         if (iptables_drops)
             out_put(&out, "iptables FORWARD");
     }
-    if (!path_exists(tool_path_nft()))
+    if (!lc_file_exists(tool_path_nft()).value)
         return;
     const char *list[] = { "nft", "list", "chains", NULL };
     if (run_cmd_capture_quiet(tool_path_nft(), list, listing, sizeof(listing)) != 0)
@@ -1556,9 +1556,9 @@ int iptables_kernel_missing(const char *proc_net, const char *modules, char *mis
                             char *links, size_t links_max) {
     char path[MAX_PATH];
     static char targets[4096], matches[8192];
-    bool registered = path_join(path, sizeof(path), proc_net, "ip_tables_targets") &&
+    bool registered = !lc_path_join(path, sizeof(path), proc_net, "ip_tables_targets").error &&
                       read_file(path, targets, sizeof(targets)) >= 0 &&
-                      path_join(path, sizeof(path), proc_net, "ip_tables_matches") &&
+                      !lc_path_join(path, sizeof(path), proc_net, "ip_tables_matches").error &&
                       read_file(path, matches, sizeof(matches)) >= 0;
     if (!registered)
         targets[0] = matches[0] = '\0';
@@ -1581,7 +1581,7 @@ int iptables_kernel_missing(const char *proc_net, const char *modules, char *mis
     bool listed = false;
     static const char *const lists[] = { "modules.builtin", "modules.dep" };
     for (size_t l = 0; l < 2; l++)
-        listed = (path_join(path, sizeof(path), modules, lists[l]) && file_mentions(path, needles, found, count)) ||
+        listed = (!lc_path_join(path, sizeof(path), modules, lists[l]).error && file_mentions(path, needles, found, count)) ||
                  listed;
     missing[0] = links[0] = '\0';
     if (!registered && !listed)
@@ -1618,7 +1618,8 @@ bool kernel_module_listed(const char *modules, const char *name, bool *listed) {
     *listed = false;
     static const char *const lists[] = { "modules.builtin", "modules.dep" };
     for (size_t l = 0; l < 2 && !cut; l++)
-        *listed = (path_join(path, sizeof(path), modules, lists[l]) && file_mentions(path, needles, found, 1)) || *listed;
+        *listed = (!lc_path_join(path, sizeof(path), modules, lists[l]).error &&
+                   file_mentions(path, needles, found, 1)) || *listed;
     return found[0];
 }
 
@@ -1631,9 +1632,9 @@ bool running_kernel_modules(char out[MAX_PATH]) {
         return false;
     static const char *const roots[] = { "/lib/modules", "/usr/lib/modules" };
     for (size_t i = 0; i < 2; i++)
-        if (path_join(out, MAX_PATH, roots[i], release) && path_is_directory(out))
+        if (!lc_path_join(out, MAX_PATH, roots[i], release).error && lc_file_is_directory(out).value)
             return true;
-    return path_join(out, MAX_PATH, roots[0], release);
+    return !lc_path_join(out, MAX_PATH, roots[0], release).error;
 }
 
 int nft_kernel_check(const container_network *net, char *said, size_t max) {
@@ -1757,7 +1758,7 @@ static void forget_egress_chains(void) {
  * container's links is taken out when the container stops.
  */
 static void forget_iptables_chains(const container_network *net, bool teardown) {
-    if (!path_exists(tool_path_iptables()))
+    if (!lc_file_exists(tool_path_iptables()).value)
         return;
     int old = forget_old_rules(net);
     bool forward = iptables_chain_exists("filter", "LIGHTBOX-FORWARD");
@@ -1801,7 +1802,7 @@ static void forget_iptables_chains(const container_network *net, bool teardown) 
 
 /* With firewall_backend = iptables: the tables of nftables taken away. */
 static void forget_nft_tables(void) {
-    if (!path_exists(tool_path_nft()))
+    if (!lc_file_exists(tool_path_nft()).value)
         return;
     static char tables[4096];
     const char *list[] = { "nft", "list", "tables", NULL };
@@ -1919,10 +1920,10 @@ static void ensure_cgroup2_root(void) {
     if (stx.attributes & LC_STATX_ATTR_MOUNT_ROOT)
         die_cgroup_root(root, "another filesystem is mounted there");
 
-    int empty = dir_is_empty(root);
-    if (empty < 0)
+    lc_result empty = lc_directory_is_empty(root);
+    if (empty.error)
         die2("Error: cannot read cgroup_root: ", root);
-    if (empty == 0)
+    if (!empty.value)
         die_cgroup_root(root, "it is a directory that is not empty");
 
     if (lc_kernel_mount("none", root, "cgroup2", 0, NULL) < 0)
@@ -2059,11 +2060,12 @@ static void host_network_setup(const container_network *net) {
         } else {
             print_str(STDOUT, "IPv4 forwarding was off, and is on\n");
         }
-        require_write_file("/proc/sys/net/ipv4/ip_forward", "1");
+        if (write_text("/proc/sys/net/ipv4/ip_forward", "1", 0, LC_FILE_WRITE_EXISTING).error)
+            die("Error: write failed: /proc/sys/net/ipv4/ip_forward");
         char record[MAX_PATH];
         forwarding_record_path(record);
         ensure_private_dir(cfg_global.run_dir);
-        if (write_file_volatile(record, drop ? "on drop\n" : "on\n") != 0)
+        if (write_text(record, drop ? "on drop\n" : "on\n", MODE_PRIVATE_FILE, WRITE_RECORD).error)
             print_str(STDERR, "Warning: what setup changed of forwarding could not be recorded\n");
     } else if (!was_on) {
         print_str(STDOUT, "Warning: IPv4 forwarding is off, and ip_forward = false in lightbox.conf:\n"
@@ -2308,7 +2310,7 @@ void ensure_cgroup2_for_start(void) {
 /* LIGHTBOX-USER is the host's, made by lightbox: taken away with its jump
  * when it has no rule, and left with them when it has. */
 static void forget_user_chain(void) {
-    if (!path_exists(tool_path_iptables()) || !iptables_chain_exists("filter", "LIGHTBOX-USER"))
+    if (!lc_file_exists(tool_path_iptables()).value || !iptables_chain_exists("filter", "LIGHTBOX-USER"))
         return;
     static char rules[4096];
     const char *list[] = { "iptables", "-S", "LIGHTBOX-USER", NULL };
@@ -2353,14 +2355,14 @@ void teardown_host(void) {
      * it sees init's end: busy is waited out for up to 5 s, after which
      * cgroup_base is said to be left, as before */
     char monitors[MAX_PATH];
-    if (path_join(monitors, sizeof(monitors), cfg_global.cgroup_base, MONITOR_CGROUP)) {
+    if (!lc_path_join(monitors, sizeof(monitors), cfg_global.cgroup_base, MONITOR_CGROUP).error) {
         for (int tries = 0; lc_kernel_unlinkat(AT_FDCWD, monitors, AT_REMOVEDIR) == -LC_ERR_BUSY && tries < 500; tries++) {
             lc_timespec moment = { .seconds = 0, .nanoseconds = 10000000 };
             lc_kernel_sleep(&moment);
         }
     }
     /* cgroup_base, which start made; never the hierarchy itself */
-    if (!streq(cfg_global.cgroup_base, cfg_global.cgroup_root) && path_exists(cfg_global.cgroup_base)) {
+    if (!streq(cfg_global.cgroup_base, cfg_global.cgroup_root) && lc_file_exists(cfg_global.cgroup_base).value) {
         if (lc_kernel_unlinkat(AT_FDCWD, cfg_global.cgroup_base, AT_REMOVEDIR) == 0) {
             print_str(STDOUT, "Removed ");
             print_str(STDOUT, cfg_global.cgroup_base);

@@ -203,7 +203,7 @@ static void sync_dir_or_die(const char *path) {
 }
 
 static void blob_path(char out[MAX_PATH], const char *name) {
-    if (!path_join(out, MAX_PATH, made.sha256, name))
+    if (lc_path_join(out, MAX_PATH, made.sha256, name).error)
         die2("Error: the path of the image's directory is too long: ", made.dir);
 }
 
@@ -219,7 +219,7 @@ static void blob_of_text(const struct text *t, struct blob *blob) {
     blob->size = t->len;
     blob_path(path, blob->digest);
     made_file(path);
-    if (write_file_atomic(path, t->bytes, MODE_PRIVATE_FILE) != 0)
+    if (write_text(path, t->bytes, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error)
         die2("Error: cannot write ", path);
 }
 
@@ -391,7 +391,7 @@ static void image_dir_before(const char *dir, const generation *gen) {
     static char names[BEFORE_BLOBS_MAX][LC_SHA256_HEX + 1];
     static image img;
     char blobs[MAX_PATH], sha256[MAX_PATH];
-    if (!path_join(blobs, sizeof(blobs), dir, "blobs") || !path_join(sha256, sizeof(sha256), blobs, "sha256"))
+    if (lc_path_join(blobs, sizeof(blobs), dir, "blobs").error || lc_path_join(sha256, sizeof(sha256), blobs, "sha256").error)
         die2("Error: the path of the image's directory is too long: ", dir);
     /* the three of an image layout, and the blobs in their one directory */
     if (dir_names(dir, names, BEFORE_BLOBS_MAX) != 3 || !among(OCI_LAYOUT_FILE, names, 3) ||
@@ -448,15 +448,15 @@ static void image_dir_take(const char *dir, const generation *gen) {
     /* empty before its mode is touched, and empty still once nobody else can
      * write in it; or with the image of an export of this container before in
      * it, and nothing else */
-    int empty = dir_is_empty(dir);
-    if (empty < 0)
+    lc_result empty = lc_directory_is_empty(dir);
+    if (empty.error)
         die2("Error: cannot read the directory the image is to be written into: ", dir);
-    if (empty == 0)
+    if (!empty.value)
         image_dir_before(dir, gen);     /* which ends the command where it is none: the directory is as it was */
     if (lc_kernel_fchmod((int32_t)fd, MODE_PRIVATE_DIR) < 0)
         die2("Error: cannot make the image's directory its owner's alone: ", dir);
     lc_kernel_close_file((int32_t)fd);
-    if (empty == 1 && dir_is_empty(dir) != 1)
+    if (empty.value && lc_directory_is_empty(dir).value != 1)
         die2("Error: export writes an image into a directory of its own, and this one is not empty: ", dir);
 }
 
@@ -464,7 +464,8 @@ static void image_dir_take(const char *dir, const generation *gen) {
  * inside it that hold the blobs. */
 static void image_dir_make(const char *dir, const generation *gen) {
     str_copy_or_die(made.dir, dir, MAX_PATH, "the image's directory");
-    if (!path_join(made.blobs, MAX_PATH, dir, "blobs") || !path_join(made.sha256, MAX_PATH, made.blobs, "sha256"))
+    if (lc_path_join(made.blobs, MAX_PATH, dir, "blobs").error ||
+        lc_path_join(made.sha256, MAX_PATH, made.blobs, "sha256").error)
         die2("Error: the path of the image's directory is too long: ", dir);
     on_failure(export_undo);
 
@@ -482,7 +483,7 @@ static void image_dir_make(const char *dir, const generation *gen) {
     if (len < sizeof(within)) {
         lc_bytes_copy(within, dir, len);
         within[len] = '\0';
-        if (parent_dir(above, sizeof(above), within) &&
+        if (!lc_path_parent(above, sizeof(above), within).error &&
             (dir_is_under(above, cfg_global.container_dir) || dir_is_under(above, bases)))
             die2("Error: export does not write an image among lightbox's own files: ", dir);
     }
@@ -512,10 +513,10 @@ static void image_dir_make(const char *dir, const generation *gen) {
 
 static void image_file(const char *name, const char *content) {
     char path[MAX_PATH];
-    if (!path_join(path, sizeof(path), made.dir, name))
+    if (lc_path_join(path, sizeof(path), made.dir, name).error)
         die2("Error: the path of the image's directory is too long: ", made.dir);
     made_file(path);
-    if (write_file_atomic(path, content, MODE_PRIVATE_FILE) != 0)
+    if (write_text(path, content, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error)
         die2("Error: cannot write ", path);
 }
 
@@ -546,7 +547,7 @@ void cmd_export(int argc, char **argv) {
     container_lock(name);
     char creating[MAX_PATH];
     container_creating_path(creating, name);
-    if (path_exists(creating))
+    if (lc_file_exists(creating).value)
         die2("Error: the container was not created completely, and is not exported; remove it with rm: ", name);
     if (is_running(name))
         die2("Error: container is running (stop it first): ", name);
@@ -555,9 +556,9 @@ void cmd_export(int argc, char **argv) {
     container_config_load_or_die(name, &cfg);
     char root[MAX_PATH], lower[MAX_PATH] = "";
     container_root(root, name);
-    if (!path_is_directory(root))
+    if (!lc_file_is_directory(root).value)
         die2("Error: the container has no root filesystem to export: ", name);
-    if (cfg.base[0] && (!base_rootfs_path(lower, cfg.base) || !path_is_directory(lower)))
+    if (cfg.base[0] && (!base_rootfs_path(lower, cfg.base) || !lc_file_is_directory(lower).value))
         die2("Error: the base snapshot that the container overlays is not there: ", cfg.base);
 
     /* The generation this export is: the one on record where the container
@@ -568,15 +569,17 @@ void cmd_export(int argc, char **argv) {
     bool of_a_line = generation_read(name, &gen), started_since = generation_changed(name);
     if (!of_a_line) {
         gen = (generation){ .number = 1, .count = 1 };
-        if (!random_hex(gen.lineage, LINEAGE_HEX / 2) || !random_hex(gen.tokens[0], GENERATION_HEX / 2))
+        if (lc_random_hex(gen.lineage, LINEAGE_HEX).error || lc_random_hex(gen.tokens[0], GENERATION_HEX).error)
             die("Error: cannot draw what names the container's line and this generation of it");
+        gen.lineage[LINEAGE_HEX] = gen.tokens[0][GENERATION_HEX] = '\0';
     } else if (started_since) {
         if (gen.count == GENERATIONS_KEPT) {
             lc_bytes_move(gen.tokens[0], gen.tokens[1], sizeof(gen.tokens[0]) * (GENERATIONS_KEPT - 1));
             gen.count--;
         }
-        if (gen.number == INT32_MAX || !random_hex(gen.tokens[gen.count++], GENERATION_HEX / 2))
+        if (gen.number == INT32_MAX || lc_random_hex(gen.tokens[gen.count], GENERATION_HEX).error)
             die("Error: cannot draw what names this generation of the container");
+        gen.tokens[gen.count++][GENERATION_HEX] = '\0';
         gen.number++;
     }
 
@@ -687,20 +690,21 @@ void cmd_export(int argc, char **argv) {
          * step: until then the directory is the image it was, and a failure
          * leaves it so. Then the blobs that only the image before named go. */
         char index[MAX_PATH], gone[MAX_PATH];
-        if (!path_join(index, sizeof(index), made.dir, OCI_INDEX_FILE) || write_file_atomic(index, t.bytes, MODE_PRIVATE_FILE) != 0)
+        if (lc_path_join(index, sizeof(index), made.dir, OCI_INDEX_FILE).error ||
+            write_text(index, t.bytes, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error)
             die2("Error: cannot write the image's index in ", made.dir);
         on_failure(NULL);
         for (int i = 0; i < earlier.nblobs; i++) {
             bool named = streq(earlier.blobs[i], manifest.digest) || streq(earlier.blobs[i], config.digest);
             for (int l = 0; l < nlayers; l++)
                 named = named || streq(earlier.blobs[i], layers[l].digest);
-            if (!named && path_join(gone, sizeof(gone), made.sha256, earlier.blobs[i]))
+            if (!named && !lc_path_join(gone, sizeof(gone), made.sha256, earlier.blobs[i]).error)
                 (void)lc_kernel_unlinkat(AT_FDCWD, gone, 0);
         }
         sync_dir_or_die(made.sha256);
     }
     char parent[MAX_PATH];
-    if (made.made_dir && parent_dir(parent, sizeof(parent), dir))
+    if (made.made_dir && !lc_path_parent(parent, sizeof(parent), dir).error)
         sync_dir_or_die(parent);
     on_failure(NULL);
 
@@ -762,7 +766,7 @@ static char image_text[JSON_TEXT_MAX + 1];      /* the index, then the manifest,
 /* A text of an image's as it is said to whoever runs the command: not one
  * with control characters in it, which a terminal would obey. */
 static const char *shown(const char *text) {
-    return has_control_chars(text) ? "(a text with control characters)" : text;
+    return lc_string_has_control(text, lc_string_length(text)) ? "(a text with control characters)" : text;
 }
 
 [[noreturn]] static void image_refused(const char *dir, const char *what, const char *detail) {
@@ -953,7 +957,7 @@ static void annotations_read(const char *dir, json_value manifest, image *img) {
     /* its generation: a line, a number and the tokens, or none of the three */
     static generation gen;
     char lineage[LINEAGE_HEX + 1] = "", number[16] = "", history[GENERATION_HISTORY_MAX] = "";
-    int64_t generation_number = 0;
+    int generation_number = 0;
     gen = (generation){ 0 };
     size_t prefix = sizeof(ANNOTATION) - 1;
     json_item item;
@@ -969,7 +973,7 @@ static void annotations_read(const char *dir, json_value manifest, image *img) {
             continue;
         const char *key = name + prefix;
         bool is_text = json_kind_of(item.value) == JSON_STRING && json_text(item.value, value, sizeof(value)) >= 0 &&
-                       !has_control_chars(value);
+                       !lc_string_has_control(value, lc_string_length(value));
         int64_t ms;
         int quota;
         char *into = NULL;
@@ -993,7 +997,7 @@ static void annotations_read(const char *dir, json_value manifest, image *img) {
         } else if (streq(key, "lineage")) {
             into = lineage, size = sizeof(lineage), ok = is_text && hex_digits(value, LINEAGE_HEX);
         } else if (streq(key, "generation")) {
-            into = number, size = sizeof(number), ok = is_text && parse_number(value, 1, INT32_MAX, &generation_number);
+            into = number, size = sizeof(number), ok = is_text && parse_int_in(value, 1, INT32_MAX, &generation_number);
         } else if (streq(key, "history")) {
             into = history, size = sizeof(history), ok = is_text && generation_history_take(value, &gen);
         }
@@ -1052,7 +1056,7 @@ bool generation_history_take(const char *text, generation *g) {
 static bool generation_path(char out[MAX_PATH], const char *name, const char *file) {
     char cdir[MAX_PATH];
     container_dir_path(cdir, name);
-    return path_join(out, MAX_PATH, cdir, file);
+    return !lc_path_join(out, MAX_PATH, cdir, file).error;
 }
 
 bool generation_read(const char *name, generation *g) {
@@ -1073,14 +1077,13 @@ bool generation_read(const char *name, generation *g) {
     if (*tokens != ' ')
         return false;
     *tokens++ = '\0';
-    int64_t n;
-    if (!hex_digits(text, LINEAGE_HEX) || !parse_number(number, 1, INT32_MAX, &n) || !generation_history_take(tokens, g) ||
-        n < g->count) {
+    lc_result n = lc_parse_int64(number, lc_string_length(number), 1, INT32_MAX);
+    if (!hex_digits(text, LINEAGE_HEX) || n.error || !generation_history_take(tokens, g) || n.value < g->count) {
         *g = (generation){ 0 };
         return false;
     }
     lc_bytes_copy(g->lineage, text, LINEAGE_HEX + 1);
-    g->number = (uint32_t)n;
+    g->number = (uint32_t)n.value;
     return true;
 }
 
@@ -1097,19 +1100,19 @@ int generation_keep(const char *name, const generation *g) {
     str_append(text, pos, "\n", sizeof(text), &cut);
     if (cut || !g->lineage[0] || g->count < 1 || !generation_path(path, name, ".generation"))
         return -1;
-    return write_file_atomic(path, text, MODE_PRIVATE_FILE);
+    return write_text(path, text, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error ? -1 : 0;
 }
 
 void generation_forget(const char *name) {
     char path[MAX_PATH];
-    if (generation_path(path, name, ".generation") && path_exists(path))
-        (void)remove_file_durably(path);
+    if (generation_path(path, name, ".generation") && lc_file_exists(path).value)
+        (void)lc_file_remove_durable(path);
     generation_unchanged(name);
 }
 
 bool generation_changed(const char *name) {
     char path[MAX_PATH];
-    return generation_path(path, name, ".changed") && path_exists(path);
+    return generation_path(path, name, ".changed") && lc_file_exists(path).value;
 }
 
 int generation_started(const char *name) {
@@ -1117,15 +1120,15 @@ int generation_started(const char *name) {
     if (!generation_path(record, name, ".generation") || !generation_path(path, name, ".changed"))
         return -1;
     /* a container of no line has nothing an image could continue */
-    if (!path_exists(record) || path_exists(path))
+    if (!lc_file_exists(record).value || lc_file_exists(path).value)
         return 0;
-    return write_file_atomic(path, "", MODE_PRIVATE_FILE);
+    return write_text(path, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error ? -1 : 0;
 }
 
 void generation_unchanged(const char *name) {
     char path[MAX_PATH];
-    if (generation_path(path, name, ".changed") && path_exists(path))
-        (void)remove_file_durably(path);
+    if (generation_path(path, name, ".changed") && lc_file_exists(path).value)
+        (void)lc_file_remove_durable(path);
 }
 
 /* where among a generation's tokens one is, the newest being 0; -1: nowhere */
@@ -1153,7 +1156,7 @@ bool image_layout_at(const char *dir) {
     static const char *const parts[] = { OCI_LAYOUT_FILE, OCI_INDEX_FILE, "blobs" };
     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
         char path[MAX_PATH];
-        if (!path_join(path, sizeof(path), dir, parts[i]) || !path_exists(path))
+        if (lc_path_join(path, sizeof(path), dir, parts[i]).error || !lc_file_exists(path).value)
             return false;
     }
     return true;
@@ -1394,16 +1397,17 @@ int image_inflate_start(int32_t blob, image_inflater *inflater) {
 
 image_inflated image_inflate_end(image_inflater *inflater) {
     image_inflated how = { 0 };
-    int32_t status = 0;
+    lc_wait_status status;
     lc_sysret got = lc_kernel_read_all(inflater->said, &how, sizeof(how));
     lc_kernel_close_file(inflater->said);
     bool waited = wait_child(inflater->pid, &status) == 0;
-    int32_t signal = waited ? status & 0x7f : 0;
+    int32_t signal = waited && status.state == LC_CHILD_KILLED ? status.signal : 0;
     /* the reader stopped, and closed its end, before it had all */
     if (signal == LC_SIGPIPE)
         return (image_inflated){ INFLATE_UNWRITTEN, LC_ERR_PIPE, 0 };
     /* what came back is not taken on trust */
-    if (!waited || status != 0 || got != (lc_sysret)sizeof(how) || how.failure >= INFLATE_FAILURES ||
+    if (!waited || lc_wait_status_exit_code(&status) != 0 || got != (lc_sysret)sizeof(how) ||
+        how.failure >= INFLATE_FAILURES ||
         how.failure == INFLATE_ENDED)
         return (image_inflated){ INFLATE_ENDED, signal, 0 };
     return how;
@@ -1615,7 +1619,7 @@ int image_base(const image *img, int count, char id[BASE_ID_TEXT], bool *took, i
         (void)str_append(source, pos, " and the layers over it", sizeof(source), &cut);
     if (cut || base_begin(source, id, fresh) != 0)
         return -1;
-    if (!path_join(rootfs, sizeof(rootfs), fresh, "rootfs") || lc_kernel_mkdirat(AT_FDCWD, rootfs, 0755) < 0 ||
+    if (lc_path_join(rootfs, sizeof(rootfs), fresh, "rootfs").error || lc_kernel_mkdirat(AT_FDCWD, rootfs, 0755) < 0 ||
         image_unpack(img, 0, count, rootfs, TAR_INTO_TREE, 0, 0, total) != 0 || base_image_keep(fresh, layers) != 0) {
         require_rm_rf(fresh);
         return -1;

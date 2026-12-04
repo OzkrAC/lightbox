@@ -137,9 +137,8 @@ bool io_limit_ok(const char *text) {
 
 /* A count for pids.max, or "max". The same about a leading 0. */
 bool pids_limit_ok(const char *text) {
-    int64_t count;
-    return streq(text, "max") ||
-           (text[0] != '0' && parse_number(text, 1, PIDS_LIMIT_MAX, &count));
+    int count;
+    return streq(text, "max") || parse_int_in(text, 1, PIDS_LIMIT_MAX, &count);
 }
 
 /*
@@ -205,9 +204,9 @@ bool parse_net_mode(const char *text, int *mode, int *proxy_port) {
         }
     }
     size_t head = sizeof(NET_PROXY_PREFIX) - 1;
-    int64_t port;
+    int port;
     if (!lc_string_starts_with(text, lc_string_length(text), NET_PROXY_PREFIX, head) ||
-        text[head] < '1' || text[head] > '9' || !parse_number(text + head, 1, 65535, &port))
+        !parse_int_in(text + head, 1, 65535, &port))
         return false;
     *mode = NET_PROXY;
     *proxy_port = (int)port;
@@ -257,44 +256,22 @@ static bool parse_dns_list(const char *text, container_config *config) {
 /* ─── Volumes ───────────────────────────────────────────────────────────── */
 
 /*
- * Bring an absolute path to one spelling: single slashes, no "." component,
- * no slash at the end. False for a path that is not absolute or that has a
- * ".." component: where that leads depends on what is in the directories
+ * Bring an absolute path to one spelling, in place, by lightc's
+ * lc_path_normalize: single slashes, no "." component, no slash at the end.
+ * False for a path that is not absolute or that has a ".." component, which
+ * lightc refuses: where that leads depends on what is in the directories
  * before it, and a volume's paths are to mean what they say.
  */
 static bool normalise_path(char *path) {
-    if (path[0] != '/')
-        return false;
-
-    size_t out = 0;
-    for (size_t in = 0; path[in]; ) {
-        while (path[in] == '/')
-            in++;
-        size_t len = 0;
-        while (path[in + len] && path[in + len] != '/')
-            len++;
-        if (len == 0)
-            break;
-        if (len == 2 && path[in] == '.' && path[in + 1] == '.')
-            return false;
-        if (!(len == 1 && path[in] == '.')) {
-            path[out++] = '/';
-            for (size_t i = 0; i < len; i++)
-                path[out++] = path[in + i];
-        }
-        in += len;
-    }
-    if (out == 0)
-        path[out++] = '/';
-    path[out] = '\0';
-    return true;
+    return path[0] == '/' && !lc_path_normalize(path, lc_string_length(path) + 1, path).error;
 }
 
-/* Is a normalised path this directory, or something inside it? */
+/* Is a normalised path this directory, or something inside it? By lightc's
+ * comparison of their components. Its error, which no two normalised paths
+ * give, counts as inside: each list here is of what is refused. */
 static bool path_is_under(const char *path, const char *dir) {
-    size_t len = lc_string_length(dir);
-    return lc_string_starts_with(path, lc_string_length(path), dir, len) &&
-           (path[len] == '\0' || path[len] == '/');
+    lc_result place = lc_path_is_under(path, dir);
+    return place.error || place.value != LC_PATH_NOT_UNDER;
 }
 
 /* Bring a destination to its one spelling. NULL, or why a volume cannot be there. */
@@ -311,7 +288,7 @@ static const char *destination_problem(char *dst) {
 }
 
 const char *parse_volume_destination(const char *text, char dst[MAX_PATH]) {
-    if (has_control_chars(text))
+    if (lc_string_has_control(text, lc_string_length(text)))
         return "a volume's paths may not contain control characters";
     for (const char *c = text; *c; c++) {
         if (*c == ':')
@@ -326,7 +303,7 @@ const char *parse_volume_spec(const char *spec, volume_spec *vol) {
     /* A volume is kept as one line of a file of lines. A path with a newline
      * in it would be more than one line, and the rest of it would be read as
      * settings of the container that nobody gave. */
-    if (has_control_chars(spec))
+    if (lc_string_has_control(spec, lc_string_length(spec)))
         return "a volume's paths may not contain control characters";
 
     const char *colon1 = NULL, *colon2 = NULL;
@@ -386,7 +363,7 @@ static bool device_path_taken(const char *path) {
 
 const char *parse_device_spec(const char *spec, device_spec *dev) {
     /* one line of a file of lines, as a volume is */
-    if (has_control_chars(spec))
+    if (lc_string_has_control(spec, lc_string_length(spec)))
         return "a device's paths may not contain control characters";
     const char *parts[4] = { spec, NULL, NULL, NULL };
     size_t nparts = 1;
@@ -428,13 +405,13 @@ const char *parse_device_spec(const char *spec, device_spec *dev) {
         lc_bytes_copy(dev->path, path, plen);
         dev->path[plen] = '\0';
     } else {
-        if (!path_is_under(dev->host, "/dev"))
+        if (lc_path_is_under(dev->host, "/dev").value == LC_PATH_NOT_UNDER)
             return "a device that is not under /dev on the host needs its path in the container: <host path>:/dev/<name>";
         lc_bytes_copy(dev->path, dev->host, hlen + 1);
     }
     if (!normalise_path(dev->path))
         return "the device's path in the container must be an absolute path without ..";
-    if (!path_is_under(dev->path, "/dev") || streq(dev->path, "/dev"))
+    if (lc_path_is_under(dev->path, "/dev").value != LC_PATH_BELOW_ROOT)
         return "a device's path in the container is under /dev";
     if (device_path_taken(dev->path))
         return "every container has that path of /dev already";
@@ -470,7 +447,7 @@ static bool port_number(const char *text, size_t len, uint16_t *out) {
 const char *parse_port_spec(const char *spec, port_spec *port) {
     static const char form[] = "a port is written [<address>:]<host port>:<box port>[/tcp]";
     *port = (port_spec){ .addr = LC_INADDR_LOOPBACK };
-    if (has_control_chars(spec))
+    if (lc_string_has_control(spec, lc_string_length(spec)))
         return form;
     size_t len = lc_string_length(spec);
     /* /tcp, which it is without it too */
@@ -818,11 +795,22 @@ static bool parse_flag(const char *value, bool *out) {
     return true;
 }
 
+/* A ttl= that lightbox 0.11 and before wrote: --ttl was kept as it was
+ * typed, and took zeros in front of its number, as in 05m, which lightc's
+ * grammar refuses. Read without them, so that a box made then is still read;
+ * a new --ttl takes lightc's grammar alone. */
+static bool ttl_of_before(const char *value, int64_t *ms) {
+    size_t zeros = 0;
+    while (value[zeros] == '0' && value[zeros + 1] >= '0' && value[zeros + 1] <= '9')
+        zeros++;
+    return zeros > 0 && parse_duration_ms(value + zeros, ms);
+}
+
 /* One line that is not empty. NULL, or what is wrong with it. */
 static const char *config_line(container_config *config, char *line, unsigned *seen, bool first) {
     bool strict = config->version != 0;
 
-    if (has_control_chars(line))
+    if (lc_string_has_control(line, lc_string_length(line)))
         return "has a control character";
 
     char *eq = line;
@@ -934,7 +922,8 @@ static const char *config_line(container_config *config, char *line, unsigned *s
         case KEY_DNS:
             return parse_dns_list(value, config) ? NULL : "dns is not a list of up to " STRINGIFY(MAX_DNS) " IPv4 addresses";
         case KEY_TTL:
-            return parse_duration_ms(value, &config->ttl_ms) && str_copy(config->ttl, value, sizeof(config->ttl))
+            return (parse_duration_ms(value, &config->ttl_ms) || ttl_of_before(value, &config->ttl_ms)) &&
+                   str_copy(config->ttl, value, sizeof(config->ttl))
                    ? NULL : "ttl is not a duration from 1 ms to 365 days, such as 30m or 8h";
         case KEY_ID:
             return box_id_ok(value) && str_copy(config->id, value, sizeof(config->id))
@@ -1182,7 +1171,7 @@ const char *container_config_save(const char *name, const container_config *conf
     if (container_config_parse(copy, path, &back) != NULL || !same_config(config, &back))
         return "the configuration has a value that would not be read back as it is";
 
-    if (write_file_atomic(path, text, MODE_PRIVATE_FILE) < 0)
+    if (write_text(path, text, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error)
         return "the configuration could not be written";
     return NULL;
 }

@@ -63,7 +63,6 @@
  *                                             given, env, etc, home or none
  *   unit dropping <listing>                   forward_drop_chains of what "nft list chains"
  *                                             printed: how many, and their names
- *   unit status  <wait status>                exit_code_from_status
  *   unit mount   <source> <target> <fstype> <flags> <data>     do_mount
  *   unit mkdirs  <path>                       make_dirs
  *   unit loopback                             loopback_up
@@ -72,13 +71,14 @@
  *   unit maskproc                             mask_proc_paths
  *   unit noipv6  <pid>                        netns_disable_ipv6
  *   unit seconds <text>                       parse_seconds
- *   unit number  <text> <min> <max>           parse_number: the number, or "refused"
+ *   unit number  <text> <min> <max>           lc_parse_int64, as lightbox reads a number:
+ *                                             the number, or "refused"
  *   unit limit   mem|pids|cpu|oom <text>      the check that an option, a setting and a .conf
  *                                             share: "ok", for cpu "quota <n>", for oom
  *                                             "score <n>"; or "refused"
  *   unit text copy   <size> <text>            str_copy into <size> bytes
  *   unit text append <size> <a> <b>           str_append of <b> after <a>
- *   unit text join   <size> <a> <b>           path_join
+ *   unit text join   <size> <a> <b>           lc_path_join, as lightbox joins two paths
  *                                             each: "whole <text>", or "cut <what is there>"
  *   unit config <dir> <name> [nodefaults]     container_config_load of <dir>/<name>/.conf: a line
  *                                             for each value, or "refused: <why>"; nodefaults
@@ -95,7 +95,8 @@
  *   unit stop    <pid> <seconds>              ask_init_to_stop, then wait as stop does:
  *                                             "asked" or "gone", then "ended" or "still there"
  *   unit pids    <file>                       each_listed_pid: a line for each, then the count
- *   unit remove  <file>                       remove_file_durably
+ *   unit remove  <file>                       lc_file_remove_durable, as lightbox removes a
+ *                                             record: 0, or -1
  *   unit record  <run_dir> <name> <state>     record_container_state, which makes run_dir and the
  *                                             container's directory in it when they are missing
  *   unit reconcile <container_dir> <run_dir> <name>
@@ -179,8 +180,9 @@
  *                                             "file <host> <name>[ bin]" and "link <name> <target>"
  *                                             lines; "none", or "missing <name>" with status 1
  *   unit musl <rootfs>                        root_has_musl: "musl" or "not musl"
- *   unit gidmap <gid_start> [<group>...]      userns_gid_map_text: the gid map of a container of
- *                                             --userns with its devices' groups, or "refused"
+ *   unit gidmap <gid_start> [<group>...]      userns_gid_map: the gid map of a container of
+ *                                             --userns with its devices' groups, a line each
+ *                                             as "<inside> <outside> <count>", or "refused"
  *   unit devgroups <file>                     gid_map_device_groups of a gid_map's text: the gids
  *                                             inside of the devices' groups, a line each
  *   unit cgroup2-root <store> <cgroup_root>   ensure_cgroup2_for_start with the store's lock in
@@ -345,13 +347,12 @@ static void put_line(const char *label, const char *text) {
 
 /* a number of 64 bits on a line of its own: the harness prints ints */
 static void put_int64(int64_t number) {
-    if (number < 0) put("-");
-    uint64_t magnitude = number < 0 ? 0 - (uint64_t)number : (uint64_t)number;
-    char digits[24];
-    int at = (int)sizeof(digits);
-    digits[--at] = '\0';
-    do { digits[--at] = (char)('0' + magnitude % 10); magnitude /= 10; } while (magnitude);
-    put_line("", digits + at);
+    (void)LC_PRINT_LINE(STDOUT, number);
+}
+
+/* a line of an id map, "<inside> <outside> <count>", after label */
+static void put_map_line(const char *label, const lc_id_range *map) {
+    (void)LC_PRINT_LINE(STDOUT, label, map->inside, " ", map->outside, " ", map->count);
 }
 
 static uint32_t ipv4_arg(const char *text) {
@@ -762,14 +763,14 @@ static int unit_sleeper(void *arg) {
 
 /* What the monitor saw, into the file that the name is (ROADMAP M.1): the
  * exit code of its child, and the descriptors it holds. */
-static void unit_monitor_ended(const char *record, int32_t pid, const char *started, int32_t status, bool expired,
-                               int32_t log_fd) {
+static void unit_monitor_ended(const char *record, int32_t pid, const char *started, const lc_wait_status *status,
+                               bool expired, int32_t log_fd) {
     (void)log_fd;
     (void)pid;
     (void)started;
     char text[256], digits[16];
     bool cut = false;
-    fmt_int(digits, exit_code_from_status(status));
+    fmt_int(digits, lc_wait_status_exit_code(status));
     size_t pos = str_append(text, 0, "status ", sizeof(text), &cut);
     pos = str_append(text, pos, digits, sizeof(text), &cut);
     if (expired)
@@ -792,7 +793,7 @@ static void unit_monitor_ended(const char *record, int32_t pid, const char *star
         pos = str_append(text, pos, entry, sizeof(text), &cut);
     }
     str_append(text, pos, "\n", sizeof(text), &cut);
-    (void)write_file(record, text);
+    (void)lc_file_write_all(record, text, lc_string_length(text));
 }
 
 static int unit_init_child(void *arg) {
@@ -802,9 +803,9 @@ static int unit_init_child(void *arg) {
 }
 
 /* Give init five seconds to end. */
-static bool unit_init_ended(struct init_link *link, int32_t *status) {
+static bool unit_init_ended(struct init_link *link, lc_wait_status *status) {
     for (int i = 0; i < 100; i++) {
-        if (lc_kernel_wait_for_child(link->pid, status, WNOHANG) == link->pid) {
+        if (child_ended(link->pid, status)) {
             link->pid = -1;
             return true;
         }
@@ -955,9 +956,9 @@ static void unit_init(const char *how, bool confined, int seconds, const char *s
         lc_kernel_send_signal(link.pid, SIGTERM);
         put("sent SIGTERM\n");
     }
-    int32_t status = 0;
+    lc_wait_status status;
     if (unit_init_ended(&link, &status))
-        put_number("init-exit", exit_code_from_status(status));
+        put_number("init-exit", lc_wait_status_exit_code(&status));
     else
         put("init-stays\n");
     init_abandon(&link);
@@ -1293,18 +1294,13 @@ int main(int argc, char **argv, char **envp) {
         for (int i = 0; i < 4; i++)
             if (!parse_u32_text(argv[2 + i], &ids[i]))
                 die2("unit: not a number: ", argv[2 + i]);
-        id_map uids, gids;
+        lc_id_range uids, gids;
         if (!volume_maps(ids[0], ids[1], ids[2], ids[3], &uids, &gids)) {
             put("plain\n");
             return 0;
         }
-        char line[ID_MAP_LINE_MAX];
-        id_map_line(line, &uids);
-        put("uid_map ");
-        put(line);
-        id_map_line(line, &gids);
-        put("gid_map ");
-        put(line);
+        put_map_line("uid_map ", &uids);
+        put_map_line("gid_map ", &gids);
         return 0;
     }
     if (argc == 5 && streq(argv[1], "userns-volume")) {
@@ -1399,10 +1395,10 @@ int main(int argc, char **argv, char **envp) {
                     die("unit: a name server that is too long");
             fits = firewall_egress_text(argv[3], argv[4], "", &config, text, sizeof(text));
         } else if (streq(argv[2], "egress-proxy") && argc == 7) {
-            int64_t port;
+            int port;
             container_config_init(&config);
             config.net = NET_PROXY;
-            if (!parse_number(argv[6], 0, 99999, &port))
+            if (!parse_int_in(argv[6], 0, 99999, &port))
                 die("unit: firewall egress-proxy <name> <ip> <gw> <port>");
             config.proxy_port = (int)port;
             fits = firewall_egress_text(argv[3], argv[4], argv[5], &config, text, sizeof(text));
@@ -1426,10 +1422,10 @@ int main(int argc, char **argv, char **envp) {
                     die("unit: a name server that is too long");
             fits = nft_egress_record("unit", argv[3], "", &config, text, sizeof(text));
         } else if (streq(argv[2], "nft-egress-proxy") && argc == 7) {
-            int64_t port;
+            int port;
             container_config_init(&config);
             config.net = NET_PROXY;
-            if (!parse_number(argv[6], 0, 99999, &port))
+            if (!parse_int_in(argv[6], 0, 99999, &port))
                 die("unit: firewall nft-egress-proxy <name> <ip> <gw> <port>");
             config.proxy_port = (int)port;
             fits = nft_egress_record(argv[3], argv[4], argv[5], &config, text, sizeof(text));
@@ -1514,10 +1510,6 @@ int main(int argc, char **argv, char **envp) {
         put_line("", chains);
         return 0;
     }
-    if (argc == 3 && streq(argv[1], "status")) {
-        put_result(exit_code_from_status(number_arg(argv[2])));
-        return 0;
-    }
     if (argc == 7 && streq(argv[1], "mount")) {
         put_result(do_mount(given(argv[2]), argv[3], given(argv[4]), mount_flags_named(argv[5]), given(argv[6])));
         return 0;
@@ -1556,15 +1548,16 @@ int main(int argc, char **argv, char **envp) {
         return 0;
     }
     if (argc == 5 && streq(argv[1], "number")) {
-        int64_t min, max, number;
-        if (!parse_number(argv[3], INT64_MIN, INT64_MAX, &min) ||
-            !parse_number(argv[4], INT64_MIN, INT64_MAX, &max))
+        lc_result min = lc_parse_int64(argv[3], lc_string_length(argv[3]), INT64_MIN, INT64_MAX);
+        lc_result max = lc_parse_int64(argv[4], lc_string_length(argv[4]), INT64_MIN, INT64_MAX);
+        if (min.error || max.error)
             die("unit: number <text> <min> <max>");
-        if (!parse_number(argv[2], min, max, &number)) {
+        lc_result number = lc_parse_int64(argv[2], lc_string_length(argv[2]), min.value, max.value);
+        if (number.error) {
             put("refused\n");
             return 0;
         }
-        put_int64(number);
+        put_int64(number.value);
         return 0;
     }
     /* keeper <file>: exec --timeout's worker ending its cgroup without
@@ -1802,7 +1795,7 @@ int main(int argc, char **argv, char **envp) {
             str_append(buf, pos, argv[5], (size_t)size, &cut);
             put_text(!cut, buf);
         } else if (argc == 6 && streq(argv[2], "join")) {
-            put_text(path_join(buf, (size_t)size, argv[4], argv[5]), buf);
+            put_text(!lc_path_join(buf, (size_t)size, argv[4], argv[5]).error, buf);
         } else {
             die("unit: text copy|append|join");
         }
@@ -1837,7 +1830,7 @@ int main(int argc, char **argv, char **envp) {
         return 0;
     }
     if (argc == 3 && streq(argv[1], "remove")) {
-        put_result(remove_file_durably(argv[2]));
+        put_result(lc_file_remove_durable(argv[2]).error ? -1 : 0);
         return 0;
     }
     if (argc == 5 && streq(argv[1], "record")) {
@@ -1885,20 +1878,20 @@ int main(int argc, char **argv, char **envp) {
         struct init_link link = INIT_LINK_NONE;
         struct child_args ca = { .null_fd = -1, .log_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2],
                                  .config = &config, .stop_grace = 0 };
-        int64_t began = boottime_ms();
+        int64_t began = lc_time_boottime_ms();
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, NULL);
         if (failed)
             die2("unit: ", failed);
         link.pid = -1;
         init_link_close(&link);
-        for (int i = 0; i < 200 && !path_exists(argv[2]); i++) {
+        for (int i = 0; i < 200 && !lc_file_exists(argv[2]).value; i++) {
             lc_timespec tenth = { .seconds = 0, .nanoseconds = 100000000 };
             lc_kernel_sleep(&tenth);
         }
         static char text[256];
         put(read_file(argv[2], text, sizeof(text)) > 0 ? text : "the monitor said nothing\n");
         char ms[24];
-        fmt_int(ms, (int)(boottime_ms() - began));
+        fmt_int(ms, (int)(lc_time_boottime_ms() - began));
         put_line("after ms ", ms);
         return 0;
     }
@@ -1922,13 +1915,12 @@ int main(int argc, char **argv, char **envp) {
         struct child_args ca = { .null_fd = -1, .log_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, argv[3]);
         put_line("said ", failed ? failed : "nothing: init was cloned");
-        int32_t status = 0;
-        lc_sysret waited = lc_kernel_wait_for_child(-1, &status, 0);
-        if (waited < 0) {
+        lc_wait_status status;
+        if (lc_process_wait_pid(-1, 0, &status).error) {
             put("the monitor is not the command's child\n");
         } else {
             char digits[16];
-            fmt_int(digits, exit_code_from_status(status));
+            fmt_int(digits, lc_wait_status_exit_code(&status));
             put_line("the monitor ended with status ", digits);
         }
         return failed ? 0 : 1;
@@ -1961,13 +1953,13 @@ int main(int argc, char **argv, char **envp) {
         int32_t pid = link.pid;
         link.pid = -1;
         init_link_close(&link);
-        for (int i = 0; i < 50 && !path_exists(argv[2]); i++) {
+        for (int i = 0; i < 50 && !lc_file_exists(argv[2]).value; i++) {
             lc_timespec tenth = { .seconds = 0, .nanoseconds = 100000000 };
             lc_kernel_sleep(&tenth);
         }
         static char text[256];
         put(read_file(argv[2], text, sizeof(text)) > 0 ? text : "the monitor said nothing\n");
-        put(proc_pid_path(path, sizeof(path), pid, "/stat") && path_exists(path) ? "still there\n" : "reaped\n");
+        put(proc_pid_path(path, sizeof(path), pid, "/stat") && lc_file_exists(path).value ? "still there\n" : "reaped\n");
         return 0;
     }
     if ((argc == 7 || argc == 8) && streq(argv[1], "init")) {
@@ -2045,7 +2037,7 @@ int main(int argc, char **argv, char **envp) {
         int64_t limit_ms = 0;
         if (limited && !parse_duration_ms(argv[3], &limit_ms))
             die2("unit: not a duration: ", argv[3]);
-        int64_t deadline = limited ? monotonic_ms() + limit_ms : 0;
+        int64_t deadline = limited ? lc_time_monotonic_ms() + limit_ms : 0;
         char **command_argv = argv + (limited ? 5 : 4);
         lc_termios modes;
         bool restore = lc_kernel_device_control(STDIN, TCGETS, &modes) >= 0;
@@ -2070,7 +2062,7 @@ int main(int argc, char **argv, char **envp) {
                              (const char *const *)(uintptr_t)envp);
                 die2("unit: cannot execute ", command_argv[0]);
             }
-            lc_kernel_exit(exit_code_from_status(serve_command(&streams, (int32_t)command, worker_signals, NULL)));
+            lc_kernel_exit(serve_command(&streams, (int32_t)command, worker_signals, NULL));
         }
 
         bool timed_out;
@@ -2459,12 +2451,14 @@ int main(int argc, char **argv, char **envp) {
         for (int i = 3; i < argc && n < sizeof(groups) / sizeof(groups[0]); i++)
             if (!parse_u32_text(argv[i], &groups[n++]))
                 return 2;
-        static char text[USERNS_MAP_TEXT_MAX + 64];
-        if (!userns_gid_map_text(text, sizeof(text), start, groups, n)) {
+        lc_id_range map[1 + MAX_DEVICES];
+        size_t lines = n > MAX_DEVICES ? 0 : userns_gid_map(map, start, groups, n);
+        if (lines == 0) {
             put("refused\n");
             return 1;
         }
-        put(text);
+        for (size_t i = 0; i < lines; i++)
+            put_map_line("", &map[i]);
         return 0;
     }
     if (argc == 3 && streq(argv[1], "devgroups")) {

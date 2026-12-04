@@ -150,7 +150,7 @@ void cmd_logs(int argc, char **argv) {
         audit_filter_start(&filter, name);
     } else {
         container_dir_path(path, name);
-        if (!path_exists(path)) die2("Error: container does not exist: ", name);
+        if (!lc_file_exists(path).value) die2("Error: container does not exist: ", name);
         container_log_path(path, name);
     }
 
@@ -388,7 +388,7 @@ void cmd_inspect(int argc, char **argv) {
     char cdir[MAX_PATH], root[MAX_PATH], conf_path[MAX_PATH], ip_path[MAX_PATH], log_path[MAX_PATH];
     char pid_path[MAX_PATH], pid_start_path[MAX_PATH], state_path[MAX_PATH], state[32], ip[16], pid_start[32];
     container_dir_path(cdir, name);
-    if (!path_exists(cdir)) die2("Error: container does not exist: ", name);
+    if (!lc_file_exists(cdir).value) die2("Error: container does not exist: ", name);
 
     container_root(root, name);
     container_conf_path(conf_path, name);
@@ -655,7 +655,7 @@ static void check_cgroups(struct doctor *d) {
     if (!v2)
         return;
     char path[MAX_PATH], list[256];
-    if (!path_join(path, sizeof(path), root, "cgroup.controllers") || read_file(path, list, sizeof(list)) < 0)
+    if (lc_path_join(path, sizeof(path), root, "cgroup.controllers").error || read_file(path, list, sizeof(list)) < 0)
         list[0] = '\0';
     static const char *const needed[] = { "cpu", "memory", "pids", "io" };
     char missing[64] = "", found[64] = "";
@@ -796,12 +796,13 @@ static void check_firewall_kernel(struct doctor *d, const container_network *net
 /* The base root filesystem: a directory with something in it to copy. */
 static void check_rootfs(struct doctor *d) {
     const char *rootfs = cfg_global.rootfs;
-    bool dir = path_is_directory(rootfs);
-    int empty = dir ? dir_is_empty(rootfs) : -1;
+    bool dir = lc_file_is_directory(rootfs).value;
+    lc_result listed = dir ? lc_directory_is_empty(rootfs) : (lc_result){ .error = LC_ERR_NOTDIR };
+    int empty = listed.error ? -1 : (int)listed.value;     /* 1 empty, 0 not, -1 unread */
     char detail[MAX_PATH + 32];
     bool cut = false;
     size_t pos = str_append(detail, 0, rootfs, sizeof(detail), &cut);
-    if (!path_exists(rootfs))
+    if (!lc_file_exists(rootfs).value)
         str_append(detail, pos, " is not there", sizeof(detail), &cut);
     else if (!dir)
         str_append(detail, pos, " is not a directory", sizeof(detail), &cut);
@@ -864,7 +865,7 @@ static enum overlayfs_kind overlayfs_here(void) {
 static void check_agent_idmap(struct doctor *d) {
     char bases[MAX_PATH];
     bases_dir_path(bases);
-    const char *paths[2] = { path_is_directory(bases) ? bases : cfg_global.lightbox_dir, cfg_global.container_dir };
+    const char *paths[2] = { lc_file_is_directory(bases).value ? bases : cfg_global.lightbox_dir, cfg_global.container_dir };
     char text[2 * MAX_PATH + 96];
     bool cut = false;
     if (lc_kernel_geteuid() != 0) {
@@ -872,7 +873,7 @@ static void check_agent_idmap(struct doctor *d) {
                    "sudo lightbox doctor --profile agent");
         return;
     }
-    id_map one = { .inside = 0, .outside = AGENT_PROBE_ID, .count = 1 };
+    lc_id_range one = { .inside = 0, .outside = AGENT_PROBE_ID, .count = 1 };
     int ns = userns_fd_mapped(&one, &one);
     if (ns < 0) {
         size_t pos = str_append(text, 0, "a user namespace cannot be made: errno ", sizeof(text), &cut);
@@ -885,7 +886,7 @@ static void check_agent_idmap(struct doctor *d) {
     int rc = 0;
     for (size_t i = 0; i < 2 && !wrong; i++) {
         where = paths[i];
-        if (!path_is_directory(where)) {
+        if (!lc_file_is_directory(where).value) {
             wrong = "is not there";
             break;
         }
@@ -925,8 +926,8 @@ static void check_agent_idmap(struct doctor *d) {
 static void check_agent_cgroup_kill(struct doctor *d) {
     char path[MAX_PATH] = "";
     bool cut = false, known = true;
-    if (path_is_directory(cfg_global.cgroup_base)) {
-        if (!path_join(path, sizeof(path), cfg_global.cgroup_base, "cgroup.kill"))
+    if (lc_file_is_directory(cfg_global.cgroup_base).value) {
+        if (lc_path_join(path, sizeof(path), cfg_global.cgroup_base, "cgroup.kill").error)
             path[0] = '\0';
     } else {
         static char self[MAX_PATH];
@@ -941,7 +942,7 @@ static void check_agent_cgroup_kill(struct doctor *d) {
             str_append(path, pos, "/cgroup.kill", sizeof(path), &cut);
             if (cut)
                 path[0] = '\0';
-            known = !top || path_exists(path);
+            known = !top || lc_file_exists(path).value;
         }
     }
     if (!path[0] || !known) {
@@ -949,7 +950,7 @@ static void check_agent_cgroup_kill(struct doctor *d) {
                    "start a container, which makes cgroup_base, and run doctor again");
         return;
     }
-    doc_yes_no(d, "agent.cgroup_kill", path_exists(path), path,
+    doc_yes_no(d, "agent.cgroup_kill", lc_file_exists(path).value, path,
                "boot Linux 5.14 or later: without cgroup.kill a box's processes are ended a list at a time");
 }
 
@@ -1144,14 +1145,14 @@ void cmd_doctor(int argc, char **argv) {
                    "interfaces; or ip_forward = false in lightbox.conf");
     }
 
-    doc_file(d, "path.lightbox_dir", path_exists(cfg_global.lightbox_dir), cfg_global.lightbox_dir,
+    doc_file(d, "path.lightbox_dir", lc_file_exists(cfg_global.lightbox_dir).value, cfg_global.lightbox_dir,
              "lightbox setup makes it");
     check_rootfs(d);
-    doc_file(d, "path.container_dir", path_exists(cfg_global.container_dir), cfg_global.container_dir,
+    doc_file(d, "path.container_dir", lc_file_exists(cfg_global.container_dir).value, cfg_global.container_dir,
              "lightbox setup makes it");
-    doc_file(d, "path.cgroup_root", path_exists(cfg_global.cgroup_root), cfg_global.cgroup_root,
+    doc_file(d, "path.cgroup_root", lc_file_exists(cfg_global.cgroup_root).value, cfg_global.cgroup_root,
              "lightbox setup mounts cgroup2 at an empty directory there");
-    doc_file(d, "path.proc_ip_forward", path_exists("/proc/sys/net/ipv4/ip_forward"), "/proc/sys/net/ipv4/ip_forward",
+    doc_file(d, "path.proc_ip_forward", lc_file_exists("/proc/sys/net/ipv4/ip_forward").value, "/proc/sys/net/ipv4/ip_forward",
              "mount /proc: mount -t proc proc /proc");
 
     for (size_t i = 0; i < sizeof(bins) / sizeof(bins[0]); i++) {

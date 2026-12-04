@@ -40,9 +40,9 @@ void bases_dir_path(char out[MAX_PATH]) {
 static bool base_file_path(char out[MAX_PATH], const char *id, const char *file) {
     char dir[MAX_PATH], base[MAX_PATH];
     bases_dir_path(dir);
-    if (!path_join(base, sizeof(base), dir, id))
+    if (lc_path_join(base, sizeof(base), dir, id).error)
         return false;
-    return file ? path_join(out, MAX_PATH, base, file) : str_copy(out, base, MAX_PATH);
+    return file ? !lc_path_join(out, MAX_PATH, base, file).error : str_copy(out, base, MAX_PATH);
 }
 
 bool base_rootfs_path(char out[MAX_PATH], const char *id) {
@@ -102,7 +102,7 @@ void bases_clear_unfinished(void) {
     int count = list_entries(dir, base_unfinished_ok, names, MAX_LISTED, NULL);
     for (int i = 0; i < count; i++) {
         char path[MAX_PATH];
-        if (!path_join(path, sizeof(path), dir, names[i]))
+        if (lc_path_join(path, sizeof(path), dir, names[i]).error)
             continue;
         require_rm_rf(path);
         print_str(STDOUT, "Removed an unfinished base snapshot, which a command that was killed left: ");
@@ -152,11 +152,11 @@ int base_begin(const char *source, char id[BASE_ID_TEXT], char fresh[MAX_PATH]) 
     bases_clear_unfinished();
     str_append(name, str_append(name, str_append(name, 0, ".", sizeof(name), &cut), id, sizeof(name), &cut),
                ".new", sizeof(name), &cut);
-    if (cut || !path_join(fresh, MAX_PATH, dir, name)) {
+    if (cut || lc_path_join(fresh, MAX_PATH, dir, name).error) {
         print_str(STDERR, "Error: the path of a base snapshot is too long\n");
         return -1;
     }
-    if (path_exists(fresh))
+    if (lc_file_exists(fresh).value)
         require_rm_rf(fresh);
     if (lc_kernel_mkdirat(AT_FDCWD, fresh, MODE_PRIVATE_DIR) < 0) {
         print_str(STDERR, "Error: cannot make a base snapshot in ");
@@ -165,8 +165,10 @@ int base_begin(const char *source, char id[BASE_ID_TEXT], char fresh[MAX_PATH]) 
         return -1;
     }
     str_append(line, str_append(line, 0, source, sizeof(line), &cut), "\n", sizeof(line), &cut);
-    if (cut || !path_join(path, sizeof(path), fresh, "source") || write_file_volatile(path, line) != 0 ||
-        !path_join(path, sizeof(path), fresh, "taken") || write_file_volatile(path, taken) != 0) {
+    if (cut || lc_path_join(path, sizeof(path), fresh, "source").error ||
+        write_text(path, line, MODE_PRIVATE_FILE, WRITE_RECORD).error ||
+        lc_path_join(path, sizeof(path), fresh, "taken").error ||
+        write_text(path, taken, MODE_PRIVATE_FILE, WRITE_RECORD).error) {
         print_str(STDERR, "Error: cannot record the base snapshot\n");
         require_rm_rf(fresh);
         return -1;
@@ -177,7 +179,7 @@ int base_begin(const char *source, char id[BASE_ID_TEXT], char fresh[MAX_PATH]) 
 int base_commit(const char *id, const char *fresh) {
     char dir[MAX_PATH], final[MAX_PATH];
     bases_dir_path(dir);
-    if (!path_join(final, sizeof(final), dir, id) || lc_kernel_renameat2(AT_FDCWD, fresh, AT_FDCWD, final, 0) < 0) {
+    if (lc_path_join(final, sizeof(final), dir, id).error || lc_kernel_renameat2(AT_FDCWD, fresh, AT_FDCWD, final, 0) < 0) {
         print_str(STDERR, "Error: cannot put the base snapshot in place\n");
         require_rm_rf(fresh);
         return -1;
@@ -194,7 +196,8 @@ int base_take(const char *source, char id[BASE_ID_TEXT]) {
      * base, the snapshot would be that link. A reflink where the filesystem
      * has them, and a copy of every byte where it has not. */
     char contents[MAX_PATH + 4], rootfs[MAX_PATH];
-    if (!path_join(contents, sizeof(contents), source, ".") || !path_join(rootfs, sizeof(rootfs), fresh, "rootfs")) {
+    if (lc_path_join(contents, sizeof(contents), source, ".").error ||
+        lc_path_join(rootfs, sizeof(rootfs), fresh, "rootfs").error) {
         print_str(STDERR, "Error: the path of a base snapshot is too long\n");
         require_rm_rf(fresh);
         return -1;
@@ -204,7 +207,7 @@ int base_take(const char *source, char id[BASE_ID_TEXT]) {
     print_str(STDOUT, "...\n");
     const char *reflink[] = { "cp", "-a", "--reflink=auto", contents, rootfs, NULL };
     if (run_cmd_quiet(tool_path_cp(), reflink) != 0) {
-        if (path_exists(rootfs))
+        if (lc_file_exists(rootfs).value)
             require_rm_rf(rootfs);
         const char *plain[] = { "cp", "-a", contents, rootfs, NULL };
         if (run_cmd(tool_path_cp(), plain) != 0) {
@@ -218,7 +221,7 @@ int base_take(const char *source, char id[BASE_ID_TEXT]) {
 
 void base_discard(const char *id) {
     char path[MAX_PATH];
-    if (base_id_ok(id) && base_file_path(path, id, NULL) && path_exists(path))
+    if (base_id_ok(id) && base_file_path(path, id, NULL) && lc_file_exists(path).value)
         require_rm_rf(path);
 }
 
@@ -250,11 +253,12 @@ bool base_layer_read(const char *id, char digest[LC_SHA256_HEX + 1], uint64_t *s
         text[prefix + LC_SHA256_HEX] != ' ')
         return false;
     text[prefix + LC_SHA256_HEX] = '\0';
-    int64_t bytes;
-    if (!lc_sha256_hex_valid(text + prefix, LC_SHA256_HEX) || !parse_number(text + prefix + LC_SHA256_HEX + 1, 0, INT64_MAX, &bytes))
+    const char *size_text = text + prefix + LC_SHA256_HEX + 1;
+    lc_result bytes = lc_parse_int64(size_text, lc_string_length(size_text), 0, INT64_MAX);
+    if (!lc_sha256_hex_valid(text + prefix, LC_SHA256_HEX) || bytes.error)
         return false;
     lc_bytes_copy(digest, text + prefix, LC_SHA256_HEX + 1);
-    *size = (uint64_t)bytes;
+    *size = (uint64_t)bytes.value;
     return true;
 }
 
@@ -271,7 +275,7 @@ int base_layer_keep(const char *id, const char *digest, uint64_t size) {
     str_append(text, pos, "\n", sizeof(text), &cut);
     if (cut || !lc_sha256_hex_valid(digest, lc_string_length(digest)) || !base_id_ok(id) || !base_file_path(path, id, "layer"))
         return -1;
-    return write_file_atomic(path, text, MODE_PRIVATE_FILE);
+    return write_text(path, text, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error ? -1 : 0;
 }
 
 /*
@@ -282,7 +286,9 @@ int base_layer_keep(const char *id, const char *digest, uint64_t size) {
  */
 int base_image_keep(const char *fresh, const char *layers) {
     char path[MAX_PATH];
-    return path_join(path, sizeof(path), fresh, "image") ? write_file_volatile(path, layers) : -1;
+    if (lc_path_join(path, sizeof(path), fresh, "image").error)
+        return -1;
+    return write_text(path, layers, MODE_PRIVATE_FILE, WRITE_RECORD).error ? -1 : 0;
 }
 
 static bool base_image_read(const char *id, char layers[BASE_IMAGE_TEXT_MAX]) {
@@ -315,7 +321,7 @@ bool base_of_layers(const char *layers, char id[BASE_ID_TEXT]) {
         bool is = base_image_read(ids[i], kept) && streq(kept, layers);
         if (!is && one && base_layer_read(ids[i], digest, &size))
             is = lc_bytes_compare(digest, layers + prefix, LC_SHA256_HEX) == 0;
-        if (is && base_rootfs_path(rootfs, ids[i]) && path_is_directory(rootfs))
+        if (is && base_rootfs_path(rootfs, ids[i]) && lc_file_is_directory(rootfs).value)
             lc_bytes_copy(id, ids[i], BASE_ID_TEXT);
     }
     return id[0] != '\0';
@@ -333,7 +339,7 @@ int base_snapshot_for(const char *source, char id[BASE_ID_TEXT], bool *took) {
         if (!base_read(ids[i], from, &s, &n) || !streq(from, source))
             continue;
         /* what import unpacked is of an image, whatever its source line reads as */
-        if (base_file_path(record, ids[i], "image") && path_exists(record))
+        if (base_file_path(record, ids[i], "image") && lc_file_exists(record).value)
             continue;
         if (s > best_s || (s == best_s && n > best_n)) {
             best_s = s;
@@ -512,9 +518,10 @@ void cmd_base(int argc, char **argv) {
         if (argc != 2)
             die(argc < 2 ? "Usage: lightbox base add <dir>" : "Error: base add takes one directory");
         const char *source = argv[1];
-        if (!path_is_directory(source))
+        if (!lc_file_is_directory(source).value)
             die2("Error: base rootfs is not a directory: ", source);
-        if (dir_is_empty(source) != 0)
+        lc_result empty = lc_directory_is_empty(source);
+        if (empty.error || empty.value)
             die2("Error: base rootfs is empty or cannot be read: ", source);
         if (image_layout_at(source))
             die2("Error: this is an image and no root filesystem, and base import <dir> makes a base of one: ", source);
@@ -580,7 +587,7 @@ void cmd_base(int argc, char **argv) {
         int failed = 0;
         for (int i = 1; i < argc; i++) {
             char path[MAX_PATH], users[1024];
-            if (!base_file_path(path, argv[i], NULL) || !path_is_directory(path)) {
+            if (!base_file_path(path, argv[i], NULL) || !lc_file_is_directory(path).value) {
                 print_str(STDERR, "Error: there is no base snapshot ");
                 print_str(STDERR, argv[i]);
                 lc_print_char(STDERR, '\n');

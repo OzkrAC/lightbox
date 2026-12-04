@@ -262,7 +262,8 @@ t_exec_failures_are_125() {
     expect_status 125 exec web --bogus
     expect_status 125 exec web --timeout
     expect_status 125 exec web --timeout 0 /bin/true
-    expect_status 125 exec web --timeout 1ms /bin/true
+    expect_status 125 exec web --timeout 0ms /bin/true
+    expect_status 125 exec web --timeout 05s /bin/true
     expect_status 125 exec web --timeout 366d /bin/true
     expect_status 125 exec web --workdir relative /bin/true
     expect_status 125 exec 'not a name' /bin/true
@@ -613,12 +614,13 @@ privileged=1'; do
 # takes neither an address nor --link. With firewall = false lightbox makes
 # no rules, and so no container of outside. Anything else is refused and
 # makes nothing, and a .conf of another net cannot be used.
-# --ttl (ROADMAP 8.8): a duration, stored as it was given and shown by
-# inspect; none without it. What is not a duration is refused, and leaves no
-# container.
+# --ttl (ROADMAP 8.8): a duration, as lightc's lc_parse_duration_ms reads
+# one, stored as it was given and shown by inspect; none without it. What is
+# not a duration is refused, and leaves no container.
 t_ttl_option() {
     local msg value
-    lb create a --ttl 1.5h && lb create b || return 1
+    lb create a --ttl 1.5h && lb create b && lb create c --ttl 500ms || return 1
+    conf_has c 'ttl=500ms' || { echo "a ttl in milliseconds is not stored as given"; return 1; }
     conf_has a 'ttl=1.5h' && ! grep -q '^ttl=' "$C/b/.conf" || { echo "the ttl is not stored as given"; return 1; }
     lb inspect a | grep -qx 'ttl: 1.5h' && lb inspect b | grep -qx 'ttl: -' || { echo "inspect does not show it"; return 1; }
     command -v python3 >/dev/null 2>&1 && {
@@ -626,7 +628,7 @@ t_ttl_option() {
         lb inspect b --json | python3 -I -c 'import json, sys; assert json.load(sys.stdin)[0]["ttl"] is None' ||
             { echo "inspect --json does not say it"; return 1; }
     }
-    for value in 0 0s 1ms 366d 2x -1 '' '2 s'; do
+    for value in 0 0s 0ms 05m 1.5ms 366d 2x -1 '' '2 s'; do
         msg=$(lb create e --ttl "$value" 2>&1) && { echo "--ttl '$value' was taken"; return 1; }
         [ "$msg" = "Error: --ttl takes a duration above 0 and up to 365d, such as 30m or 8h: $value" ] ||
             { echo "--ttl '$value': $msg"; return 1; }

@@ -376,9 +376,9 @@ void cfg_global_load(char **envp, const char *given) {
      * file says. Beside a file in /etc it is only said to be left. A home so
      * long that the path does not fit has no file there. */
     char home_conf[MAX_PATH];
-    bool home_there = path_join(home_conf, MAX_PATH, home, CONFIG_HOME_FILE) && path_exists(home_conf);
+    bool home_there = !lc_path_join(home_conf, MAX_PATH, home, CONFIG_HOME_FILE).error && lc_file_exists(home_conf).value;
     const char *from_env = env_get(envp, "LIGHTBOX_CONFIG");
-    config_source source = config_source_of(given, from_env, path_exists(CONFIG_ETC_FILE), home_there);
+    config_source source = config_source_of(given, from_env, lc_file_exists(CONFIG_ETC_FILE).value, home_there);
     const char *path = source == CONFIG_GIVEN ? given : source == CONFIG_ENV ? from_env
                      : source == CONFIG_ETC ? CONFIG_ETC_FILE : NULL;
     if (source == CONFIG_HOME) {

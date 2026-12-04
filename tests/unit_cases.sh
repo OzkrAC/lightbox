@@ -159,15 +159,6 @@ os.execv(sys.argv[1], sys.argv[1:])' "$UNIT" run "$SH" -c 'kill -TERM $$; exit 0
     [ "$(result_of "$out")" = "$RUN_SIGNALED" ]
 }
 
-t_status_decoding() {
-    a=$(result_of "$("$UNIT" status 0)")       # exited 0
-    b=$(result_of "$("$UNIT" status 1792)")    # exited 7
-    c=$(result_of "$("$UNIT" status 9)")       # killed by signal 9
-    d=$(result_of "$("$UNIT" status 139)")     # killed by signal 11, core dumped
-    echo "0 -> $a, 7<<8 -> $b, 9 -> $c, 139 -> $d"
-    [ "$a" = 0 ] && [ "$b" = 7 ] && [ "$c" = 137 ] && [ "$d" = 139 ]
-}
-
 # ─── do_mount ───────────────────────────────────────────────────────────────
 
 # Run a script as root of a user namespace with a mount namespace of its own.
@@ -1641,7 +1632,8 @@ t_command_options_are_checked() {
 
 t_seconds() {
     bad=0
-    for pair in 0:0 7:7 30:30 86400:86400 86401:-1 -1:-1 5s:-1 s5:-1 1.5:-1 ' 5':-1 99999999999999999999:-1; do
+    for pair in 0:0 7:7 30:30 86400:86400 86401:-1 -1:-1 -0:-1 07:-1 00:-1 5s:-1 s5:-1 1.5:-1 ' 5':-1 \
+                99999999999999999999:-1; do
         got=$(result_of "$("$UNIT" seconds "${pair%:*}")")
         [ "$got" = "${pair##*:}" ] || { echo "'${pair%:*}' -> $got, expected ${pair##*:}"; bad=1; }
     done
@@ -1650,14 +1642,18 @@ t_seconds() {
     return $bad
 }
 
-# exec's --timeout (ROADMAP 8.7): a duration in milliseconds, or refused.
+# exec's --timeout (ROADMAP 8.7) and --ttl: a duration in milliseconds, as
+# lightc's lc_parse_duration_ms reads one, or refused.
 t_duration() {
     bad=0
     for pair in 2s:2000 90:90000 1.5m:90000 0.5:500 0.001:1 0.25s:250 1h:3600000 1d:86400000 \
+                1ms:1 500ms:500 1000ms:1000 \
                 365d:31536000000 31536000:31536000000 31536000s:31536000000 525600m:31536000000 \
-                366d:refused 365.001d:refused 31536001:refused 8760.001h:refused \
-                0:refused 0s:refused 0.000:refused .5:refused 1.:refused 1.2345s:refused \
-                -1:refused +1:refused '1 s:refused' 1ms:refused 2x:refused s:refused 1ss:refused \
+                31536000000ms:31536000000 \
+                366d:refused 365.001d:refused 31536001:refused 8760.001h:refused 31536000001ms:refused \
+                0:refused 0s:refused 0ms:refused 0.000:refused .5:refused 1.:refused 1.2345s:refused \
+                1.5ms:refused 05s:refused 00.5:refused 1m30s:refused 1M:refused \
+                -1:refused +1:refused '1 s:refused' 2x:refused s:refused 1ss:refused \
                 1s2:refused 99999999999999999999:refused 1e3:refused; do
         got=$("$UNIT" duration "${pair%:*}")
         [ "$got" = "${pair##*:}" ] || { echo "'${pair%:*}' -> $got, expected ${pair##*:}"; bad=1; }
@@ -1825,7 +1821,8 @@ t_start_has_one_way_out() {
 
 # ─── Text and numbers ───────────────────────────────────────────────────────
 
-# The three helpers that put text into a buffer never put part of it there.
+# str_copy, str_append and lightc's lc_path_join, which lightbox joins paths
+# with, never put part of a text into a buffer.
 t_text_is_whole_or_refused() {
     bad=0
     expect() { # expected output, then the harness's arguments
@@ -1850,6 +1847,12 @@ t_text_is_whole_or_refused() {
     expect 'cut '         join 4 /a b
     expect 'cut '         join 3 /a b
     expect 'whole /b'     join 3 / b
+    # nothing that leads out of the first, and no empty part
+    expect 'cut '         join 16 /a ../b
+    expect 'cut '         join 16 /a b/../../c
+    expect 'cut '         join 16 /a ''
+    expect 'cut '         join 16 '' b
+    expect 'whole /a/b..' join 16 /a b..
     return $bad
 }
 
@@ -1864,7 +1867,10 @@ t_numbers_are_strict() {
     expect 11 0 10 refused
     expect -1 0 10 refused
     expect -5 -10 10 -5
-    expect 007 0 10 7
+    # no zero in front, which some programs read as octal
+    expect 007 0 10 refused
+    expect 00 0 10 refused
+    expect -01 -10 10 refused
     # nothing but a sign and digits
     for text in '' '-' '+5' ' 5' '5 ' 5s s5 1.5 0x10 1e3 '5
 ' -0 --5; do
@@ -2786,18 +2792,20 @@ config_net_keys() {
 t_config_net_keys() { in_config_dir config_net_keys; }
 
 # ttl= (ROADMAP 8.8) is a duration as exec --timeout takes one, kept as it was
-# written, and once at most; without it, none.
+# written, and once at most; without it, none. One that 0.11 wrote with zeros
+# in front of its number is still read, as the same duration.
 config_ttl_key() {
     head='version=1\nmem=64M\npids=32\ncpu=1\noom_score=0\n'
     # shellcheck disable=SC2059     # the head is a format of its own
     conf() { printf "$head$1" > "$D/web/.conf"; got=$(config); printf '%s\n' "$got"; }
     conf ''
     printf '%s\n' "$got" | grep -qx 'ttl -' || return 1
-    for pair in '2s:2000' '30m:1800000' '1.5h:5400000' '90:90000' '365d:31536000000'; do
+    for pair in '2s:2000' '30m:1800000' '1.5h:5400000' '90:90000' '365d:31536000000' '1ms:1' '500ms:500' \
+                '05m:300000' '007:7000' '00.5:500' '0365d:31536000000'; do
         conf "ttl=${pair%%:*}\\n"
         printf '%s\n' "$got" | grep -qx "ttl ${pair%%:*} ${pair##*:}" || { echo "ttl=${pair%%:*}"; return 1; }
     done
-    for wrong in '' 0 0s 1ms 366d -1 2x '2 s' .5; do
+    for wrong in '' 0 0s 00 00s 0ms 0366d 366d -1 2x '2 s' .5 1.5ms 1m30s; do
         conf "ttl=$wrong\\n"
         [ "$got" = "refused: $D/web/.conf: line 6: ttl is not a duration from 1 ms to 365 days, such as 30m or 8h" ] ||
             { echo "ttl=$wrong"; return 1; }
@@ -3159,7 +3167,7 @@ link=db' ] || { echo "the file is not what was put in"; bad=1; }
     case $got in 'refused: '*) ;; *) echo "written with a carriage return: $got"; bad=1 ;; esac
     # values that are one line and still not what a reader takes, or takes as they are
     for value in mem=lots mem=0100M mem= pids=0 pids= cpu=1024 cpu= 'link=a b' link= swap=lots swap=00 \
-                 io=8:0 'io=8:0 rbps=01' 'io=8:0 xbps=1' ttl=0 ttl=2x ttl=1ms \
+                 io=8:0 'io=8:0 rbps=01' 'io=8:0 xbps=1' ttl=0 ttl=2x ttl=0ms ttl=1.5ms \
                  src=/srv/ src=/srv/../etc src=srv src=/proc/1; do
         case $value in src=*) got=$(written "$value" dst=/data) ;; *) got=$(written "$value") ;; esac
         case $got in 'refused: '*) ;; *) echo "written with $value: $got"; bad=1 ;; esac
@@ -3418,7 +3426,6 @@ check 'capturing a missing program gives an empty string'        t_capture_of_mi
 
 check 'tools run with a fixed PATH and nothing else'             t_environment
 check 'a signal the caller blocks is not blocked in the tool'    t_signal_mask_cleared
-check 'wait statuses decode as a shell reports them'             t_status_decoding
 
 check 'a mount gets the flags and the data it was given'         t_mount_with_flags_and_data
 check 'changing a mount keeps the restrictions it has'           t_mount_change_keeps_restrictions
@@ -3493,7 +3500,7 @@ check 'a command gets every argument, its directory, and what follows --' t_comm
 check 'exec'"'"'s options are checked, and a missing value names its option' t_command_options_are_checked
 
 check 'a number of seconds is digits within the limit'           t_seconds
-check "a duration is exec's --timeout, from 1 ms to 365 days, in s, m, h or d" t_duration
+check "a duration is exec's --timeout, from 1 ms to 365 days, in ms, s, m, h or d" t_duration
 check "a .runner names a run by its PID and start time, and nothing else does" t_runner_record
 check "the audit log's strings are ASCII, and give back the bytes they were, UTF-8 or not" t_audit_json
 check "the audit log's time is UTC, to the millisecond, from 1970 to 9999" t_audit_time

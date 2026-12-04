@@ -2,6 +2,7 @@
 #include "lightbox_seccomp.h"
 
 #include <lightc/memory.h>
+#include <lightc/sort.h>
 
 /*
  * tar, as the layers of an image have it: a writer (ROADMAP I.2) and, after
@@ -171,20 +172,13 @@ static int emit_padding(struct out *o, uint64_t size) {
     return over ? emit(o, zeros, TAR_BLOCK - over) : 0;
 }
 
-static int text_compare(const char *a, const char *b) {
-    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
-    while (*x && *x == *y) {
-        x++;
-        y++;
-    }
-    return (int)*x - (int)*y;
+/* lightc's comparisons, of C strings: by their bytes, a shorter one first */
+static int32_t text_compare(const char *a, const char *b) {
+    return lc_string_compare(a, lc_string_length(a), b, lc_string_length(b));
 }
 
 static bool starts_with(const char *text, const char *prefix) {
-    while (*prefix)
-        if (*text++ != *prefix++)
-            return false;
-    return true;
+    return lc_string_starts_with(text, lc_string_length(text), prefix, lc_string_length(prefix));
 }
 
 /* ─── Headers ───────────────────────────────────────────────────────────── */
@@ -576,21 +570,12 @@ static int write_entry(struct out *o, int32_t dirfd, const char *name) {
     return write_entry_as(o, dirfd, name, name);
 }
 
-/* the heap of a heapsort: names by their bytes */
-static void sift(uint32_t *order, size_t root, size_t end, const char *names) {
-    for (;;) {
-        size_t child = 2 * root + 1;
-        if (child >= end)
-            return;
-        if (child + 1 < end && text_compare(names + order[child], names + order[child + 1]) < 0)
-            child++;
-        if (text_compare(names + order[root], names + order[child]) >= 0)
-            return;
-        uint32_t held = order[root];
-        order[root] = order[child];
-        order[child] = held;
-        root = child;
-    }
+/* names by their bytes, for lc_sort: the offsets of two names in context.
+ * The names of one directory are never the same, so the order is the same
+ * whatever order lc_sort, which is not stable, met them in. */
+static int32_t name_order(const void *a, const void *b, void *context) {
+    const char *names = context;
+    return text_compare(names + *(const uint32_t *)a, names + *(const uint32_t *)b);
 }
 
 /* What is in a directory, whose name, with its slash, is in path: its
@@ -620,14 +605,7 @@ static int write_dir(struct out *o, int32_t dirfd) {
             sorted[i] = (uint32_t)at;
             at += lc_string_length(text + at) + 1;
         }
-        for (size_t i = count / 2; i-- > 0; )
-            sift(sorted, i, count, text);
-        for (size_t end = count; end-- > 1; ) {
-            uint32_t held = sorted[0];
-            sorted[0] = sorted[end];
-            sorted[end] = held;
-            sift(sorted, 0, end, text);
-        }
+        lc_sort(sorted, count, sizeof(uint32_t), name_order, (void *)(uintptr_t)text);
         for (size_t i = 0; i < count && rc == 0; i++) {
             rc = write_entry(o, dirfd, text + sorted[i]);
             /* the directory's own name again, for the next entry or a failure's */
@@ -2006,7 +1984,7 @@ static _Noreturn void unpack_and_end(tar_reader *r, int32_t dirfd, int32_t say) 
 
 int tar_read_tree(tar_reader *r, int32_t dirfd) {
     static struct outcome out;
-    int32_t pipe[2], status = 0;
+    int32_t pipe[2];
     r->entries = r->devices = r->attributes_left = r->bytes = 0;
     r->failure = NULL;
     r->failed_at[0] = '\0';
@@ -2025,24 +2003,17 @@ int tar_read_tree(tar_reader *r, int32_t dirfd) {
     lc_kernel_close_file(pipe[1]);
     lc_sysret got = pid < 0 ? -1 : lc_kernel_read_all(pipe[0], &out, sizeof(out));
     lc_kernel_close_file(pipe[0]);
-    while (pid > 0) {
-        lc_sysret waited = lc_kernel_wait_for_child((int32_t)pid, &status, 0);
-        if (waited == pid)
-            break;
-        if (waited != -LC_ERR_INTR) {
-            status = -1;
-            break;
-        }
-    }
+    lc_wait_status status;
+    bool waited = pid > 0 && wait_child((int32_t)pid, &status) == 0;
 
     /* ended by its filter: a call the reader does not make */
-    if (pid > 0 && status != -1 && (status & 0x7f) == LC_SIGSYS) {
+    if (waited && status.state == LC_CHILD_KILLED && status.signal == LC_SIGSYS) {
         r->failure = read_failures[READ_CALL];
         return -1;
     }
     /* what came back is not taken on trust */
-    if (got != (lc_sysret)sizeof(out) || status != 0 || out.failure >= READ_FAILURES ||
-        out.at_len >= TAR_PATH_MAX) {
+    if (got != (lc_sysret)sizeof(out) || !waited || lc_wait_status_exit_code(&status) != 0 ||
+        out.failure >= READ_FAILURES || out.at_len >= TAR_PATH_MAX) {
         r->failure = read_failures[READ_PROCESS];
         return -1;
     }
