@@ -2259,9 +2259,23 @@ static void close_all_but(const int32_t *keep, size_t count) {
 }
 
 /*
+ * Every signal's action back to its default, but SIGKILL's and SIGSTOP's,
+ * which none can change. An ignored signal is the one action that outlives
+ * execve, and whoever ran lightbox may have ignored some: nohup ignores
+ * SIGHUP, and a CI runner may ignore SIGPIPE, under which `yes | head` does
+ * not end. A box's programs start as they would on a host of their own.
+ */
+static void signals_to_default(void) {
+    for (int32_t sig = 1; sig <= 64; sig++)
+        if (sig != LC_SIGKILL && sig != LC_SIGSTOP)
+            (void)lc_kernel_reset_signal(sig);
+}
+
+/*
  * The first thing init does.
  *
- * Its signals are blocked from here on and read from a signalfd later. The
+ * Its signals are blocked from here on and read from a signalfd later, each
+ * with its default action, whatever the command that started it ignored. The
  * kernel drops a signal sent to a namespace's init that init neither blocks
  * nor handles, and one that arrives while the container is being built, or
  * while its hook runs, has to be acted on. SIGPIPE is blocked so that writing
@@ -2281,6 +2295,7 @@ static void init_begin(const struct child_args *ca) {
     uint64_t blocked = supervisor_signal_mask() | sigmask_from_signal(LC_SIGPIPE);
     if (lc_kernel_set_signal_mask(LC_SIG_SETMASK, &blocked, NULL) < 0)
         die("Error: failed to block init's signals");
+    signals_to_default();
 
     /* Init holds descriptors of files on the host: its log, and the record
      * of how it ends. They are init's alone, and a process in the container
@@ -3583,12 +3598,13 @@ static void prepare_streams(struct exec_streams *st, const char *ptmx, int uid, 
 }
 
 /*
- * In the command's process, before anything else: no signal held back, a
- * session of its own, the terminal if it gets one as its controlling
+ * In the command's process, before anything else: no signal held back or
+ * ignored, a session of its own, the terminal if it gets one as its controlling
  * terminal, its three streams, and nothing else that was open in whoever ran
  * lightbox.
  */
 static void take_streams(const struct exec_streams *st) {
+    signals_to_default();
     uint64_t no_signals = 0;
     lc_kernel_set_signal_mask(LC_SIG_SETMASK, &no_signals, NULL);
 

@@ -3162,6 +3162,31 @@ printed by the service" ] || { echo "logs -f showed:"; cat "$OUT/logged.followed
 # (ROADMAP M.3): console.log and console.log.1 together, each under half of
 # it, looked at while it writes and after; logs shows the newest lines, and
 # the file of the monitor's that console.log.1 is made from is gone.
+# A box's programs start with no signal ignored that lightbox's caller
+# ignored: an ignored signal outlives execve, and under a caller that ignores
+# SIGPIPE, as a CI runner may, `yes | head` in a box never ended, with a yes
+# that writes on to a pipe no one reads. SIGHUP and SIGPIPE, ignored by the
+# shell that starts the box and the one that runs exec, are seen as ignored
+# by neither the hook nor what exec runs.
+t_signals_start_default() {
+    local hook_ign exec_ign ign ended
+    box sigs || return 1
+    hook sigs <<'EOF'
+grep SigIgn /proc/self/status > /run/hook.sigign
+EOF
+    ( trap '' HUP PIPE; start sigs ) || return 1
+    hook_ign=$(sh_in sigs 'cat /run/hook.sigign') || return 1
+    exec_ign=$( trap '' HUP PIPE; lb exec sigs grep SigIgn /proc/self/status </dev/null ) || return 1
+    echo "the hook's $hook_ign; exec's $exec_ign"
+    for ign in "$hook_ign" "$exec_ign"; do
+        ign=${ign##*[[:space:]]}
+        [ -n "$ign" ] && [ $(( 0x$ign & 0x1001 )) -eq 0 ] ||
+            { echo "SIGHUP or SIGPIPE was ignored in the box"; return 1; }
+    done
+    ended=$( trap '' PIPE; sh_in sigs 'timeout 20 sh -c "yes | head -c 100000 > /dev/null; echo ended"' )
+    [ "$ended" = ended ] || { echo "yes | head did not end in the box: $ended"; return 1; }
+}
+
 t_log_is_capped() {
     local most=0 shown=0 now i began
     box capped --log-size 1M || return 1
@@ -5677,6 +5702,7 @@ if [ "$MODE" = inside ]; then
     check 'SIGINT to the starter'"'"'s process group spares the container'    t_sigint_spares_the_container
     check 'the container'"'"'s output is in its log, which logs shows and follows' t_logs
     check 'init keeps nothing that was open in the command'               t_init_keeps_nothing_of_the_command
+    check "a box's programs start with no signal ignored that lightbox's caller ignored" t_signals_start_default
     check 'a service that writes 1 GB leaves at most its log_size on disk, and logs shows its last lines' t_log_is_capped
     check 'no process of a box has its log open but init'                 t_box_holds_no_log
     check 'with its monitor killed, a box goes on writing its log, and init says so in it' t_log_goes_on_without_the_monitor
