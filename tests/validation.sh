@@ -862,13 +862,42 @@ that ask for it IPv6, and setup makes the bridge the gateway of subnet6' --ipv6 
     [ ! -e "$C/e" ] || { echo "a refused box is there"; return 1; }
     cp "$W/conf.good" "$CONF"
     printf 'ipv6 = true\nsubnet6 = fd3a:91c2:7e05::/64\n' >> "$CONF"
-    expect_refused 'Error: --ipv6 cannot be given here: firewall_backend = iptables in lightbox.conf, and lightbox has no ip6tables rules yet;
-firewall_backend = nftables has the rules for IPv6' --ipv6 || return 1
-    # doctor: the settings, subnet6, and why a box cannot have IPv6 here
-    shown=$(lb doctor 2>/dev/null | grep '^ipv6\|^subnet6\|^network6' | paste -sd'|' -)
+    # doctor: the settings and subnet6
+    shown=$(lb doctor 2>/dev/null | grep '^ipv6:\|^subnet6:\|^network6:' | paste -sd'|' -)
     echo "doctor: $shown"
-    [ "$shown" = 'ipv6: true|subnet6: fd3a:91c2:7e05::/64|network6: fd3a:91c2:7e05::/64|ipv6_ready: no (firewall_backend = iptables has no rules for IPv6 yet)' ] ||
-        return 1
+    [ "$shown" = 'ipv6: true|subnet6: fd3a:91c2:7e05::/64|network6: fd3a:91c2:7e05::/64' ] || return 1
+    # under iptables, in a network namespace of the suite's own with IPv6
+    # forwarding on and, where the namespace has a switch of its own for it,
+    # bridged IPv6 not through ip6tables: a box of --ipv6 is refused, with
+    # or without links, as only ip6tables would keep a box with links from
+    # it, and doctor says why
+    if unshare -r --net true 2>/dev/null; then
+        in_ns() {
+            HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --net sh -c '
+                echo 1 > /proc/sys/net/ipv6/conf/all/forwarding || exit 1
+                f=/proc/sys/net/bridge/bridge-nf-call-ip6tables
+                [ ! -e $f ] || echo 0 2>/dev/null > $f
+                exec "$@"' _ "$LB" "$@"
+        }
+        shown=$(in_ns doctor 2>/dev/null | grep '^ipv6_ready:\|^bridge_filtering6:' | paste -sd'|' -)
+        echo "doctor, in a namespace: $shown"
+        msg=$(in_ns create e --ipv6 2>&1)
+        case $shown in
+        'bridge_filtering6: no (a box of --ipv6 or with --link will not start; it needs br_netfilter'"'"'s bridge-nf-call-ip6tables)|ipv6_ready: no (firewall_backend = iptables, and what the bridge switches over IPv6 does not pass through ip6tables)')
+            [ "$(printf '%s\n' "$msg" | head -n 1)" = 'Error: --ipv6 cannot be given here: firewall_backend = iptables in lightbox.conf, and on this host what the bridge' ] &&
+                printf '%s\n' "$msg" | grep -qx '  modprobe br_netfilter && sysctl -w net.bridge.bridge-nf-call-ip6tables=1' ||
+                { echo "with bridged IPv6 not through ip6tables: $msg"; return 1; } ;;
+        *'ipv6_ready: no (firewall_backend = iptables, and ip6tables is not installed)')
+            [ "$msg" = 'Error: --ipv6 cannot be given here: firewall_backend = iptables in lightbox.conf, and ip6tables, which makes the rules
+of IPv6 there, is not installed: it comes with iptables on most systems' ] || { echo "without ip6tables: $msg"; return 1; } ;;
+        'bridge_filtering6: yes|ipv6_ready: yes (a box created with --ipv6 has an address of subnet6)')
+            echo "bridged IPv6 passes through ip6tables here, and a namespace cannot turn it off: the refusal is not tried"
+            lb rm e >/dev/null 2>&1 ;;
+        *)
+            return 1 ;;
+        esac
+        [ ! -e "$C/e" ] || { echo "a refused box is there"; return 1; }
+    fi
     shown=$(HOME="$W/home" LIGHTBOX_CONFIG=/dev/null "$LB" doctor 2>/dev/null | grep '^ipv6\|^subnet6\|^network6' | paste -sd'|' -)
     [ "$shown" = 'ipv6: false (no box has IPv6)|subnet6: none' ] || { echo "doctor with ipv6 = false: $shown"; return 1; }
     printf 'ipv6 = true\nsubnet6 = fd3a:91c2:7e05::1/64\n' > "$W/bad6.conf"
@@ -901,6 +930,10 @@ firewall_backend = nftables has the rules for IPv6' --ipv6 || return 1
     echo 'ipv6=2' >> "$C/f/.conf"
     msg=$(lb inspect f 2>&1) && { echo "a .conf of ipv6=2 was used"; return 1; }
     case $msg in *'ipv6 is not 0 or 1'*) ;; *) echo "$msg"; return 1 ;; esac
+    # a .conf that create would not write: IPv6 for a box of --net none
+    lb create g --net none >/dev/null && echo 'ipv6=1' >> "$C/g/.conf" || return 1
+    msg=$(lb inspect g 2>&1) && { echo "a .conf of ipv6=1 and net=none was used"; return 1; }
+    case $msg in *'has ipv6=1 with a net of none or proxy, which have no IPv6'*) ;; *) echo "$msg"; return 1 ;; esac
     cp "$W/conf.good" "$CONF"
 }
 

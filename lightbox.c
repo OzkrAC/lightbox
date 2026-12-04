@@ -6116,6 +6116,21 @@ static void start_one(const char *name, int hook_wait) {
             "or set firewall_backend = nftables in lightbox.conf, which needs no br_netfilter\n");
         lc_kernel_exit(failure_status);
     }
+    /* and with ipv6 = true, IPv6 through ip6tables: its port reaches the
+     * boxes of --ipv6 too, those without links among them (ROADMAP N.3) */
+    if (linked && !nftables && ipv6_unmakeable() == NULL && !bridge_ipv6_traffic_is_filtered()) {
+        print_str(STDERR, "Error: container '");
+        print_str(STDERR, name);
+        print_str(STDERR,
+            "' has links, and ipv6 = true in lightbox.conf, and on this host\n"
+            "bridged IPv6 does not pass through ip6tables. A linked container shares the\n"
+            "bridge with the others, the boxes of --ipv6 among them, and only the firewall\n"
+            "keeps it to its links. Let the firewall see that traffic, then start the\n"
+            "container again:\n"
+            "  modprobe br_netfilter && sysctl -w net.bridge.bridge-nf-call-ip6tables=1\n"
+            "or set firewall_backend = nftables in lightbox.conf, which needs no br_netfilter\n");
+        lc_kernel_exit(failure_status);
+    }
 
     int32_t signal_fd = hold_signals();
     if (signal_fd < 0)

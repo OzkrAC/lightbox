@@ -574,6 +574,8 @@ void require_mount(const char *source, const char *target,
                    const char *fstype, uint64_t flags, const char *data);
 const char *tool_path_iptables(void);
 const char *tool_path_iptables_restore(void);
+const char *tool_path_ip6tables(void);
+const char *tool_path_ip6tables_restore(void);
 const char *tool_path_nft(void);
 const char *tool_path_cp(void);
 const char *tool_path_rm(void);
@@ -1311,6 +1313,8 @@ void rtnl_close(rtnl *nl);
  * False when it does not fit. */
 [[nodiscard]] bool firewall_links_text(const char *name, const container_config *config, char *out, size_t outsz);
 [[nodiscard]] bool firewall_setup_text(const container_network *net, char *out, size_t outsz);
+/* The same for ip6tables, with ipv6 = true (ROADMAP N.3). */
+[[nodiscard]] bool firewall_setup_text6(const container_network *net, char *out, size_t outsz);
 /* A container's link rules put in, with one process: 0, or -1 once said. */
 int firewall_add_links(const char *name, const container_config *config);
 /* What firewall_add_links put in, taken out: 0 when nothing of it is left. */
@@ -1321,6 +1325,9 @@ int firewall_remove_links(const char *name);
  * out. False when it does not fit, or for another --net. */
 [[nodiscard]] bool firewall_egress_text(const char *name, const char *ip, const char *gw,
                                         const container_config *config, char *out, size_t outsz);
+/* The same for ip6tables, of a box of --net outside at ip6 (ROADMAP N.3). */
+[[nodiscard]] bool firewall_egress_text6(const char *name, const char *ip6, const container_config *config,
+                                         char *out, size_t outsz);
 [[nodiscard]] bool nft_egress_record(const char *name, const char *ip, const char *gw,
                                      const container_config *config, char *out, size_t outsz);
 [[nodiscard]] bool nft_egress_text(const char *record, bool removal, bool with6, char *out, size_t outsz);
@@ -1329,6 +1336,10 @@ bool net_has_rules(int mode);
 /* NULL where a box of --ipv6 can have IPv6 on this host, or why not
  * (ROADMAP N.3). */
 const char *ipv6_unusable(void);
+/* Why the bridge's IPv6 and its rules cannot be made here, or NULL: the
+ * first of ipv6_unusable's reasons, without those that change while the
+ * host runs (ROADMAP N.3). */
+const char *ipv6_unmakeable(void);
 /* The IPv6 address of the box at the IPv4 address ip, where this host has
  * subnet6; false where it has none, or ip is no address of its network. */
 bool box_ipv6_text(const char *ip, char out[IPV6_TEXT_MAX]);
@@ -1346,6 +1357,8 @@ int firewall_remove_egress(const char *name);
 int firewall_add_rules(const char *name, const char *ip, const container_config *config);
 /* does iptables see what the bridge switches between containers? */
 bool bridge_traffic_is_filtered(void);
+/* does ip6tables, over IPv6 (ROADMAP N.3)? */
+bool bridge_ipv6_traffic_is_filtered(void);
 
 /*
  * The host's side of lightbox's network, which lives in the kernel only and

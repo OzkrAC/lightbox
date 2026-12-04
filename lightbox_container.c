@@ -1040,6 +1040,10 @@ const char *container_config_parse(char *text, const char *path, container_confi
     } else {
         config->uid_start = config->gid_start = 0;
     }
+    /* as create refuses it: a box of --net proxy is held by rules of IPv4
+     * alone, and IPv6 would take it past them (ROADMAP N.3) */
+    if (config->ipv6 && (config->net == NET_NONE || config->net == NET_PROXY))
+        return config_problem(path, 0, "has ipv6=1 with a net of none or proxy, which have no IPv6", NULL);
 
     const char *unusable = container_config_fill_defaults(config);
     if (unusable)

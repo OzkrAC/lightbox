@@ -888,9 +888,10 @@ static void check_ipv6(struct doctor *d, container_network *net) {
     char forwarding[8];
     bool on = read_file("/proc/sys/net/ipv6/conf/all/forwarding", forwarding, sizeof(forwarding)) > 0 &&
               forwarding[0] == '1';
-    if (cfg_global.firewall && cfg_global.firewall_backend == FIREWALL_IPTABLES)
-        doc_check(d, "ipv6_ready", false, "no (firewall_backend = iptables has no rules for IPv6 yet)",
-                  "firewall_backend = nftables, or ipv6 = false, in lightbox.conf");
+    bool iptables = cfg_global.firewall && cfg_global.firewall_backend == FIREWALL_IPTABLES;
+    if (iptables && (!path_executable(tool_path_ip6tables()) || !path_executable(tool_path_ip6tables_restore())))
+        doc_check(d, "ipv6_ready", false, "no (firewall_backend = iptables, and ip6tables is not installed)",
+                  "install iptables, which has ip6tables; or firewall_backend = nftables, or ipv6 = false, in lightbox.conf");
     else if (!lc_file_exists("/proc/sys/net/ipv6/conf").value)
         doc_check(d, "ipv6_ready", false, "no (this kernel has no IPv6: built without it, or booted with ipv6.disable=1)",
                   "boot a kernel with IPv6, or set ipv6 = false in lightbox.conf");
@@ -899,6 +900,11 @@ static void check_ipv6(struct doctor *d, container_network *net) {
                   "sysctl -w net.ipv6.conf.all.forwarding=1, with rules of this host's against forwarding between "
                   "its other interfaces, and accept_ra = 2 on the interface whose IPv6 route comes from router "
                   "advertisements; or ipv6 = false in lightbox.conf");
+    else if (iptables && !bridge_ipv6_traffic_is_filtered())
+        doc_check(d, "ipv6_ready", false, "no (firewall_backend = iptables, and what the bridge switches over IPv6 "
+                                          "does not pass through ip6tables)",
+                  "modprobe br_netfilter && sysctl -w net.bridge.bridge-nf-call-ip6tables=1; or firewall_backend = "
+                  "nftables in lightbox.conf, which filters at the bridge itself");
     else
         doc_check(d, "ipv6_ready", true, "yes (a box created with --ipv6 has an address of subnet6)", NULL);
 }
@@ -1198,13 +1204,16 @@ void cmd_doctor(int argc, char **argv) {
         const char *(*resolve)(void);
         bool nftables;      /* the firewall tools of one backend: the other's are not looked for */
         bool iptables;
+        bool ipv6;          /* looked for only with ipv6 = true */
         const char *fix;
     } bins[] = {
-        { "bin.iptables", tool_path_iptables, false, true, "install iptables" },
-        { "bin.iptables-restore", tool_path_iptables_restore, false, true, "install iptables" },
-        { "bin.nft", tool_path_nft, true, false, "install nftables" },
-        { "bin.cp", tool_path_cp, true, true, "install coreutils" },
-        { "bin.rm", tool_path_rm, true, true, "install coreutils" },
+        { "bin.iptables", tool_path_iptables, false, true, false, "install iptables" },
+        { "bin.iptables-restore", tool_path_iptables_restore, false, true, false, "install iptables" },
+        { "bin.ip6tables", tool_path_ip6tables, false, true, true, "install iptables, which has ip6tables" },
+        { "bin.ip6tables-restore", tool_path_ip6tables_restore, false, true, true, "install iptables, which has ip6tables" },
+        { "bin.nft", tool_path_nft, true, false, false, "install nftables" },
+        { "bin.cp", tool_path_cp, true, true, false, "install coreutils" },
+        { "bin.rm", tool_path_rm, true, true, false, "install coreutils" },
     };
     bool nftables = cfg_global.firewall_backend == FIREWALL_NFTABLES;
 
@@ -1242,6 +1251,12 @@ void cmd_doctor(int argc, char **argv) {
     else
         doc_setting(d, "bridge_filtering", bridge_traffic_is_filtered()
                     ? "yes" : "no (a container with --link will not start; it needs br_netfilter)", NULL);
+    /* and of IPv6, which every box of --ipv6 needs, and with ipv6 = true one
+     * with --link (ROADMAP N.3) */
+    if (!nftables && cfg_global.ipv6)
+        doc_setting(d, "bridge_filtering6", bridge_ipv6_traffic_is_filtered()
+                    ? "yes" : "no (a box of --ipv6 or with --link will not start; it needs br_netfilter's "
+                              "bridge-nf-call-ip6tables)", NULL);
     if (nftables && cfg_global.firewall) {
         /* told, not counted: it is the host's to change */
         static char drops[1024];
@@ -1340,7 +1355,7 @@ void cmd_doctor(int argc, char **argv) {
              "mount /proc: mount -t proc proc /proc");
 
     for (size_t i = 0; i < sizeof(bins) / sizeof(bins[0]); i++) {
-        if (nftables ? !bins[i].nftables : !bins[i].iptables)
+        if ((nftables ? !bins[i].nftables : !bins[i].iptables) || (bins[i].ipv6 && !cfg_global.ipv6))
             continue;
         const char *path = bins[i].resolve();
         doc_file(d, bins[i].key, path_executable(path), path, bins[i].fix);

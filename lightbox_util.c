@@ -188,6 +188,36 @@ const char *tool_path_iptables(void) {
     return pick_tool_path(candidates, sizeof(candidates) / sizeof(candidates[0]));
 }
 
+/* ip6tables, for the rules of IPv6 under firewall_backend = iptables
+ * (ROADMAP N.3): from the same package as iptables, in the same places */
+const char *tool_path_ip6tables_restore(void) {
+    static const char *const candidates[] = {
+        "/usr/sbin/ip6tables-restore",
+        "/sbin/ip6tables-restore",
+        "/usr/bin/ip6tables-restore",
+        "/bin/ip6tables-restore",
+        "/usr/sbin/ip6tables-nft-restore",
+        "/sbin/ip6tables-nft-restore",
+        "/usr/bin/ip6tables-nft-restore",
+        "/bin/ip6tables-nft-restore",
+    };
+    return pick_tool_path(candidates, sizeof(candidates) / sizeof(candidates[0]));
+}
+
+const char *tool_path_ip6tables(void) {
+    static const char *const candidates[] = {
+        "/usr/sbin/ip6tables",
+        "/sbin/ip6tables",
+        "/usr/bin/ip6tables",
+        "/bin/ip6tables",
+        "/usr/sbin/ip6tables-nft",
+        "/sbin/ip6tables-nft",
+        "/usr/bin/ip6tables-nft",
+        "/bin/ip6tables-nft",
+    };
+    return pick_tool_path(candidates, sizeof(candidates) / sizeof(candidates[0]));
+}
+
 const char *tool_path_nft(void) {
     static const char *const candidates[] = {
         "/usr/sbin/nft",

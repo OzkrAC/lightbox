@@ -40,6 +40,9 @@
  *                                             links-into-64 gives it 64 bytes to write into
  *   unit firewall setup <subnet> <gw> <bridge> <ip_masq>
  *                                             firewall_setup_text for that network
+ *   unit firewall setup6 <subnet> <gw> <bridge> <ip_masq> <subnet6>
+ *                                             firewall_setup_text6 with that subnet6, into as
+ *                                             much as setup gives it
  *   unit firewall nft-setup <subnet> <gw> <bridge> <ip_masq> [<fwmark>]
  *                                             nft_setup_text, with bridge_accept_fwmark if given
  *   unit firewall nft-setup6 <subnet> <gw> <bridge> <ip_masq> <subnet6> [<fwmark>]
@@ -48,6 +51,7 @@
  *                                             nft_links_record for a container with those links
  *   unit firewall egress <name> <ip> [<dns>...]
  *                                             firewall_egress_text for a container of --net outside
+ *   unit firewall egress6 <name> <ip6>        firewall_egress_text6 for one of --ipv6 at ip6
  *   unit firewall nft-egress <ip> [<dns>...]  nft_egress_record for it
  *   unit firewall nft-egress6 <subnet6> <ip> [<dns>...]
  *                                             the same for one of --ipv6, on 10.0.0.0/24 and that subnet6
@@ -1481,6 +1485,21 @@ int main(int argc, char **argv, char **envp) {
                 die("unit: firewall setup <subnet> <gw> <bridge> <true|false>");
             cfg_global.ip_masq = streq(argv[6], "true");
             fits = firewall_setup_text(&net, text, sizeof(text));
+        } else if (streq(argv[2], "setup6") && argc == 8) {
+            container_network net;
+            const char *setting;
+            if (container_network_parse(argv[3], argv[4], &net, &setting) != NULL ||
+                !str_copy(cfg_global.bridge, argv[5], sizeof(cfg_global.bridge)) ||
+                subnet6_parse(argv[7], net.prefix6) != NULL)
+                die("unit: firewall setup6 <subnet> <gw> <bridge> <true|false> <subnet6>");
+            net.has6 = true;
+            cfg_global.ip_masq = streq(argv[6], "true");
+            fits = firewall_setup_text6(&net, text, FIREWALL_TEXT_MAX);
+        } else if (streq(argv[2], "egress6") && argc == 5) {
+            container_config_init(&config);
+            config.net = NET_OUTSIDE;
+            config.ipv6 = true;
+            fits = firewall_egress_text6(argv[3], argv[4], &config, text, sizeof(text));
         } else if ((streq(argv[2], "nft-setup") && (argc == 7 || argc == 8)) ||
                    (streq(argv[2], "nft-setup6") && (argc == 8 || argc == 9))) {
             container_network net;

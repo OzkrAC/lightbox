@@ -87,9 +87,12 @@
 # host is masqueraded behind the host's address, as over IPv4. lightbox does
 # not turn IPv6 forwarding on: setup, create and start ask that it be on,
 # and an interface whose IPv6 route comes from router advertisements then
-# needs accept_ra = 2. With firewall_backend = nftables only, for now; the
-# rules are in the table ip6 lightbox. With ipv6 = false the bridge has no
-# IPv6 at all.
+# needs accept_ra = 2. With firewall_backend = nftables the rules are in the
+# table ip6 lightbox; with iptables in ip6tables' chains of the same names as
+# iptables', and a box of --ipv6, and with ipv6 = true one with --link, then
+# needs what the bridge switches over IPv6 to pass through ip6tables:
+#   modprobe br_netfilter && sysctl -w net.bridge.bridge-nf-call-ip6tables=1
+# With ipv6 = false the bridge has no IPv6 at all.
 # ipv6 = false
 # subnet6 = fd3a:91c2:7e05::/64
 

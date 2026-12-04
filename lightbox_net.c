@@ -22,22 +22,32 @@ static void require_cmd(const char *prog, const char *const argv[]) {
     lc_kernel_exit(failure_status);
 }
 
-static int iptables_check(const char *const argv[]) {
-    return run_cmd_quiet(tool_path_iptables(), argv);
+/* iptables, or with six ip6tables, which has the same chains for IPv6
+ * (ROADMAP N.3); argv[0] is either's name, and the program is the one of six */
+static const char *xt_tool(bool six) {
+    return six ? tool_path_ip6tables() : tool_path_iptables();
+}
+
+static const char *xt_restore_tool(bool six) {
+    return six ? tool_path_ip6tables_restore() : tool_path_iptables_restore();
+}
+
+static int iptables_check(bool six, const char *const argv[]) {
+    return run_cmd_quiet(xt_tool(six), argv);
 }
 
 /* Add a rule setup depends on, unless it is there already. A rule that
  * cannot be added ends setup: without it the network it reports as ready
  * would not forward or isolate. */
-static void iptables_idempotent(const char *const check_argv[], const char *const add_argv[]) {
-    if (iptables_check(check_argv) != 0)
-        require_cmd(tool_path_iptables(), add_argv);
+static void iptables_idempotent(bool six, const char *const check_argv[], const char *const add_argv[]) {
+    if (iptables_check(six, check_argv) != 0)
+        require_cmd(xt_tool(six), add_argv);
 }
 
 /* Run a rule's delete until there is no such rule left. How many went. */
-static int iptables_delete_all(const char *const del_argv[]) {
+static int iptables_delete_all(bool six, const char *const del_argv[]) {
     int removed = 0;
-    while (removed < 64 && run_cmd_quiet(tool_path_iptables(), del_argv) == 0)
+    while (removed < 64 && run_cmd_quiet(xt_tool(six), del_argv) == 0)
         removed++;
     return removed;
 }
@@ -497,6 +507,7 @@ static const char *const OUTSIDE_REFUSED6[] = {
  * match is two rules, the reset's first. */
 #define OUTSIDE_REJECT_TCP " -p tcp -j REJECT --reject-with tcp-reset\n"
 #define OUTSIDE_REJECT " -j REJECT --reject-with icmp-admin-prohibited\n"
+#define OUTSIDE_REJECT6 " -j REJECT --reject-with icmp6-adm-prohibited\n"
 
 /*
  * A container's links, as iptables-restore is given them: a chain of the
@@ -590,6 +601,67 @@ bool firewall_setup_text(const container_network *net, char *text, size_t max) {
     return !out.cut;
 }
 
+/*
+ * With ipv6 = true and firewall_backend = iptables (ROADMAP N.3): what setup
+ * puts in the chains of ip6tables of the same names, as the table ip6
+ * lightbox has it under nftables. Between two ports the bridge forwards what
+ * a link allows and nothing else, as for IPv4, br_netfilter showing
+ * ip6tables what the bridge switches; out of the bridge what comes from
+ * subnet6, and back what belongs to such a connection; into it from beyond
+ * nothing else, as nothing beyond reaches a box. The host takes from the
+ * bridge from an address not of subnet6, a box's link-local one among
+ * them, neighbour discovery and nothing more. --net outside refuses the
+ * host's every address, anycast and multicast, and the ranges of IPv6 that
+ * are no one's on the internet. subnet6 is masqueraded as the subnet is.
+ */
+bool firewall_setup_text6(const container_network *net, char *text, size_t max) {
+    struct text_out out = { .text = text, .max = max, .pos = 0, .cut = false };
+    const char *br = cfg_global.bridge;
+    char subnet6[CIDR6_TEXT_MAX];
+    subnet6_text(subnet6, net);
+    text[0] = '\0';
+    const char *const filter[] = {
+        "*filter\n-F LIGHTBOX-FORWARD\n",
+        "-A LIGHTBOX-FORWARD -i ", br, " -o ", br, " -j LIGHTBOX-LINKS\n",
+        "-A LIGHTBOX-FORWARD -i ", br, " ! -o ", br, " ! -s ", subnet6, " -j DROP\n",
+        "-A LIGHTBOX-FORWARD -i ", br, " ! -o ", br, " -j LIGHTBOX-EGRESS\n",
+        "-A LIGHTBOX-FORWARD -i ", br, " -o ", br, " -j DROP\n",
+        "-A LIGHTBOX-FORWARD -i ", br, " ! -o ", br, " -j ACCEPT\n",
+        "-A LIGHTBOX-FORWARD -o ", br, " -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n",
+        "-A LIGHTBOX-FORWARD -o ", br, " -j DROP\n",
+        "-F LIGHTBOX-INPUT\n",
+        "-A LIGHTBOX-INPUT -i ", br, " -p ipv6-icmp --icmpv6-type neighbour-solicitation -j RETURN\n",
+        "-A LIGHTBOX-INPUT -i ", br, " -p ipv6-icmp --icmpv6-type neighbour-advertisement -j RETURN\n",
+        "-A LIGHTBOX-INPUT -i ", br, " ! -s ", subnet6, " -j DROP\n",
+        "-A LIGHTBOX-INPUT -i ", br, " -j LIGHTBOX-EGRESS\n",
+        "-F LIGHTBOX-OUTSIDE\n",
+    };
+    for (size_t i = 0; i < sizeof(filter) / sizeof(filter[0]); i++)
+        out_put(&out, filter[i]);
+    static const char *const types[] = { "LOCAL", "ANYCAST", "MULTICAST" };
+    for (size_t i = 0; i < 3; i++) {
+        for (int tcp = 1; tcp >= 0; tcp--) {
+            out_put(&out, "-A LIGHTBOX-OUTSIDE -m addrtype --dst-type ");
+            out_put(&out, types[i]);
+            out_put(&out, tcp ? OUTSIDE_REJECT_TCP : OUTSIDE_REJECT6);
+        }
+    }
+    for (size_t i = 0; i < NOUTSIDE_REFUSED6; i++) {
+        for (int tcp = 1; tcp >= 0; tcp--) {
+            out_put(&out, "-A LIGHTBOX-OUTSIDE -d ");
+            out_put(&out, OUTSIDE_REFUSED6[i]);
+            out_put(&out, tcp ? OUTSIDE_REJECT_TCP : OUTSIDE_REJECT6);
+        }
+    }
+    out_put(&out, "COMMIT\n*nat\n-F LIGHTBOX-POSTROUTING\n");
+    if (cfg_global.ip_masq) {
+        out_put(&out, "-A LIGHTBOX-POSTROUTING -s "); out_put(&out, subnet6);
+        out_put(&out, " ! -o "); out_put(&out, br); out_put(&out, " -j MASQUERADE\n");
+    }
+    out_put(&out, "COMMIT\n");
+    return !out.cut;
+}
+
 /* Elements of the set of links, as the record names them: each put in and
  * taken out again in one transaction, so that one a peer's stop took out
  * already does not keep the others in. */
@@ -619,6 +691,43 @@ static int nft_remove_links(const char *record, const char *recorded) {
     return 0;
 }
 
+/*
+ * A chain of a container's in ip6tables and the jump to it from the chain
+ * from, by its source address where addr is given, taken out as a start
+ * left them, in one transaction; else one piece at a time, as far as each
+ * is there (ROADMAP N.3). True when nothing of them is left, also where
+ * ip6tables has none of lightbox's chains any more.
+ */
+static bool ip6tables_chain_removed(const char *from, const char *addr, const char *chain) {
+    static char text[512];
+    struct text_out out = { .text = text, .max = sizeof(text), .pos = 0, .cut = false };
+    text[0] = '\0';
+    out_put(&out, "*filter\n-D "); out_put(&out, from);
+    if (addr) {
+        out_put(&out, " -s "); out_put(&out, addr);
+    }
+    out_put(&out, " -j "); out_put(&out, chain);
+    out_put(&out, "\n-F "); out_put(&out, chain);
+    out_put(&out, "\n-X "); out_put(&out, chain);
+    out_put(&out, "\nCOMMIT\n");
+    const char *restore[] = { "ip6tables-restore", "--noflush", NULL };
+    if (!out.cut && run_cmd_input(tool_path_ip6tables_restore(), restore, text, true) == 0)
+        return true;
+    const char *jump_from[] = { "ip6tables", "-D", from, "-s", addr, "-j", chain, NULL };
+    const char *jump_any[] = { "ip6tables", "-D", from, "-j", chain, NULL };
+    const char *flush[] = { "ip6tables", "-F", chain, NULL };
+    const char *drop[] = { "ip6tables", "-X", chain, NULL };
+    const char *look[] = { "ip6tables", "-n", "-L", chain, NULL };
+    (void)iptables_delete_all(true, addr ? jump_from : jump_any);
+    (void)run_cmd_quiet(tool_path_ip6tables(), flush);
+    (void)run_cmd_quiet(tool_path_ip6tables(), drop);
+    return run_cmd_quiet(tool_path_ip6tables(), look) != 0;
+}
+
+/* The line of a record of iptables that says what a start put in ip6tables
+ * too: alone for links, with the box's IPv6 address for --net outside. */
+#define XT_IPV6_LINE "ip6"
+
 int firewall_remove_links(const char *name) {
     char record[MAX_PATH];
     static char recorded[FIREWALL_TEXT_MAX];
@@ -630,10 +739,21 @@ int firewall_remove_links(const char *name) {
                                                                          lc_string_length(NFT_RECORD_HEAD)))
         return nft_remove_links(record, recorded);
     /* the chain the record names: the one a start put in, whatever name the
-     * lightbox that started the container gave it */
+     * lightbox that started the container gave it; and after it, for a box
+     * of --ipv6, a line that says the same chain is in ip6tables */
     char *chain = recorded;
     if (n > 0 && chain[n - 1] == '\n')
-        chain[n - 1] = '\0';
+        chain[--n] = '\0';
+    bool six = false;
+    for (int i = 0; i < n; i++) {
+        if (chain[i] == '\n') {
+            chain[i] = '\0';
+            six = streq(chain + i + 1, XT_IPV6_LINE);
+            if (!six)
+                n = 0;                  /* a second line, and not that one */
+            break;
+        }
+    }
     if (n <= 0 || !link_chain_ok(chain)) {
         print_str(STDERR, "Error: the record of the container's link rules does not name a chain of lightbox's: ");
         print_str(STDERR, record);
@@ -657,13 +777,14 @@ int firewall_remove_links(const char *name) {
         const char *flush[] = { "iptables", "-F", chain, NULL };
         const char *drop[] = { "iptables", "-X", chain, NULL };
         const char *look[] = { "iptables", "-n", "-L", chain, NULL };
-        (void)iptables_delete_all(jump);
+        (void)iptables_delete_all(false, jump);
         (void)run_cmd_quiet(tool_path_iptables(), flush);
         (void)run_cmd_quiet(tool_path_iptables(), drop);
         gone = run_cmd_quiet(tool_path_iptables(), look) != 0;
     }
-    if (!gone) {
-        print_str(STDERR, "Error: cannot remove the firewall chain of the container's links: ");
+    if (!gone || (six && !ip6tables_chain_removed("LIGHTBOX-LINKS", NULL, chain))) {
+        print_str(STDERR, gone ? "Error: cannot remove the ip6tables chain of the container's links: "
+                               : "Error: cannot remove the firewall chain of the container's links: ");
         print_str(STDERR, chain);
         lc_print_char(STDERR, '\n');
         return -1;
@@ -683,13 +804,14 @@ static bool ipv6_forwarding_on(void) {
 }
 
 /* Why the bridge's IPv6 and the rules for it cannot be made here, or NULL. */
-static const char *ipv6_unmakeable(void) {
+const char *ipv6_unmakeable(void) {
     if (!cfg_global.ipv6)
         return "lightbox.conf has ipv6 = false. ipv6 = true and subnet6 give the boxes of this host\n"
                "that ask for it IPv6, and setup makes the bridge the gateway of subnet6";
-    if (cfg_global.firewall && cfg_global.firewall_backend == FIREWALL_IPTABLES)
-        return "firewall_backend = iptables in lightbox.conf, and lightbox has no ip6tables rules yet;\n"
-               "firewall_backend = nftables has the rules for IPv6";
+    if (cfg_global.firewall && cfg_global.firewall_backend == FIREWALL_IPTABLES &&
+        (!path_executable(tool_path_ip6tables()) || !path_executable(tool_path_ip6tables_restore())))
+        return "firewall_backend = iptables in lightbox.conf, and ip6tables, which makes the rules\n"
+               "of IPv6 there, is not installed: it comes with iptables on most systems";
     if (!lc_file_exists("/proc/sys/net/ipv6/conf").value)
         return "this kernel has no IPv6: it was built without it, or booted with ipv6.disable=1";
     return NULL;
@@ -708,6 +830,20 @@ const char *ipv6_unusable(void) {
                "interface whose IPv6 route comes from router advertisements:\n"
                "  sysctl -w net.ipv6.conf.all.forwarding=1\n"
                "  sysctl -w net.ipv6.conf.<interface>.accept_ra=2";
+    /* A box's isolated port keeps it from the other boxes without links,
+     * and not from one with links, whose port is not isolated: only the
+     * firewall keeps that one to its links, and under iptables it sees
+     * what the bridge switches only by br_netfilter, IPv6 by its switch of
+     * its own. Asked of every box of --ipv6, whether a box with links runs
+     * or starts later, as ip6tables is all that holds one of --privileged,
+     * which can turn IPv6 on in its own namespace. */
+    if (cfg_global.firewall && cfg_global.firewall_backend == FIREWALL_IPTABLES && !bridge_ipv6_traffic_is_filtered())
+        return "firewall_backend = iptables in lightbox.conf, and on this host what the bridge\n"
+               "switches over IPv6 does not pass through ip6tables. A box's bridge port keeps it from\n"
+               "the other boxes without links, and not from one with links, which only the firewall\n"
+               "keeps to its links. Let ip6tables see that traffic:\n"
+               "  modprobe br_netfilter && sysctl -w net.bridge.bridge-nf-call-ip6tables=1\n"
+               "or set firewall_backend = nftables in lightbox.conf, which filters at the bridge itself";
     return NULL;
 }
 
@@ -733,6 +869,16 @@ static bool plain_ipv4(const char *text) {
     if (!parse_ipv4(text, &addr))
         return false;
     format_ipv4(back, addr);
+    return streq(back, text);
+}
+
+/* An IPv6 address as format_ipv6 writes it, and no other text. */
+static bool plain_ipv6(const char *text) {
+    uint8_t addr[16];
+    char back[IPV6_TEXT_MAX];
+    if (!parse_ipv6(text, addr))
+        return false;
+    format_ipv6(back, addr);
     return streq(back, text);
 }
 
@@ -828,6 +974,33 @@ bool firewall_egress_text(const char *name, const char *ip, const char *gw, cons
     return !out.cut;
 }
 
+/*
+ * The same for a box of --net outside and --ipv6 under iptables (ROADMAP
+ * N.3): its chain of the same name in ip6tables, which LIGHTBOX-EGRESS
+ * jumps to for what comes from its IPv6 address, with what answers it, and
+ * the rest to LIGHTBOX-OUTSIDE. Its name servers are IPv4's, and have no
+ * rule here.
+ */
+bool firewall_egress_text6(const char *name, const char *ip6, const container_config *config, char *text,
+                           size_t max) {
+    struct text_out out = { .text = text, .max = max, .pos = 0, .cut = false };
+    char chain[IFNAME_TEXT_MAX];
+    egress_chain_name(name, chain);
+    text[0] = '\0';
+    if (config->net != NET_OUTSIDE || !plain_ipv6(ip6))
+        return false;
+    const char *const lines[] = {
+        "*filter\n:", chain, " - [0:0]\n",
+        "-A ", chain, " -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN\n",
+        "-A ", chain, " -j LIGHTBOX-OUTSIDE\n",
+        "-A LIGHTBOX-EGRESS -s ", ip6, " -j ", chain, "\n",
+        "COMMIT\n",
+    };
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++)
+        out_put(&out, lines[i]);
+    return !out.cut;
+}
+
 /* What begins the one line of a record of --net proxy under nftables. */
 #define NFT_PROXY_LINE "proxy "
 
@@ -871,16 +1044,6 @@ bool nft_egress_record(const char *name, const char *ip, const char *gw, const c
         out_put(&out, "\n");
     }
     return !out.cut;
-}
-
-/* An IPv6 address as format_ipv6 writes it, and no other text. */
-static bool plain_ipv6(const char *text) {
-    uint8_t addr[16];
-    char back[IPV6_TEXT_MAX];
-    if (!parse_ipv6(text, addr))
-        return false;
-    format_ipv6(back, addr);
-    return streq(back, text);
 }
 
 /* Is the record, after its head, one of --net proxy? */
@@ -1059,10 +1222,24 @@ int firewall_remove_egress(const char *name) {
         return nft_remove_egress(record, recorded);
 
     /* "<chain> <address>\n", and " proxy" before the end for --net proxy:
-     * what a start put in, whatever lightbox started it */
-    char *chain = recorded, *ip = NULL, *kind = NULL;
+     * what a start put in, whatever lightbox started it; for a box of
+     * --ipv6, then "ip6 <its IPv6 address>\n", the same chain's in ip6tables */
+    char *chain = recorded, *ip = NULL, *kind = NULL, *ip6 = NULL;
     if (n > 0 && chain[n - 1] == '\n')
         chain[--n] = '\0';
+    for (int i = 0; n > 0 && i < n; i++) {
+        if (chain[i] == '\n') {
+            chain[i] = '\0';
+            const char *six = chain + i + 1;
+            size_t head = sizeof(XT_IPV6_LINE " ") - 1;
+            if (lc_string_starts_with(six, lc_string_length(six), XT_IPV6_LINE " ", head) && plain_ipv6(six + head))
+                ip6 = chain + i + 1 + head;
+            else
+                n = 0;                  /* a second line, and not that one */
+            n = n ? i : 0;
+            break;
+        }
+    }
     for (int i = 0; n > 0 && i < n; i++) {
         if (chain[i] == ' ') {
             chain[i] = '\0';
@@ -1077,7 +1254,7 @@ int firewall_remove_egress(const char *name) {
         }
     }
     bool proxy = kind && streq(kind, "proxy");
-    if (!ip || (kind && !proxy) || !egress_chain_ok(chain) || !plain_ipv4(ip)) {
+    if (!ip || (kind && !proxy) || (ip6 && proxy) || !egress_chain_ok(chain) || !plain_ipv4(ip)) {
         print_str(STDERR, "Error: the record of the container's --net rules does not name a chain of lightbox's: ");
         print_str(STDERR, record);
         lc_print_char(STDERR, '\n');
@@ -1106,18 +1283,19 @@ int firewall_remove_egress(const char *name) {
         const char *to[] = { "iptables", "-D", "LIGHTBOX-LINKS", "-d", ip, "-j", "DROP", NULL };
         const char *has_from[] = { "iptables", "-C", "LIGHTBOX-LINKS", "-s", ip, "-j", "DROP", NULL };
         const char *has_to[] = { "iptables", "-C", "LIGHTBOX-LINKS", "-d", ip, "-j", "DROP", NULL };
-        (void)iptables_delete_all(jump);
+        (void)iptables_delete_all(false, jump);
         (void)run_cmd_quiet(tool_path_iptables(), flush);
         (void)run_cmd_quiet(tool_path_iptables(), drop);
         if (proxy) {
-            (void)iptables_delete_all(from);
-            (void)iptables_delete_all(to);
+            (void)iptables_delete_all(false, from);
+            (void)iptables_delete_all(false, to);
         }
         gone = run_cmd_quiet(tool_path_iptables(), look) != 0 &&
-               (!proxy || (iptables_check(has_from) != 0 && iptables_check(has_to) != 0));
+               (!proxy || (iptables_check(false, has_from) != 0 && iptables_check(false, has_to) != 0));
     }
-    if (!gone) {
-        print_str(STDERR, "Error: cannot remove the firewall rules of the container's --net: ");
+    if (!gone || (ip6 && !ip6tables_chain_removed("LIGHTBOX-EGRESS", ip6, chain))) {
+        print_str(STDERR, gone ? "Error: cannot remove the ip6tables rules of the container's --net: "
+                               : "Error: cannot remove the firewall rules of the container's --net: ");
         print_str(STDERR, chain);
         lc_print_char(STDERR, '\n');
         return -1;
@@ -1128,27 +1306,42 @@ int firewall_remove_egress(const char *name) {
 
 /* ─── What a start puts in for a container ───────────────────────────────── */
 
-/* The record of a container's rules, and the text that puts them in. */
+/* The record of a container's rules, and the text that puts them in; under
+ * iptables, for a box of --ipv6, the text for ip6tables too, and else "". */
 struct rules_plan {
     char record[FIREWALL_TEXT_MAX];
     char text[FIREWALL_TEXT_MAX];
+    char text6[FIREWALL_TEXT_MAX];
 };
 
+/* Under iptables, does a box have rules in ip6tables too: one of --ipv6,
+ * where the chains of IPv6 are made (ROADMAP N.3). Where they cannot be,
+ * the bridge has no IPv6, and the box none beyond it. */
+static bool xt_has6(const container_config *config) {
+    return config->ipv6 && ipv6_unmakeable() == NULL;
+}
+
 static bool links_plan(const char *name, const container_config *config, bool nftables, struct rules_plan *plan) {
+    plan->text6[0] = '\0';
     if (nftables)
         return nft_links_record(name, config, plan->record, sizeof(plan->record)) &&
                nft_links_text(plan->record, false, plan->text, sizeof(plan->text));
     char chain[IFNAME_TEXT_MAX];
     bool cut = false;
     link_chain_name(name, chain);
-    str_append(plan->record, str_append(plan->record, 0, chain, sizeof(plan->record), &cut), "\n",
-               sizeof(plan->record), &cut);
-    return !cut && firewall_links_text(name, config, plan->text, sizeof(plan->text));
+    size_t pos = str_append(plan->record, str_append(plan->record, 0, chain, sizeof(plan->record), &cut), "\n",
+                            sizeof(plan->record), &cut);
+    bool six = xt_has6(config);
+    if (six)
+        str_append(plan->record, pos, XT_IPV6_LINE "\n", sizeof(plan->record), &cut);
+    return !cut && firewall_links_text(name, config, plan->text, sizeof(plan->text)) &&
+           (!six || firewall_links_text(name, config, plan->text6, sizeof(plan->text6)));
 }
 
 static bool egress_plan(const char *name, const char *ip, const container_config *config, bool nftables,
                         struct rules_plan *plan) {
     char gw[IPV4_TEXT_MAX];
+    plan->text6[0] = '\0';
     if (!gateway_text(gw))
         return false;
     if (nftables)
@@ -1162,7 +1355,15 @@ static bool egress_plan(const char *name, const char *ip, const container_config
     pos = str_append(plan->record, pos, ip, sizeof(plan->record), &cut);
     if (config->net == NET_PROXY)
         pos = str_append(plan->record, pos, " proxy", sizeof(plan->record), &cut);
-    str_append(plan->record, pos, "\n", sizeof(plan->record), &cut);
+    pos = str_append(plan->record, pos, "\n", sizeof(plan->record), &cut);
+    if (config->net == NET_OUTSIDE && xt_has6(config)) {
+        char six[IPV6_TEXT_MAX];
+        if (!box_ipv6_text(ip, six) || !firewall_egress_text6(name, six, config, plan->text6, sizeof(plan->text6)))
+            return false;
+        pos = str_append(plan->record, pos, XT_IPV6_LINE " ", sizeof(plan->record), &cut);
+        pos = str_append(plan->record, pos, six, sizeof(plan->record), &cut);
+        str_append(plan->record, pos, "\n", sizeof(plan->record), &cut);
+    }
     return !cut && firewall_egress_text(name, ip, gw, config, plan->text, sizeof(plan->text));
 }
 
@@ -1259,6 +1460,17 @@ static int put_in(const char *name, struct rules_plan *links, struct rules_plan 
                           "lightbox setup makes the chains they go into\n");
         return -1;
     }
+    /* for a box of --ipv6, the same of IPv6 in ip6tables (ROADMAP N.3) */
+    if (!firewall_rules_text(false, links ? links->text6 : "", egress ? egress->text6 : "", text, sizeof(text))) {
+        print_str(STDERR, "Error: the container's firewall rules are too long\n");
+        return -1;
+    }
+    const char *restore6[] = { "ip6tables-restore", "--noflush", NULL };
+    if (text[0] && run_cmd_input(tool_path_ip6tables_restore(), restore6, text, false) != 0) {
+        print_str(STDERR, "Error: the ip6tables rules of the container's links or --net could not be put in;\n"
+                          "lightbox setup makes the chains they go into\n");
+        return -1;
+    }
     return 0;
 }
 
@@ -1310,6 +1522,13 @@ int firewall_add_egress(const char *name, const char *ip, const container_config
 bool bridge_traffic_is_filtered(void) {
     char value[8];
     return read_file("/proc/sys/net/bridge/bridge-nf-call-iptables", value, sizeof(value)) > 0 &&
+           value[0] == '1';
+}
+
+/* The same of IPv6 and ip6tables (ROADMAP N.3). */
+bool bridge_ipv6_traffic_is_filtered(void) {
+    char value[8];
+    return read_file("/proc/sys/net/bridge/bridge-nf-call-ip6tables", value, sizeof(value)) > 0 &&
            value[0] == '1';
 }
 
@@ -1834,10 +2053,10 @@ static int forget_old_rules(const container_network *net) {
         const char *out[] = { "iptables", "-D", "FORWARD", "-i", br, "-o", wan, "-j", "ACCEPT", NULL };
         const char *back[] = { "iptables", "-D", "FORWARD", "-i", wan, "-o", br, "-m", "state",
                                "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT", NULL };
-        removed += iptables_delete_all(masq) + iptables_delete_all(out) + iptables_delete_all(back);
+        removed += iptables_delete_all(false, masq) + iptables_delete_all(false, out) + iptables_delete_all(false, back);
     }
     const char *apart[] = { "iptables", "-D", "FORWARD", "-i", br, "-o", br, "-j", "DROP", NULL };
-    removed += iptables_delete_all(apart);
+    removed += iptables_delete_all(false, apart);
 
     /* -A FORWARD -s <a>/32 -d <b>/32 -i <br> -o <br> -j ACCEPT */
     static char rules[65536];
@@ -1862,16 +2081,16 @@ static int forget_old_rules(const container_network *net) {
             streq(word[9], br) && streq(word[10], "-j") && streq(word[11], "ACCEPT")) {
             const char *del[] = { "iptables", "-D", "FORWARD", "-s", word[3], "-d", word[5],
                                   "-i", br, "-o", br, "-j", "ACCEPT", NULL };
-            removed += iptables_delete_all(del);
+            removed += iptables_delete_all(false, del);
         }
         line = last ? end : end + 1;
     }
     return removed;
 }
 
-static bool iptables_chain_exists(const char *table, const char *chain) {
-    const char *look[] = { "iptables", "-t", table, "-n", "-L", chain, NULL };
-    return run_cmd_quiet(tool_path_iptables(), look) == 0;
+static bool iptables_chain_exists(bool six, const char *table, const char *chain) {
+    const char *look[] = { six ? "ip6tables" : "iptables", "-t", table, "-n", "-L", chain, NULL };
+    return run_cmd_quiet(xt_tool(six), look) == 0;
 }
 
 /* ─── What the firewall needs of the kernel (ROADMAP R.3) ──────────────── */
@@ -2041,27 +2260,35 @@ int nft_kernel_check(const container_network *net, char *said, size_t max) {
  * of FORWARD and POSTROUTING: there, before the host's own rules and its
  * policy, they decide for the bridge whatever comes after them. LIGHTBOX-USER
  * is the host's, for rules that are to decide before lightbox's; it is made
- * when it is not there and never changed.
+ * when it is not there and never changed. With six, the same chains of
+ * ip6tables, for IPv6 (ROADMAP N.3).
  */
-static void firewall_setup(const container_network *net) {
-    require_tool("iptables-restore", tool_path_iptables_restore());
+static void firewall_setup(const container_network *net, bool six) {
+    const char *name = six ? "ip6tables" : "iptables";
+    require_tool(six ? "ip6tables-restore" : "iptables-restore", xt_restore_tool(six));
+    require_tool(name, xt_tool(six));
     static const struct { const char *table, *chain; } chains[] = {
         { "filter", "LIGHTBOX-USER" }, { "filter", "LIGHTBOX-LINKS" }, { "filter", "LIGHTBOX-EGRESS" },
         { "filter", "LIGHTBOX-OUTSIDE" }, { "filter", "LIGHTBOX-INPUT" },
         { "filter", "LIGHTBOX-FORWARD" }, { "nat", "LIGHTBOX-POSTROUTING" },
     };
     for (size_t i = 0; i < sizeof(chains) / sizeof(chains[0]); i++) {
-        if (iptables_chain_exists(chains[i].table, chains[i].chain))
+        if (iptables_chain_exists(six, chains[i].table, chains[i].chain))
             continue;
-        const char *make[] = { "iptables", "-t", chains[i].table, "-N", chains[i].chain, NULL };
-        require_cmd(tool_path_iptables(), make);
+        const char *make[] = { name, "-t", chains[i].table, "-N", chains[i].chain, NULL };
+        require_cmd(xt_tool(six), make);
     }
 
     static char text[FIREWALL_TEXT_MAX];
-    const char *restore[] = { "iptables-restore", "--noflush", NULL };
-    if (!firewall_setup_text(net, text, sizeof(text)))
+    const char *restore[] = { six ? "ip6tables-restore" : "iptables-restore", "--noflush", NULL };
+    if (!(six ? firewall_setup_text6(net, text, sizeof(text)) : firewall_setup_text(net, text, sizeof(text))))
         die("Error: setup's firewall rules are too long");
-    if (run_cmd_input(tool_path_iptables_restore(), restore, text, false) != 0) {
+    if (run_cmd_input(xt_restore_tool(six), restore, text, false) != 0) {
+        if (six)
+            die("Error: setup's ip6tables rules could not be put in. They need ip6tables with connection\n"
+                "tracking, the addrtype and icmp6 matches and the REJECT and MASQUERADE targets of IPv6, and\n"
+                "its nat table (ip6table_filter, ip6table_nat, ip6t_REJECT); firewall_backend = nftables in\n"
+                "lightbox.conf needs none of them, or ipv6 = false none of IPv6");
         /* what of the kernel's the rules needed, where that is what failed */
         char modules[MAX_PATH];
         static char missing[512], links[256];
@@ -2079,26 +2306,30 @@ static void firewall_setup(const container_network *net) {
 
     /* LIGHTBOX-USER first, then LIGHTBOX-FORWARD: when either is missing,
      * both are put back at the top in that order. */
-    const char *has_user[] = { "iptables", "-C", "FORWARD", "-j", "LIGHTBOX-USER", NULL };
-    const char *has_fwd[] = { "iptables", "-C", "FORWARD", "-j", "LIGHTBOX-FORWARD", NULL };
-    if (iptables_check(has_user) != 0 || iptables_check(has_fwd) != 0) {
-        const char *del_user[] = { "iptables", "-D", "FORWARD", "-j", "LIGHTBOX-USER", NULL };
-        const char *del_fwd[] = { "iptables", "-D", "FORWARD", "-j", "LIGHTBOX-FORWARD", NULL };
-        const char *ins_user[] = { "iptables", "-I", "FORWARD", "1", "-j", "LIGHTBOX-USER", NULL };
-        const char *ins_fwd[] = { "iptables", "-I", "FORWARD", "1", "-j", "LIGHTBOX-FORWARD", NULL };
-        (void)iptables_delete_all(del_user);
-        (void)iptables_delete_all(del_fwd);
-        require_cmd(tool_path_iptables(), ins_fwd);
-        require_cmd(tool_path_iptables(), ins_user);
+    const char *has_user[] = { name, "-C", "FORWARD", "-j", "LIGHTBOX-USER", NULL };
+    const char *has_fwd[] = { name, "-C", "FORWARD", "-j", "LIGHTBOX-FORWARD", NULL };
+    if (iptables_check(six, has_user) != 0 || iptables_check(six, has_fwd) != 0) {
+        const char *del_user[] = { name, "-D", "FORWARD", "-j", "LIGHTBOX-USER", NULL };
+        const char *del_fwd[] = { name, "-D", "FORWARD", "-j", "LIGHTBOX-FORWARD", NULL };
+        const char *ins_user[] = { name, "-I", "FORWARD", "1", "-j", "LIGHTBOX-USER", NULL };
+        const char *ins_fwd[] = { name, "-I", "FORWARD", "1", "-j", "LIGHTBOX-FORWARD", NULL };
+        (void)iptables_delete_all(six, del_user);
+        (void)iptables_delete_all(six, del_fwd);
+        require_cmd(xt_tool(six), ins_fwd);
+        require_cmd(xt_tool(six), ins_user);
     }
-    const char *has_nat[] = { "iptables", "-t", "nat", "-C", "POSTROUTING", "-j", "LIGHTBOX-POSTROUTING", NULL };
-    const char *ins_nat[] = { "iptables", "-t", "nat", "-I", "POSTROUTING", "1", "-j", "LIGHTBOX-POSTROUTING", NULL };
-    iptables_idempotent(has_nat, ins_nat);
+    const char *has_nat[] = { name, "-t", "nat", "-C", "POSTROUTING", "-j", "LIGHTBOX-POSTROUTING", NULL };
+    const char *ins_nat[] = { name, "-t", "nat", "-I", "POSTROUTING", "1", "-j", "LIGHTBOX-POSTROUTING", NULL };
+    iptables_idempotent(six, has_nat, ins_nat);
     /* --net outside: what containers send the host itself, at the top of
      * INPUT, before the host's own rules */
-    const char *has_input[] = { "iptables", "-C", "INPUT", "-j", "LIGHTBOX-INPUT", NULL };
-    const char *ins_input[] = { "iptables", "-I", "INPUT", "1", "-j", "LIGHTBOX-INPUT", NULL };
-    iptables_idempotent(has_input, ins_input);
+    const char *has_input[] = { name, "-C", "INPUT", "-j", "LIGHTBOX-INPUT", NULL };
+    const char *ins_input[] = { name, "-I", "INPUT", "1", "-j", "LIGHTBOX-INPUT", NULL };
+    iptables_idempotent(six, has_input, ins_input);
+    if (six) {
+        print_str(STDOUT, "The rules of IPv6 are in the chains of ip6tables of the same names\n");
+        return;
+    }
 
     int old = forget_old_rules(net);
     if (old > 0) {
@@ -2119,11 +2350,13 @@ static void firewall_setup(const container_network *net) {
  * went with it, and setup puts them back in the one it made. */
 static bool backend_switched;
 
-/* The chains of containers' --net outside, flushed and taken away. */
-static void forget_egress_chains(void) {
+/* The chains of containers' --net outside, flushed and taken away; with six
+ * of ip6tables. */
+static void forget_egress_chains(bool six) {
     static char rules[65536];
-    const char *list[] = { "iptables", "-S", NULL };
-    if (run_cmd_capture_quiet(tool_path_iptables(), list, rules, sizeof(rules)) != 0)
+    const char *name = six ? "ip6tables" : "iptables";
+    const char *list[] = { name, "-S", NULL };
+    if (run_cmd_capture_quiet(xt_tool(six), list, rules, sizeof(rules)) != 0)
         return;
     for (char *line = rules; *line; ) {
         char *end = line;
@@ -2131,10 +2364,10 @@ static void forget_egress_chains(void) {
         bool last = *end == '\0';
         *end = '\0';
         if (lc_string_starts_with(line, lc_string_length(line), "-N ", 3) && egress_chain_ok(line + 3)) {
-            const char *flush[] = { "iptables", "-F", line + 3, NULL };
-            const char *drop[] = { "iptables", "-X", line + 3, NULL };
-            (void)run_cmd_quiet(tool_path_iptables(), flush);
-            (void)run_cmd_quiet(tool_path_iptables(), drop);
+            const char *flush[] = { name, "-F", line + 3, NULL };
+            const char *drop[] = { name, "-X", line + 3, NULL };
+            (void)run_cmd_quiet(xt_tool(six), flush);
+            (void)run_cmd_quiet(xt_tool(six), drop);
         }
         line = last ? end : end + 1;
     }
@@ -2144,25 +2377,28 @@ static void forget_egress_chains(void) {
  * With firewall_backend = nftables: what lightbox put in iptables taken out,
  * as Docker takes out its iptables rules when it starts with nftables. The
  * host's LIGHTBOX-USER stays, and the jump to it. The chain of a running
- * container's links is taken out when the container stops.
+ * container's links is taken out when the container stops. With six, the
+ * same of ip6tables, also where ipv6 = false or IPv6 cannot be given
+ * (ROADMAP N.3), and said only where something went.
  */
-static void forget_iptables_chains(const container_network *net, bool teardown) {
-    if (!lc_file_exists(tool_path_iptables()).value)
+static void forget_iptables_chains(const container_network *net, bool teardown, bool six) {
+    if (!lc_file_exists(xt_tool(six)).value)
         return;
-    int old = forget_old_rules(net);
-    bool forward = iptables_chain_exists("filter", "LIGHTBOX-FORWARD");
-    bool links = iptables_chain_exists("filter", "LIGHTBOX-LINKS");
-    bool post = iptables_chain_exists("nat", "LIGHTBOX-POSTROUTING");
-    bool input = iptables_chain_exists("filter", "LIGHTBOX-INPUT");
-    bool egress = iptables_chain_exists("filter", "LIGHTBOX-EGRESS");
-    bool outside = iptables_chain_exists("filter", "LIGHTBOX-OUTSIDE");
+    const char *name = six ? "ip6tables" : "iptables";
+    int old = six ? 0 : forget_old_rules(net);
+    bool forward = iptables_chain_exists(six, "filter", "LIGHTBOX-FORWARD");
+    bool links = iptables_chain_exists(six, "filter", "LIGHTBOX-LINKS");
+    bool post = iptables_chain_exists(six, "nat", "LIGHTBOX-POSTROUTING");
+    bool input = iptables_chain_exists(six, "filter", "LIGHTBOX-INPUT");
+    bool egress = iptables_chain_exists(six, "filter", "LIGHTBOX-EGRESS");
+    bool outside = iptables_chain_exists(six, "filter", "LIGHTBOX-OUTSIDE");
     if (forward || links || post || input || egress || outside) {
-        const char *jump[] = { "iptables", "-D", "FORWARD", "-j", "LIGHTBOX-FORWARD", NULL };
-        const char *in_jump[] = { "iptables", "-D", "INPUT", "-j", "LIGHTBOX-INPUT", NULL };
-        const char *nat_jump[] = { "iptables", "-t", "nat", "-D", "POSTROUTING", "-j", "LIGHTBOX-POSTROUTING", NULL };
-        (void)iptables_delete_all(jump);
-        (void)iptables_delete_all(in_jump);
-        (void)iptables_delete_all(nat_jump);
+        const char *jump[] = { name, "-D", "FORWARD", "-j", "LIGHTBOX-FORWARD", NULL };
+        const char *in_jump[] = { name, "-D", "INPUT", "-j", "LIGHTBOX-INPUT", NULL };
+        const char *nat_jump[] = { name, "-t", "nat", "-D", "POSTROUTING", "-j", "LIGHTBOX-POSTROUTING", NULL };
+        (void)iptables_delete_all(six, jump);
+        (void)iptables_delete_all(six, in_jump);
+        (void)iptables_delete_all(six, nat_jump);
         static const struct { const char *table, *chain; } ours[] = {
             { "filter", "LIGHTBOX-FORWARD" }, { "filter", "LIGHTBOX-INPUT" }, { "filter", "LIGHTBOX-LINKS" },
             { "filter", "LIGHTBOX-EGRESS" }, { "filter", "LIGHTBOX-OUTSIDE" }, { "nat", "LIGHTBOX-POSTROUTING" },
@@ -2172,18 +2408,22 @@ static void forget_iptables_chains(const container_network *net, bool teardown) 
          * Those chains go too, so that LIGHTBOX-OUTSIDE can; a stop finds
          * them gone. */
         for (size_t i = 0; i < sizeof(ours) / sizeof(ours[0]); i++) {
-            const char *step[] = { "iptables", "-t", ours[i].table, "-F", ours[i].chain, NULL };
-            (void)run_cmd_quiet(tool_path_iptables(), step);
+            const char *step[] = { name, "-t", ours[i].table, "-F", ours[i].chain, NULL };
+            (void)run_cmd_quiet(xt_tool(six), step);
         }
-        forget_egress_chains();
+        forget_egress_chains(six);
         for (size_t i = 0; i < sizeof(ours) / sizeof(ours[0]); i++) {
-            const char *step[] = { "iptables", "-t", ours[i].table, "-X", ours[i].chain, NULL };
-            (void)run_cmd_quiet(tool_path_iptables(), step);
+            const char *step[] = { name, "-t", ours[i].table, "-X", ours[i].chain, NULL };
+            (void)run_cmd_quiet(xt_tool(six), step);
         }
-        backend_switched = !teardown;
-        print_str(STDOUT, teardown ? "Removed lightbox's iptables chains\n"
-                                   : "Removed the iptables chains that lightbox made with firewall_backend = iptables.\n"
-                                     "LIGHTBOX-USER is this host's and stays; its rules still run in FORWARD\n");
+        backend_switched = backend_switched || (!teardown && !six);
+        if (six)
+            print_str(STDOUT, teardown ? "Removed lightbox's ip6tables chains\n"
+                                       : "Removed lightbox's ip6tables chains, as no box is given IPv6 by them here\n");
+        else
+            print_str(STDOUT, teardown ? "Removed lightbox's iptables chains\n"
+                                       : "Removed the iptables chains that lightbox made with firewall_backend = iptables.\n"
+                                         "LIGHTBOX-USER is this host's and stays; its rules still run in FORWARD\n");
     }
     if (old > 0)
         print_str(STDOUT, "Removed the firewall rules that an earlier lightbox put straight into FORWARD and POSTROUTING\n");
@@ -2270,7 +2510,8 @@ static void nft_firewall_setup(const container_network *net) {
                         "(CONFIG_NF_TABLES_BRIDGE), for IPv4 and, as ipv6 = true, for IPv6"
                       : "Error: setup's nftables rules could not be put in. They need nf_tables with NAT,\n"
                         "masquerading, connection tracking and the bridge family (CONFIG_NF_TABLES_BRIDGE)");
-    forget_iptables_chains(net, false);
+    forget_iptables_chains(net, false, false);
+    forget_iptables_chains(net, false, true);
     print_str(STDOUT, net->has6 ? "Firewall rules are in the nftables tables ip lightbox, ip6 lightbox and bridge\n"
                                   "lightbox. To accept what they drop, give it the mark of bridge_accept_fwmark in a\n"
                                   "chain of this host's that comes before theirs\n"
@@ -2489,7 +2730,11 @@ static void host_network_setup(const container_network *net) {
     } else if (nftables) {
         nft_firewall_setup(net);
     } else {
-        firewall_setup(net);
+        firewall_setup(net, false);
+        if (net->has6)
+            firewall_setup(net, true);
+        else
+            forget_iptables_chains(net, false, true);
         forget_nft_tables();
     }
 
@@ -2694,12 +2939,14 @@ static bool bridge_present(void) {
 }
 
 /* lightbox's firewall rules: the jumps to LIGHTBOX-FORWARD and
- * LIGHTBOX-INPUT with iptables; with nftables, looked at with one process,
- * both tables and the chain of --net proxy, which the setup that made it
- * made with all of 0.8's others, and a setup before that did not; and with
- * ipv6 = true the table ip6 lightbox, where IPv6 can be given, so that the
- * first start after forwarding is turned on makes it. A flush by a firewall
- * service that loads its own rules takes those as well. */
+ * LIGHTBOX-INPUT with iptables, and with ipv6 = true those of ip6tables;
+ * with nftables, looked at with one process, both tables and the chain of
+ * --net proxy, which the setup that made it made with all of 0.8's others,
+ * and a setup before that did not; and with ipv6 = true the table ip6
+ * lightbox. Those of IPv6 where they can be made, also while a box cannot
+ * be given IPv6, as with forwarding off, so that a box of --ipv6 still
+ * running stays under them. A flush by a firewall service that loads its
+ * own rules takes those as well. */
 static bool firewall_present(void) {
     if (!cfg_global.firewall)
         return true;
@@ -2728,7 +2975,11 @@ static bool firewall_present(void) {
     }
     const char *jump[] = { "iptables", "-C", "FORWARD", "-j", "LIGHTBOX-FORWARD", NULL };
     const char *in_jump[] = { "iptables", "-C", "INPUT", "-j", "LIGHTBOX-INPUT", NULL };
-    return iptables_check(jump) == 0 && iptables_check(in_jump) == 0;
+    if (iptables_check(false, jump) != 0 || iptables_check(false, in_jump) != 0)
+        return false;
+    const char *jump6[] = { "ip6tables", "-C", "FORWARD", "-j", "LIGHTBOX-FORWARD", NULL };
+    const char *in_jump6[] = { "ip6tables", "-C", "INPUT", "-j", "LIGHTBOX-INPUT", NULL };
+    return ipv6_unmakeable() != NULL || (iptables_check(true, jump6) == 0 && iptables_check(true, in_jump6) == 0);
 }
 
 static bool host_network_ready(void) {
@@ -2784,22 +3035,25 @@ void ensure_cgroup2_for_start(void) {
 }
 
 /* LIGHTBOX-USER is the host's, made by lightbox: taken away with its jump
- * when it has no rule, and left with them when it has. */
-static void forget_user_chain(void) {
-    if (!lc_file_exists(tool_path_iptables()).value || !iptables_chain_exists("filter", "LIGHTBOX-USER"))
+ * when it has no rule, and left with them when it has; with six, that of
+ * ip6tables. */
+static void forget_user_chain(bool six) {
+    if (!lc_file_exists(xt_tool(six)).value || !iptables_chain_exists(six, "filter", "LIGHTBOX-USER"))
         return;
+    const char *name = six ? "ip6tables" : "iptables";
     static char rules[4096];
-    const char *list[] = { "iptables", "-S", "LIGHTBOX-USER", NULL };
-    if (run_cmd_capture_quiet(tool_path_iptables(), list, rules, sizeof(rules)) != 0 ||
+    const char *list[] = { name, "-S", "LIGHTBOX-USER", NULL };
+    if (run_cmd_capture_quiet(xt_tool(six), list, rules, sizeof(rules)) != 0 ||
         !streq(rules, "-N LIGHTBOX-USER\n")) {
-        print_str(STDOUT, "LIGHTBOX-USER has rules of this host's, and stays, with the jump to it from FORWARD\n");
+        print_str(STDOUT, six ? "LIGHTBOX-USER of ip6tables has rules of this host's, and stays, with the jump to it from FORWARD\n"
+                              : "LIGHTBOX-USER has rules of this host's, and stays, with the jump to it from FORWARD\n");
         return;
     }
-    const char *jump[] = { "iptables", "-D", "FORWARD", "-j", "LIGHTBOX-USER", NULL };
-    const char *drop[] = { "iptables", "-X", "LIGHTBOX-USER", NULL };
-    (void)iptables_delete_all(jump);
-    if (run_cmd_quiet(tool_path_iptables(), drop) == 0)
-        print_str(STDOUT, "Removed LIGHTBOX-USER, which had no rule\n");
+    const char *jump[] = { name, "-D", "FORWARD", "-j", "LIGHTBOX-USER", NULL };
+    const char *drop[] = { name, "-X", "LIGHTBOX-USER", NULL };
+    (void)iptables_delete_all(six, jump);
+    if (run_cmd_quiet(xt_tool(six), drop) == 0)
+        print_str(STDOUT, six ? "Removed LIGHTBOX-USER of ip6tables, which had no rule\n" : "Removed LIGHTBOX-USER, which had no rule\n");
 }
 
 void teardown_host(void) {
@@ -2808,8 +3062,10 @@ void teardown_host(void) {
     print_str(STDOUT, "Taking lightbox's host network away...\n");
 
     /* the firewall, whichever backend made it */
-    forget_iptables_chains(&net, true);
-    forget_user_chain();
+    forget_iptables_chains(&net, true, false);
+    forget_iptables_chains(&net, true, true);
+    forget_user_chain(false);
+    forget_user_chain(true);
     forget_nft_tables();
 
     if (bridge_present()) {

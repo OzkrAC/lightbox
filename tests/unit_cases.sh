@@ -2396,30 +2396,139 @@ add rule bridge lightbox output meta obrname "br7" ether type ip6 ip6 saddr fd3a
         END { exit bad }' || return 1
 }
 
-# The same table, loaded into a network namespace of a user namespace, as
-# setup loads it, twice, with traffic through it: this namespace the host,
-# with the bridge; a box of --ipv6 on it; and a stand-in for what is beyond
-# the host on 2001:db8:1::/64, which the boxes' addresses mean nothing to.
-t_nft_ip6_table_holds() {
+# The chains of ip6tables under firewall_backend = iptables, with ipv6 = true
+# (ROADMAP N.3): setup's text, as the table ip6 lightbox has it under
+# nftables. Into the bridge from beyond nothing new; out of it nothing from
+# a source not of subnet6; to the host from such a source, a box's
+# link-local one among them, neighbour discovery alone; for --net outside
+# the host's every address, anycast and multicast, and the ranges of IPv6
+# that are no one's on the internet, refused.
+t_firewall_setup_text6() {
+    got=$("$UNIT" firewall setup6 10.9.5.0/16 10.9.0.1 br7 true fd3a:91c2:7e05::/64)
+    want='*filter
+-F LIGHTBOX-FORWARD
+-A LIGHTBOX-FORWARD -i br7 -o br7 -j LIGHTBOX-LINKS
+-A LIGHTBOX-FORWARD -i br7 ! -o br7 ! -s fd3a:91c2:7e05::/64 -j DROP
+-A LIGHTBOX-FORWARD -i br7 ! -o br7 -j LIGHTBOX-EGRESS
+-A LIGHTBOX-FORWARD -i br7 -o br7 -j DROP
+-A LIGHTBOX-FORWARD -i br7 ! -o br7 -j ACCEPT
+-A LIGHTBOX-FORWARD -o br7 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A LIGHTBOX-FORWARD -o br7 -j DROP
+-F LIGHTBOX-INPUT
+-A LIGHTBOX-INPUT -i br7 -p ipv6-icmp --icmpv6-type neighbour-solicitation -j RETURN
+-A LIGHTBOX-INPUT -i br7 -p ipv6-icmp --icmpv6-type neighbour-advertisement -j RETURN
+-A LIGHTBOX-INPUT -i br7 ! -s fd3a:91c2:7e05::/64 -j DROP
+-A LIGHTBOX-INPUT -i br7 -j LIGHTBOX-EGRESS
+-F LIGHTBOX-OUTSIDE
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type LOCAL -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type LOCAL -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type ANYCAST -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type ANYCAST -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type MULTICAST -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -m addrtype --dst-type MULTICAST -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d ::/96 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d ::/96 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d ::ffff:0:0/96 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d ::ffff:0:0/96 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 64:ff9b::/96 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 64:ff9b::/96 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 64:ff9b:1::/48 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 64:ff9b:1::/48 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 100::/64 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 100::/64 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 2001::/32 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 2001::/32 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 2001:2::/48 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 2001:2::/48 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d 2002::/16 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d 2002::/16 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d fc00::/7 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d fc00::/7 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d fe80::/10 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d fe80::/10 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d fec0::/10 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d fec0::/10 -j REJECT --reject-with icmp6-adm-prohibited
+-A LIGHTBOX-OUTSIDE -d ff00::/8 -p tcp -j REJECT --reject-with tcp-reset
+-A LIGHTBOX-OUTSIDE -d ff00::/8 -j REJECT --reject-with icmp6-adm-prohibited
+COMMIT
+*nat
+-F LIGHTBOX-POSTROUTING
+-A LIGHTBOX-POSTROUTING -s fd3a:91c2:7e05::/64 ! -o br7 -j MASQUERADE
+COMMIT'
+    [ "$got" = "$want" ] || { printf '%s\n' "$got"; return 1; }
+    got=$("$UNIT" firewall setup6 10.0.0.0/24 10.0.0.1 br0 false fd3a:91c2:7e05::/64 | grep -c MASQUERADE)
+    [ "$got" = 0 ] || { echo "with ip_masq = false, MASQUERADE rules: $got"; return 1; }
+    # into as much as setup gives it, with a bridge's name as long as Linux takes
+    got=$("$UNIT" firewall setup6 10.0.0.0/24 10.0.0.1 abcdefghijklmno true fd3a:91c2:7e05::/64 | tail -n 1)
+    [ "$got" = COMMIT ] || { echo "with a bridge of 15 characters: $got"; return 1; }
+}
+
+# A box of --net outside and --ipv6 under iptables (ROADMAP N.3): its chain
+# in ip6tables, of the same name as in iptables, which LIGHTBOX-EGRESS jumps
+# to for its IPv6 address; no rule for its name servers, which are IPv4's.
+# An address that is not one as lightbox writes it is refused.
+t_firewall_egress_text6() {
+    got=$("$UNIT" firewall egress6 web fd3a:91c2:7e05::5)
+    want='*filter
+:LO-5ea0e1194872 - [0:0]
+-A LO-5ea0e1194872 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A LO-5ea0e1194872 -j LIGHTBOX-OUTSIDE
+-A LIGHTBOX-EGRESS -s fd3a:91c2:7e05::5 -j LO-5ea0e1194872
+COMMIT'
+    [ "$got" = "$want" ] || { printf '%s\n' "$got"; return 1; }
+    got=$("$UNIT" firewall egress web 10.0.0.5 | sed -n 2p)
+    [ "$got" = ':LO-5ea0e1194872 - [0:0]' ] || { echo "the chain of IPv4 is another: $got"; return 1; }
+    for a in 10.0.0.5 fd3a::05 FD3A::5 'fd3a::5 -j ACCEPT' ''; do
+        got=$("$UNIT" firewall egress6 web "$a")
+        [ "$got" = "too long" ] || { echo "$a was taken:"; printf '%s\n' "$got"; return 1; }
+    done
+}
+
+# The rules of IPv6, loaded into a network namespace of a user namespace as
+# setup loads them, twice, with traffic through them: this namespace the
+# host, with the bridge; a box of --ipv6 on it; and a stand-in for what is
+# beyond the host on 2001:db8:1::/64, which the boxes' addresses mean
+# nothing to. $1: nft, the table ip6 lightbox, or xt, the chains of
+# ip6tables (ROADMAP N.3).
+ip6_rules_hold() {
+    kind=$1
     [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
-    for tool in nft ip nsenter python3; do
+    for tool in ip nsenter python3; do
         command -v "$tool" >/dev/null 2>&1 || { echo "no $tool to try it with"; return 77; }
     done
     unshare -r --net -- bash -c 'ip link add lbt-try type bridge' 2>/dev/null ||
         { echo "a bridge cannot be made in a user namespace here"; return 77; }
-    probe='table ip6 lbtry {
-        chain p { type nat hook postrouting priority srcnat; masquerade; }
-        chain f { type filter hook forward priority filter; ct state established accept; meta l4proto tcp reject with tcp reset; reject with icmpv6 type admin-prohibited; }
-    }'
-    printf '%s\n' "$probe" | unshare -r --net -- nft -f - 2>/dev/null ||
-        { echo "nftables takes no table with NAT and rejects in a user namespace here: the kernel loads no module for one"; return 77; }
     dir=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
-    "$UNIT" firewall nft-setup6 10.9.0.0/24 10.9.0.1 lbt0 true fd3a:91c2:7e05::/64 |
-        sed -n '/^table ip6 lightbox/,/^table bridge lightbox/p' | sed '$d' > "$dir/rules"
-    # the box's element of ip6 lightbox, as start puts it in from its record
-    record=$(printf 'nftables\n10.9.0.124\nip6 fd3a:91c2:7e05::7c\nx')
-    "$UNIT" nftegress add "${record%x}" | grep ' ip6 ' > "$dir/outside"
-    [ -s "$dir/outside" ] || { echo "no element of ip6 lightbox from the record"; rm -rf -- "$dir"; return 1; }
+    if [ "$kind" = nft ]; then
+        command -v nft >/dev/null 2>&1 || { echo "no nft to try it with"; rm -rf -- "$dir"; return 77; }
+        probe='table ip6 lbtry {
+            chain p { type nat hook postrouting priority srcnat; masquerade; }
+            chain f { type filter hook forward priority filter; ct state established accept; meta l4proto tcp reject with tcp reset; reject with icmpv6 type admin-prohibited; }
+        }'
+        printf '%s\n' "$probe" | unshare -r --net -- nft -f - 2>/dev/null ||
+            { echo "nftables takes no table with NAT and rejects in a user namespace here: the kernel loads no module for one"
+              rm -rf -- "$dir"; return 77; }
+        "$UNIT" firewall nft-setup6 10.9.0.0/24 10.9.0.1 lbt0 true fd3a:91c2:7e05::/64 |
+            sed -n '/^table ip6 lightbox/,/^table bridge lightbox/p' | sed '$d' > "$dir/rules"
+        # the box's element of ip6 lightbox, as start puts it in from its record
+        record=$(printf 'nftables\n10.9.0.124\nip6 fd3a:91c2:7e05::7c\nx')
+        "$UNIT" nftegress add "${record%x}" | grep ' ip6 ' > "$dir/outside"
+    else
+        # ip6tables over nf_tables, which a user namespace may use where the
+        # kernel has the matches loaded; the legacy one with a lock of its own
+        x6=$(command -v ip6tables-nft || command -v ip6tables) &&
+            x6r=$(command -v ip6tables-nft-restore || command -v ip6tables-restore) ||
+            { echo "no ip6tables to try it with"; rm -rf -- "$dir"; return 77; }
+        export XTABLES_LOCKFILE="$dir/xtables.lock"
+        unshare -r --net -- sh -c '"$1" -A INPUT -m addrtype --dst-type LOCAL -m conntrack --ctstate ESTABLISHED -p tcp -j REJECT --reject-with tcp-reset &&
+            "$1" -A INPUT -p ipv6-icmp --icmpv6-type neighbour-solicitation -j REJECT --reject-with icmp6-adm-prohibited &&
+            "$1" -t nat -A POSTROUTING -j MASQUERADE' _ "$x6" 2>/dev/null ||
+            { echo "ip6tables takes no rules with addrtype, conntrack, NAT and rejects in a user namespace here: the kernel loads no module for them"
+              rm -rf -- "$dir"; return 77; }
+        "$UNIT" firewall setup6 10.9.0.0/24 10.9.0.1 lbt0 true fd3a:91c2:7e05::/64 > "$dir/rules"
+        "$UNIT" firewall egress6 x fd3a:91c2:7e05::7c > "$dir/outside"
+    fi
+    [ -s "$dir/rules" ] && [ -s "$dir/outside" ] || { echo "no rules, or no rules of the box's"; rm -rf -- "$dir"; return 1; }
     cat > "$dir/sock.py" <<'PYEND'
 import socket, sys
 mode, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -2444,7 +2553,7 @@ except OSError as e: print("error:", e.strerror)
 PYEND
     # shellcheck disable=SC2016     # the script is for the shell in the namespaces
     unshare -r --net -- bash -c '
-        U=$1 D=$2
+        U=$1 D=$2 K=$3 X6=$4 X6R=$5
         hold() { unshare --net -- sleep 60 >/dev/null 2>&1 </dev/null & echo $!; }
         box=$(hold); out=$(hold)
         for p in $box $out; do
@@ -2455,6 +2564,29 @@ PYEND
         done
         inbox() { nsenter -t "$box" -n "$@"; }
         inout() { nsenter -t "$out" -n "$@"; }
+        # as setup puts them in: the table; or the chains, their rules and
+        # the jumps to them
+        load() {
+            if [ "$K" = nft ]; then nft -f "$D/rules"; return; fi
+            for c in LIGHTBOX-USER LIGHTBOX-LINKS LIGHTBOX-EGRESS LIGHTBOX-OUTSIDE LIGHTBOX-INPUT LIGHTBOX-FORWARD; do
+                "$X6" -n -L "$c" >/dev/null 2>&1 || "$X6" -N "$c" || return 1
+            done
+            "$X6" -t nat -n -L LIGHTBOX-POSTROUTING >/dev/null 2>&1 || "$X6" -t nat -N LIGHTBOX-POSTROUTING || return 1
+            "$X6R" --noflush < "$D/rules" || return 1
+            "$X6" -C FORWARD -j LIGHTBOX-FORWARD 2>/dev/null || "$X6" -I FORWARD 1 -j LIGHTBOX-FORWARD || return 1
+            "$X6" -C INPUT -j LIGHTBOX-INPUT 2>/dev/null || "$X6" -I INPUT 1 -j LIGHTBOX-INPUT || return 1
+            "$X6" -t nat -C POSTROUTING -j LIGHTBOX-POSTROUTING 2>/dev/null ||
+                "$X6" -t nat -I POSTROUTING 1 -j LIGHTBOX-POSTROUTING
+        }
+        # a rule of the forward chain taken out, by a word of it
+        unrule() {
+            if [ "$K" = nft ]; then
+                nft delete rule ip6 lightbox forward handle "$(nft -a list chain ip6 lightbox forward | awk -v w="$1" "index(\$0, w) { print \$NF }")"
+            else
+                "$X6" -S LIGHTBOX-FORWARD | awk -v w="$2" "index(\$0, w) { sub(/^-A /, \"\"); print }" |
+                    while read -r rule; do eval "\"\$X6\" -D $rule"; done
+            fi
+        }
         bad=0
         step() { got=$("$U" rtnl "$@" 2>&1); [ "$got" = "result 0" ] || { echo "rtnl $*: $got"; bad=1; }; }
         ip link set lo up
@@ -2469,10 +2601,12 @@ PYEND
         inout ip link set lo up && inout ip addr add 2001:db8:2::1/128 dev lo
         inout ip addr add 2001:db8:1::2/64 dev eth0 nodad && inout ip link set eth0 up
         ip -6 route add default via 2001:db8:1::2 dev wan0
+        inout ip -6 route add fd3a:91c2:7e05::/64 via 2001:db8:1::1
         echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
-        nft -f "$D/rules" && nft -f "$D/rules" || { echo "nft does not take the table, twice"; bad=1; }
+        load && load || { echo "the rules are not taken, twice"; bad=1; }
         python3 -I "$D/sock.py" serve :: 8080 > "$D/host.peers" 2>&1 &
         inout python3 -I "$D/sock.py" serve :: 8080 > "$D/out.peers" 2>&1 &
+        inbox python3 -I "$D/sock.py" serve :: 8080 > "$D/box.peers" 2>&1 &
         i=0
         until inbox python3 -I "$D/sock.py" connect fd3a:91c2:7e05::1 8080 | grep -q connected; do
             i=$((i + 1)); [ $i -lt 20 ] || { echo "the host does not listen"; break; }; sleep 0.2
@@ -2488,28 +2622,43 @@ PYEND
         [ "$(tail -n 1 "$D/out.peers")" = 2001:db8:1::1 ] || { echo "   seen beyond from $(tail -n 1 "$D/out.peers"), not the host"; bad=1; }
         try "the host, at the gateway" fd3a:91c2:7e05::1 "" connected
         try "the host, at its link-local address" "$ll%eth0" "" dropped
+        # from beyond, to the box: nothing, and not for want of a route
+        got=$(inout python3 -I "$D/sock.py" connect fd3a:91c2:7e05::7c 8080)
+        printf "%-46s %s\n" "from beyond, to the box" "$got"
+        [ "$got" = dropped ] || { echo "   not dropped"; bad=1; }
+        unrule "iifname != \"lbt0\" drop" "FORWARD -o lbt0 -j DROP"
+        got=$(inout python3 -I "$D/sock.py" connect fd3a:91c2:7e05::7c 8080)
+        printf "%-46s %s\n" "from beyond, to the box, without its rule" "$got"
+        [ "$got" = connected ] || { echo "   not connected"; bad=1; }
+        load
         # a source of its own, as one of --privileged could give itself,
         # with a way back to it: dropped, and not for want of one
         inbox ip addr add fd3b::5/128 dev eth0 nodad; ip -6 route add fd3b::5 dev lbt0
         inout ip -6 route add fd3b::/16 via 2001:db8:1::1
         try "beyond, from fd3b::5" 2001:db8:2::1 fd3b::5 dropped
-        nft delete rule ip6 lightbox forward handle "$(nft -a list chain ip6 lightbox forward | awk "/saddr != fd3a/ { print \$NF }")"
+        unrule "saddr != fd3a" "! -s fd3a:91c2:7e05::/64"
         try "beyond, from fd3b::5, without its rule" 2001:db8:2::1 fd3b::5 connected
-        nft -f "$D/rules"
+        load
         inbox ip addr del fd3b::5/128 dev eth0
         echo "-- --net outside"
-        nft -f "$D/outside" || { echo "nft does not take the outside element"; bad=1; }
+        if [ "$K" = nft ]; then nft -f "$D/outside"; else "$X6R" --noflush < "$D/outside"; fi ||
+            { echo "the rules of the box of --net outside are not taken"; bad=1; }
         try "beyond the host" 2001:db8:2::1 "" connected
         try "the host, at the gateway" fd3a:91c2:7e05::1 "" reset
         try "the host, at its link-local address" "$ll%eth0" "" dropped
         try "6to4, refused" 2002::1 "" reset
         try "a unique local address, refused" fd99::1 "" reset
         kill $box $out $(jobs -p) 2>/dev/null
-        exit $bad' _ "$UNIT" "$dir"
+        exit $bad' _ "$UNIT" "$dir" "$kind" "${x6:-}" "${x6r:-}"
     rc=$?
     rm -rf -- "$dir"
     return $rc
 }
+
+t_nft_ip6_table_holds() { ip6_rules_hold nft; }
+
+# The same of the chains of ip6tables, under firewall_backend = iptables.
+t_ip6tables_rules_hold() { ip6_rules_hold xt; }
 
 # A container's links under nftables: a record of the pairs of ports, each
 # once, and from it the elements of the set, both ways of each pair. Removal
@@ -3963,6 +4112,9 @@ check 'setup'"'"'s rules: links between ports, out by any interface, masquerade 
 check 'nftables: setup'"'"'s two tables, flushed chains, a set of links that is kept' t_nft_setup_text
 check 'nftables: the table ip6 lightbox, and the bridge'"'"'s output, with ipv6 = true' t_nft_setup_text6
 check 'the table ip6 lightbox, loaded twice, holds a box'"'"'s IPv6 traffic as it says' t_nft_ip6_table_holds
+check 'iptables: the chains of ip6tables of setup, with ipv6 = true' t_firewall_setup_text6
+check 'iptables: the chain of ip6tables of a box of --net outside and --ipv6' t_firewall_egress_text6
+check 'the chains of ip6tables, loaded twice, hold a box'"'"'s IPv6 traffic as they say' t_ip6tables_rules_hold
 check '--net outside under iptables: a chain of the container'"'"'s own, its name servers and the rest refused' t_firewall_egress_text
 check '--net outside under nftables: a record of the address and name servers, and the sets'"'"' elements' t_nft_egress_text
 check '--net outside and --ipv6: the record'"'"'s IPv6 line, and the element of ip6 lightbox' t_nft_egress_ipv6

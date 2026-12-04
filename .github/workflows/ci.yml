@@ -82,6 +82,12 @@ jobs:
             '  chain p { type nat hook postrouting priority srcnat; masquerade; }' \
             '  chain f { type filter hook forward priority filter; ct state established accept; meta l4proto tcp reject with tcp reset; reject with icmpv6 type admin-prohibited; }' \
             '}' | sudo unshare --net nft -f - || echo "not loaded: the unit suite skips the case of the table ip6 lightbox"
+      # and of ip6tables' rules of the same, for the case of its chains
+      - name: Load the modules of ip6tables rules with addrtype, conntrack, NAT and rejects
+        run: |
+          sudo unshare --net sh -c 'ip6tables -A INPUT -m addrtype --dst-type LOCAL -m conntrack --ctstate ESTABLISHED -p tcp -j REJECT --reject-with tcp-reset &&
+            ip6tables -A INPUT -p ipv6-icmp --icmpv6-type neighbour-solicitation -j REJECT --reject-with icmp6-adm-prohibited &&
+            ip6tables -t nat -A POSTROUTING -j MASQUERADE' || echo "not loaded: the unit suite skips the case of the chains of ip6tables"
       - name: Build
         run: make CC=${{ matrix.cc }}
       - name: Check

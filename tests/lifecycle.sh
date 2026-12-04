@@ -96,6 +96,7 @@ OUTSIDE=192.0.2.1           # an address beyond it, in a namespace that stands f
 ALLOWED_CAPS=00000000200405fb   # ALLOWED_CAPS of lightbox.c as /proc/<pid>/status prints a set
 KIT=/lbt/busybox            # in every image: the suite's own busybox, to look at the network with
 BRNF=/proc/sys/net/bridge/bridge-nf-call-iptables
+BRNF6=/proc/sys/net/bridge/bridge-nf-call-ip6tables
 
 settings() { # after LIFECYCLE_T is known
     T=$LIFECYCLE_T
@@ -336,6 +337,11 @@ nothing_left() { # name
     fi
     if [ -n "$port" ] && { [ -e "$RUN/$1/egress" ] || iptables -n -L "LO-${port#vb-}" >/dev/null 2>&1; }; then
         echo "the firewall chain LO-${port#vb-} of its --net outside, or the record of it, is left"; bad=1
+    fi
+    # of ip6tables, for a box of --ipv6 (ROADMAP N.3); looked at with
+    # ip6tables-save, which makes no table where there is none
+    if [ -n "$port" ] && ip6tables-save 2>/dev/null | grep -q "^:L[BO]-${port#vb-} "; then
+        echo "a chain of ip6tables of its links or of its --net outside is left"; bad=1
     fi
     if [ -e "$C/$1/.ip" ] && nft list set ip lightbox outside 2>/dev/null | grep -qw "$(addr_of "$1")"; then
         echo "the nftables set of --net outside has its address"; bad=1
@@ -5247,6 +5253,121 @@ t_nft_routed_back() {
     [ "$sent" = 0 ]
 }
 
+# IPv6 for a box of --ipv6 (ROADMAP N.3), with firewall_backend = iptables,
+# the suite's own: setup with ipv6 = true refuses while bridged IPv6 does not
+# pass through ip6tables, and makes nothing of IPv6; then ip6tables has
+# lightbox's chains and the jumps to them, the same after a second setup. A
+# box of --net nat and one of --net outside reach the stand-in over IPv6,
+# masqueraded; the second is refused at once the host and the ranges that
+# are no one's on the internet, has a chain of ip6tables and an ip6 line in
+# its record, and neither after its stop. Two boxes of --ipv6 that are
+# linked reach each other over IPv6, and a third without a link reaches
+# neither, nor they it; where bridged IPv6 does not pass through ip6tables,
+# a box with a link is refused, and one of --ipv6 without. With ipv6 =
+# false again setup takes the chains of ip6tables away, and the bridge has
+# no IPv6.
+t_ipv6() {
+    need_nc || return 77
+    need_listeners || return 77
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    command -v ip6tables >/dev/null 2>&1 || { echo "ip6tables is not installed"; return 77; }
+    [ -w "$BRNF6" ] || { echo "br_netfilter is not loaded, and under iptables a box of --ipv6 does not start without it"; return 77; }
+    outside6 || { echo "the stand-in for the internet cannot be given IPv6"; return 1; }
+    local sub6=fd3a:91c2:7e05::/64 gw6=fd3a:91c2:7e05::1 said six before n a b c
+    xt6() { ip6tables-save | grep -v '^#' | sed 's/\[[0-9]*:[0-9]*\]//'; }
+    six_of() { alt_lb inspect "$1" | sed -n 's/^ip6: //p'; }
+    alt_conf ip6 'ipv6 = true' "subnet6 = $sub6" || return 1
+    echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+    echo 0 > "$BRNF6"
+    said=$(alt_lb setup 2>&1) && { echo "setup took ipv6 = true with bridged IPv6 not through ip6tables"; return 1; }
+    printf '%s\n' "$said" | head -n 1
+    case $said in *'switches over IPv6 does not pass through ip6tables'*) ;; *) printf '%s\n' "$said"; return 1 ;; esac
+    ! xt6 | grep -q LIGHTBOX || { echo "the setup it refused made chains of ip6tables"; return 1; }
+    echo 1 > "$BRNF6"
+    alt_lb setup >"$OUT/ip6.setup" 2>&1 || { cat "$OUT/ip6.setup"; return 1; }
+    ip6tables -C FORWARD -j LIGHTBOX-USER && ip6tables -C FORWARD -j LIGHTBOX-FORWARD &&
+        ip6tables -C INPUT -j LIGHTBOX-INPUT && ip6tables -t nat -C POSTROUTING -j LIGHTBOX-POSTROUTING ||
+        { echo "the jumps to lightbox's chains of ip6tables are not there"; return 1; }
+    said=$(ip -o -6 addr show dev "$BR" scope global | awk '{ print $4 }')
+    echo "the bridge: $said"
+    [ "$said" = "$gw6/64" ] || { echo "the bridge is not the gateway of subnet6"; return 1; }
+    before=$(xt6)
+    alt_lb setup >/dev/null 2>&1 && [ "$(xt6)" = "$before" ] || { echo "a second setup changed what the first made"; return 1; }
+    LIGHTBOX_CONFIG="$ALT_CONF" box n6nat --net nat --ipv6 && LIGHTBOX_CONFIG="$ALT_CONF" box n6out --ipv6 || return 1
+    for n in n6nat n6out; do with_alt_start "$n" >/dev/null || return 1; done
+    answered n6nat "$OUTSIDE6" && answered n6nat "$gw6" ||
+        { echo "the box of --net nat and --ipv6 does not reach the stand-in and the host over IPv6"; return 1; }
+    answered n6out "$OUTSIDE6" || { echo "the box of --net outside and --ipv6 does not reach the stand-in"; return 1; }
+    # the host; a unique local address, 6to4 and NAT64, each beyond the host
+    for a in "$gw6" fd99::1 2002:c000:201::1 64:ff9b::c000:201; do
+        rejected n6out "$a" || { echo "$a was not refused at once"; return 1; }
+    done
+    six=$(six_of n6out)
+    echo "the record of n6out: $(paste -sd'|' "$RUN/n6out/egress")"
+    [ "$(sed -n 2p "$RUN/n6out/egress")" = "ip6 $six" ] && ip6tables -S LIGHTBOX-EGRESS | grep -q -- "-s $six/128 -j LO-" ||
+        { echo "no ip6 line in the record, or no jump of ip6tables for $six"; return 1; }
+    alt_lb stop n6out >/dev/null && nothing_left n6out || return 1
+    ! ip6tables -S LIGHTBOX-EGRESS | grep -q -- "-s $six/128" || { echo "LIGHTBOX-EGRESS of ip6tables keeps $six"; return 1; }
+    # links, over IPv6 as over IPv4
+    LIGHTBOX_CONFIG="$ALT_CONF" box l6a --net nat --ipv6 --link l6b && LIGHTBOX_CONFIG="$ALT_CONF" box l6b --net nat --ipv6 &&
+        LIGHTBOX_CONFIG="$ALT_CONF" box l6c --net nat --ipv6 || return 1
+    for n in l6b l6a l6c; do with_alt_start "$n" >/dev/null || return 1; done
+    a=$(six_of l6a) b=$(six_of l6b) c=$(six_of l6c)
+    reaches l6a "$b" && reaches l6b "$a" || { echo "linked boxes do not reach each other over IPv6"; return 1; }
+    ! reaches l6c "$a" && ! reaches l6c "$b" || { echo "a box without a link reached a linked one over IPv6"; return 1; }
+    ! reaches l6a "$c" || { echo "a linked box reached one it has no link to over IPv6"; return 1; }
+    alt_lb stop l6a >/dev/null && nothing_left l6a || return 1
+    # where bridged IPv6 does not pass through ip6tables: a box with a link,
+    # one without --ipv6 too, and a box of --ipv6 without one
+    echo 0 > "$BRNF6"
+    LIGHTBOX_CONFIG="$ALT_CONF" box l6d --net nat --link l6b || return 1
+    said=$(with_alt_start l6d 2>&1) && { echo "a box with a link started with bridged IPv6 not through ip6tables"; return 1; }
+    printf '%s\n' "$said" | head -n 1
+    case $said in *"'l6d' has links, and ipv6 = true in lightbox.conf"*'bridge-nf-call-ip6tables=1'*) ;;
+        *) printf '%s\n' "$said"; return 1 ;; esac
+    said=$(with_alt_start n6out 2>&1) && { echo "a box of --ipv6 started with bridged IPv6 not through ip6tables"; return 1; }
+    printf '%s\n' "$said" | head -n 1
+    case $said in *"'n6out' has --ipv6, and IPv6 cannot be given it here: firewall_backend = iptables"*) ;;
+        *) printf '%s\n' "$said"; return 1 ;; esac
+    nothing_left l6d && nothing_left n6out || return 1
+    echo 1 > "$BRNF6"
+    for n in n6nat l6b l6c; do alt_lb stop "$n" >/dev/null || return 1; done
+    alt_conf ip6off || return 1
+    alt_lb setup >"$OUT/ip6off.setup" 2>&1 || { cat "$OUT/ip6off.setup"; return 1; }
+    ! xt6 | grep -q 'LIGHTBOX-\(FORWARD\|INPUT\|LINKS\|EGRESS\|OUTSIDE\|POSTROUTING\)' ||
+        { echo "setup with ipv6 = false left lightbox's chains of ip6tables:"; xt6 | grep LIGHTBOX; return 1; }
+    [ "$(cat "/proc/sys/net/ipv6/conf/$BR/disable_ipv6")" = 1 ] && [ -z "$(ip -o -6 addr show dev "$BR")" ] ||
+        { echo "the bridge has IPv6 with ipv6 = false: $(ip -o -6 addr show dev "$BR")"; return 1; }
+}
+
+# Under iptables, what a box sends another one it has no link to through
+# the gateway, over IPv6, as one of --privileged can with a route of its
+# own (ROADMAP N.3): the host routes it back into the bridge, and
+# LIGHTBOX-FORWARD of ip6tables drops it, as what goes in by the bridge and
+# out by it that no link accepts. Counted by rules of the suite's own: the
+# host forwards it, and none of it goes out.
+t_ipv6_routed_back() {
+    [ -e /proc/sys/net/ipv6/conf ] || { echo "this kernel runs without IPv6"; return 77; }
+    command -v ip6tables >/dev/null 2>&1 || { echo "ip6tables is not installed"; return 77; }
+    [ -w "$BRNF6" ] || { echo "br_netfilter is not loaded, and under iptables a box of --ipv6 does not start without it"; return 77; }
+    local gw6=fd3a:91c2:7e05::1 a b forwarded sent
+    alt_conf ip6back 'ipv6 = true' 'subnet6 = fd3a:91c2:7e05::/64' || return 1
+    echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+    alt_lb setup >"$OUT/ip6back.setup" 2>&1 || { cat "$OUT/ip6back.setup"; return 1; }
+    LIGHTBOX_CONFIG="$ALT_CONF" PLAIN=1 box rbpriv --net nat --ipv6 --privileged &&
+        LIGHTBOX_CONFIG="$ALT_CONF" box rbother --net nat --ipv6 || return 1
+    with_alt_start rbpriv >/dev/null && with_alt_start rbother >/dev/null || return 1
+    a=$(alt_lb inspect rbpriv | sed -n 's/^ip6: //p') b=$(alt_lb inspect rbother | sed -n 's/^ip6: //p')
+    ip6tables -I FORWARD 1 -s "$a" -d "$b" && ip6tables -t mangle -I POSTROUTING 1 -s "$a" -d "$b" || return 1
+    sh_in rbpriv "$KIT ip -6 route add $b/128 via $gw6 dev eth0 && $KIT nc -w 2 $b 9 </dev/null" 2>&1 | tail -n 2
+    forwarded=$(ip6tables -v -x -n -L FORWARD 1 | awk '{ print $1 }')
+    sent=$(ip6tables -t mangle -v -x -n -L POSTROUTING 1 | awk '{ print $1 }')
+    ip6tables -D FORWARD -s "$a" -d "$b"; ip6tables -t mangle -D POSTROUTING -s "$a" -d "$b"
+    echo "from $a to $b: forwarded by the host ${forwarded:-?}, sent on ${sent:-?}"
+    [ "${forwarded:-0}" -gt 0 ] || { echo "the host did not route it back: nothing to see"; return 1; }
+    [ "$sent" = 0 ]
+}
+
 # Can this host have lightbox's tables: nft, and nf_tables with the bridge
 # family and its meta match, in this network namespace?
 nft_ok() {
@@ -5604,6 +5725,12 @@ teardown() {
     # and what a case of --ipv6 turned on, as setup with ipv6 = false leaves it
     echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
     echo 1 > "/proc/sys/net/ipv6/conf/$BR/disable_ipv6"
+    # and its chains of ip6tables under iptables: this namespace has no
+    # other rules of IPv6
+    if ip6tables-save 2>/dev/null | grep -q LIGHTBOX; then
+        for p in filter nat; do ip6tables -t "$p" -F; ip6tables -t "$p" -X; done
+    fi
+    [ -w "$BRNF6" ] && echo 1 > "$BRNF6"
     nsenter -t "$(cat "$T/outside")" -n ip route del "$SUBNET"
     [ -w "$BRNF" ] && echo 1 > "$BRNF"
     find "$C" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
@@ -5877,6 +6004,8 @@ if [ "$MODE" = inside ]; then
     check 'nftables: linked containers reach each other without br_netfilter, a third neither' t_nft_links_without_brnf
     check 'nftables: a container of --net outside reaches the outside and its name server, and nothing else' t_nft_net_outside
     check 'nftables: a container of --net proxy reaches its proxy and nothing else' t_nft_net_proxy
+    check 'iptables: a box of --ipv6 has IPv6 under the rules of its --net and its links, and others none' t_ipv6
+    check 'iptables: what the host routes back into the bridge from a box'"'"'s IPv6 address is dropped' t_ipv6_routed_back
     check 'nftables: a box of --ipv6 has IPv6 under the rules of its --net, and others none' t_nft_ipv6
     check 'nftables: what the host routes back into the bridge from a box'"'"'s address is dropped' t_nft_routed_back
     check 'nftables: a start puts in its links with one process'          t_nft_one_process
