@@ -1582,13 +1582,22 @@ again()      { [ "$(state_of "$1")" = running ] && [ "$(pid_of "$1")" != "$2" ];
 # after, and it is no longer started at boot.
 t_restart_always() {
     local pid mon new said
-    up ra --restart always || return 1
+    box ra --restart always || return 1
+    # started from the directory of its settings, which it names from there:
+    # the monitor leaves that directory for /, and its restart finds them
+    # all the same (ROADMAP M.4)
+    (cd "${LIGHTBOX_CONFIG%/*}" && export LIGHTBOX_CONFIG="${LIGHTBOX_CONFIG##*/}" && start ra) || return 1
     [ -e "$C/ra/.boot" ] || { echo "a box of always that runs is not marked to start at boot"; return 1; }
     pid=$(pid_of ra)
     mon=$(monitor_of ra)
     wait_until 2 monitor_holds "$mon" "$C/ra/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' \
         '/memfd:lightbox (deleted)' pipe pipe ||
         { echo "the monitor's descriptors: $(monitor_fds "$mon")"; echo "the monitor holds more, or not the sealed copy"; return 1; }
+    # in the mount namespace start was run in, and not in the one start made
+    # a --userns box's root in, where a restart cannot make it again
+    [ "$(readlink "/proc/$mon/ns/mnt")" = "$(readlink /proc/self/ns/mnt)" ] ||
+        { echo "the monitor is not in the mount namespace its start was run in"; return 1; }
+    [ "$(readlink "/proc/$mon/cwd")" = / ] || { echo "the monitor's directory: $(readlink "/proc/$mon/cwd")"; return 1; }
     kill -KILL "$pid"
     wait_until 10 again ra "$pid" || { echo "state: $(state_of ra)"; tail -n 5 "$C/ra/console.log"; return 1; }
     settled ra || return 1
@@ -1630,7 +1639,11 @@ t_restart_on_failure() {
     wait_until 15 quietly_cleared rf exited || { nothing_left rf; echo "state: $(state_of rf)"; return 1; }
     sleep 2
     [ "$(state_of rf)" = exited ] || { echo "an end with 0 was followed by a restart: $(state_of rf)"; return 1; }
-    start rf || return 1
+    # started with --config of a path from where it was run, which its
+    # monitor leaves: its restart reads the same file (ROADMAP M.4)
+    (cd "${LIGHTBOX_CONFIG%/*}" && lb --config "${LIGHTBOX_CONFIG##*/}" start rf >"$OUT/rf.start" 2>&1 </dev/null) ||
+        { cat "$OUT/rf.start"; return 1; }
+    settled rf || return 1
     pid=$(pid_of rf)
     kill -KILL "$pid"
     wait_until 10 again rf "$pid" || { echo "state: $(state_of rf)"; tail -n 5 "$C/rf/console.log"; return 1; }
@@ -3092,7 +3105,7 @@ printed by the service" ] || { echo "logs -f showed:"; cat "$OUT/logged.followed
 # it, looked at while it writes and after; logs shows the newest lines, and
 # the file of the monitor's that console.log.1 is made from is gone.
 t_log_is_capped() {
-    local most=0 now i
+    local most=0 shown=0 now i
     box capped --log-size 1M || return 1
     hook capped <<'EOF'
 (yes 'a line of a service that writes and writes' | head -c 1000000000
@@ -3100,17 +3113,24 @@ t_log_is_capped() {
 EOF
     start capped || return 1
     sizes() { cat "$C/capped/console.log" "$C/capped/console.log.1" 2>/dev/null | wc -c; }
-    for i in $(seq 1 600); do
+    # logs, while the box writes and its log rotates many times a second,
+    # shows the log as it was asked for, and ends: never more than the cap
+    for i in $(seq 1 300); do
         now=$(sizes)
         [ "$now" -le "$most" ] || most=$now
-        lb logs capped 2>/dev/null | tail -n 1 | grep -qx 'the last line' && break
+        lb logs capped > "$OUT/capped.logs" 2>/dev/null
+        now=$(wc -c < "$OUT/capped.logs")
+        [ "$now" -le "$shown" ] || shown=$now
+        tail -n 1 "$OUT/capped.logs" | grep -qx 'the last line' && break
         sleep 0.2
     done
-    lb logs capped | tail -n 1 | grep -qx 'the last line' || { echo "the service did not write all of it within 120 s"; return 1; }
+    lb logs capped | tail -n 1 | grep -qx 'the last line' ||
+        { echo "the service did not write all of it within 60 s; logs showed at most $shown bytes"; return 1; }
     now=$(sizes)
     [ "$now" -le "$most" ] || most=$now
     ls -l "$C/capped"
-    echo "at most $most bytes on disk while it wrote 1 GB; $now at the end"
+    echo "at most $most bytes on disk while it wrote 1 GB; $now at the end; logs showed at most $shown bytes"
+    [ "$shown" -le 1048576 ] || { echo "logs showed more than the log keeps"; return 1; }
     [ "$most" -le 1048576 ] && [ "$(wc -c < "$C/capped/console.log")" -le 524288 ] &&
         [ "$(wc -c < "$C/capped/console.log.1")" -le 524288 ] || { echo "more than its log_size of 1M"; return 1; }
     [ ! -e "$C/capped/console.log.1.new" ] || { echo "the copy of the rotation is left"; return 1; }

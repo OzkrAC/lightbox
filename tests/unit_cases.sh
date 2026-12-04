@@ -5451,15 +5451,20 @@ check 'logs takes the stamps away, in any pieces, and --since shows the lines fr
 # init in a PID namespace of a user namespace of its own: what the hook said
 # is there when start would ask for it, the log is held while init runs and
 # let go once all is written, both files stay under half of the cap with each
-# line stamped, and the monitor keeps the log alone of it all.
+# line stamped, and the monitor keeps the log alone of it all. The service
+# writes once the log has been read as start would read it, which the
+# harness says by record.asked, and says by record.done that it has: what
+# the hook said is not rotated away before it is looked for.
 relay_stop() {
     local said
     cat > "$D/hook" <<'HOOK'
 #!/bin/sh
 echo printed by the hook
 echo complained by the hook >&2
-(i=0; while [ $i -lt 300 ]; do echo "a line of the service, number $i, which fills the log to its cap"; i=$((i + 1)); done
- echo "the service's last line") &
+d=${0%/*}
+(while [ ! -e "$d/record.asked" ]; do sleep 0.05; done
+ i=0; while [ $i -lt 300 ]; do echo "a line of the service, number $i, which fills the log to its cap"; i=$((i + 1)); done
+ echo "the service's last line"; : > "$d/record.done") &
 HOOK
     chmod +x "$D/hook"
     : > "$D/log"
@@ -5477,7 +5482,7 @@ complained by the hook' ] || { echo "the hook's lines are not in the log when st
         { echo "a line without its stamp"; return 1; }
     [ "$(stat -c %a "$D/log.1")" = 600 ] || { echo "console.log.1 has mode $(stat -c %a "$D/log.1")"; return 1; }
 }
-t_relay() {
+t_log_relay() {
     unshare -r --pid --fork true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
     D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
     ( relay_stop )
@@ -5485,7 +5490,7 @@ t_relay() {
     rm -rf -- "$D"
     return $rc
 }
-check 'the monitor writes the log from a pipe, stamped and capped, and holds it until all is written' t_relay
+check 'the monitor writes the log from a pipe, stamped and capped, and holds it until all is written' t_log_relay
 
 # With its monitor killed, init writes the log (ROADMAP M.3): it says so, on a
 # line of its own, and what its service writes after is there; it still
@@ -5507,7 +5512,7 @@ HOOK
     [ "$after" -ge 3 ] || { echo "$after lines of the service after init took the log over"; return 1; }
     printf '%s\n' "$said" | grep -qx 'init ended' && printf '%s\n' "$said" | grep -qx 'the log is written'
 }
-t_relay_without_its_monitor() {
+t_log_relay_without_its_monitor() {
     unshare -r --pid --fork true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
     D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
     ( relay_killed )
@@ -5515,6 +5520,6 @@ t_relay_without_its_monitor() {
     rm -rf -- "$D"
     return $rc
 }
-check 'with its monitor killed, init writes the log, says so, and still ends when asked' t_relay_without_its_monitor
+check 'with its monitor killed, init writes the log, says so, and still ends when asked' t_log_relay_without_its_monitor
 
 summary unit

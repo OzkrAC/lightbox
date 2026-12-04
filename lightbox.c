@@ -2187,6 +2187,10 @@ struct child_args {
     int          prefix;
     uint32_t     gateway;                   /* the bridge's, eth0's default route */
     int          stop_grace;                /* seconds the container gets to end, unless a stop says otherwise */
+    /* The mount namespace start was run in, where start made the root of a
+     * --userns box in one of its own: the monitor goes back to it once init
+     * is cloned (M.2); -1: start has no other. */
+    int32_t      host_mnt_fd;
     bool         can_restart;               /* the monitor holds restart_fd, a sealed copy of lightbox (M.2) */
     int32_t      restart_fd;
     int          restarts;                  /* the restarts in a row this start is the last of */
@@ -4281,6 +4285,34 @@ static bool monitor_run_start(const struct child_args *ca, struct log_writer *lo
  * away, under the box's lock: a start that this monitor ran after that finds
  * the record gone, and leaves the box as that command left it.
  */
+/* The settings a restart is run with, --config's and LIGHTBOX_CONFIG's,
+ * made absolute against the directory start was run in, which the monitor
+ * leaves (ROADMAP M.4); empty: as given. */
+static char restart_config[MAX_PATH];
+static char restart_config_env[sizeof("LIGHTBOX_CONFIG=") + MAX_PATH];
+
+/* Before the monitor goes to /: a relative path of the settings is made one
+ * from /, by the directory it leaves. One that cannot be is left as it was
+ * given, and the restart then says it cannot read the settings. */
+static void monitor_settings_from_root(void) {
+    const char *given = caller_argv && caller_argv[0] && caller_argv[1] && streq(caller_argv[1], "--config")
+                        ? caller_argv[2] : NULL;
+    const char *from_env = env_get(caller_env, "LIGHTBOX_CONFIG");
+    if ((!given || given[0] == '/') && (!from_env || !from_env[0] || from_env[0] == '/'))
+        return;
+    char cwd[MAX_PATH];
+    lc_sysret n = lc_kernel_readlinkat(AT_FDCWD, "/proc/self/cwd", cwd, sizeof(cwd) - 1);
+    if (n <= 0 || cwd[0] != '/')
+        return;
+    cwd[n] = '\0';
+    char path[MAX_PATH];
+    if (given && given[0] != '/' && !lc_path_join(path, sizeof(path), cwd, given).error)
+        (void)str_copy(restart_config, path, sizeof(restart_config));
+    if (from_env && from_env[0] && from_env[0] != '/' && !lc_path_join(path, sizeof(path), cwd, from_env).error &&
+        LC_FORMAT(restart_config_env, sizeof(restart_config_env), "LIGHTBOX_CONFIG=", path).error)
+        restart_config_env[0] = '\0';
+}
+
 [[noreturn]] static void monitor_restart(const struct child_args *ca, struct monitor_end *end) {
     static char *argv[6], *env[256];
     static char mark[sizeof(RESTART_MARK) + 16];
@@ -4290,15 +4322,18 @@ static bool monitor_run_start(const struct child_args *ca, struct log_writer *lo
     argv[a++] = lightbox;
     if (caller_argv && caller_argv[0] && caller_argv[1] && streq(caller_argv[1], "--config") && caller_argv[2]) {
         argv[a++] = config_option;
-        argv[a++] = caller_argv[2];
+        argv[a++] = restart_config[0] ? restart_config : caller_argv[2];
     }
     argv[a++] = start;
     argv[a++] = (char *)(uintptr_t)end->name;
     argv[a] = NULL;
-    size_t n = 0, head = sizeof(RESTART_MARK) - 1;
+    size_t n = 0, head = sizeof(RESTART_MARK) - 1, config_head = sizeof("LIGHTBOX_CONFIG=") - 1;
     for (size_t i = 0; caller_env && caller_env[i] && n < 254; i++) {
-        if (!lc_string_starts_with(caller_env[i], lc_string_length(caller_env[i]), RESTART_MARK, head))
-            env[n++] = caller_env[i];
+        size_t len = lc_string_length(caller_env[i]);
+        if (lc_string_starts_with(caller_env[i], len, RESTART_MARK, head))
+            continue;
+        env[n++] = restart_config_env[0] && lc_string_starts_with(caller_env[i], len, "LIGHTBOX_CONFIG=", config_head)
+                   ? restart_config_env : caller_env[i];
     }
     if (LC_FORMAT(mark, sizeof(mark), RESTART_MARK, self).error)
         lc_kernel_exit(failure_status);
@@ -4469,6 +4504,22 @@ static void monitor_until_start_done(struct monitor_relay *relay, int32_t contro
         started[0] = '\0';
     lc_sysret pidfd = lc_kernel_pidfd_open((int32_t)pid, 0);
 
+    /* Init is cloned: the monitor goes back to the mount namespace start was
+     * run in. A --userns box's root is made in one of start's own, which
+     * init's is a copy of: a restart run from there would find the root
+     * idmapped already, which the kernel does not idmap again (M.2), and the
+     * monitor would hold the box's mounts there as long as it runs. And it
+     * goes to /, where it holds no file system busy (M.4), as setns puts it
+     * there in any case: the settings a restart reads are found from there. */
+    if (ca->can_restart)
+        monitor_settings_from_root();
+    bool left_start_ns = true;
+    if (ca->host_mnt_fd >= 0) {
+        left_start_ns = lc_kernel_setns(ca->host_mnt_fd, CLONE_NEWNS) >= 0;
+        lc_kernel_close_file(ca->host_mnt_fd);
+    }
+    (void)lc_kernel_chdir("/");
+
     /* its standard streams nobody's, and of start's descriptors the control
      * pipe and the container's log alone: its own of the log, with the read
      * end of the box's pipe and the pipe whose end init holds; init's
@@ -4498,6 +4549,9 @@ static void monitor_until_start_done(struct monitor_relay *relay, int32_t contro
     } else {
         relay.log = (struct log_writer){ .fd = -1, .at_line_start = true };
     }
+    if (!left_start_ns)
+        log_say(&relay.log, "the container's monitor cannot leave the mount namespace of its start: "
+                            "a restart of it will not find its root");
     uint64_t no_signals = 0;
     lc_kernel_set_signal_mask(LC_SIG_SETMASK, &no_signals, NULL);
     (void)lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
@@ -5989,7 +6043,7 @@ static void start_one(const char *name, int hook_wait) {
     char err_buf[96];
     int exit_code = 1;
     bool hook_failed = false;
-    int32_t null_fd = -1, log_fd = -1, exit_fd = -1, relay_fd = -1;
+    int32_t null_fd = -1, log_fd = -1, exit_fd = -1, relay_fd = -1, host_mnt_fd = -1;
     struct init_link init = INIT_LINK_NONE;
     struct start_report report = { 0, 0 };
     int stop_signal = 0;
@@ -6063,6 +6117,13 @@ static void start_one(const char *name, int hook_wait) {
      * overlay on it. Init finds it mounted; nothing changes on the host. */
     if (config.userns) {
         char lower[MAX_PATH];
+        /* the one it was run in, for the monitor to go back to */
+        lc_sysret mnt = lc_kernel_open_file("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC, 0);
+        if (mnt < 0) {
+            start_err = "failed to open the start's mount namespace";
+            goto fail_start;
+        }
+        host_mnt_fd = (int32_t)mnt;
         if (lc_kernel_unshare(CLONE_NEWNS) < 0 || lc_kernel_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) {
             start_err = "failed to give the start a mount namespace of its own";
             goto fail_start;
@@ -6118,6 +6179,7 @@ static void start_one(const char *name, int hook_wait) {
         .null_fd = null_fd,
         .log_fd = log_fd,
         .relay_fd = relay_fd,
+        .host_mnt_fd = host_mnt_fd,
         .log_path = log_path,
         .log_half = log_cap == UINT64_MAX ? 0 : log_cap / 2,
         .exit_fd = exit_fd,
@@ -6155,6 +6217,10 @@ static void start_one(const char *name, int hook_wait) {
     close_container_streams(&null_fd, &log_fd);     /* init has its own copies */
     lc_kernel_close_file(relay_fd);                 /* and the monitor its own */
     relay_fd = -1;
+    if (host_mnt_fd >= 0) {
+        lc_kernel_close_file(host_mnt_fd);          /* the monitor's alone */
+        host_mnt_fd = -1;
+    }
     close_volumes(userns_volumes, nuserns_volumes);
     lc_kernel_close_file(exit_fd);
     exit_fd = -1;
@@ -6394,6 +6460,8 @@ fail_start:
     close_container_streams(&null_fd, &log_fd);
     if (relay_fd >= 0)
         lc_kernel_close_file(relay_fd);
+    if (host_mnt_fd >= 0)
+        lc_kernel_close_file(host_mnt_fd);
     if (exit_fd >= 0)
         lc_kernel_close_file(exit_fd);
     if (start_err) {

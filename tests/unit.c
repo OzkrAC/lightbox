@@ -901,7 +901,7 @@ static void unit_init(const char *how, bool confined, int seconds, const char *s
         .starter_signals = signal_fd,
         .null_fd = null_fd,
         .log_fd = log_fd,
-        .relay_fd = -1,
+        .relay_fd = -1, .host_mnt_fd = -1,
         .exit_fd = exit_fd,
         .name = "unit",
         .root = "/",
@@ -1633,7 +1633,7 @@ int main(int argc, char **argv, char **envp) {
         struct init_link link = INIT_LINK_NONE;
         struct child_args ca = {
             .starter_signals = signal_fd, .null_fd = null_fd, .log_fd = log_fd, .relay_fd = (int32_t)relay_fd,
-            .log_path = log, .log_half = (uint64_t)half.value, .exit_fd = -1, .name = record, .root = "/",
+            .host_mnt_fd = -1, .log_path = log, .log_half = (uint64_t)half.value, .exit_fd = -1, .name = record, .root = "/",
             .hook = argv[4], .stop_grace = 2, .privileged = 1,
         };
         const char *failed = init_spawn_monitored(&link, &ca, CLONE_NEWPID, unit_init_child, unit_monitor_ended, NULL);
@@ -1655,6 +1655,17 @@ int main(int argc, char **argv, char **envp) {
         put("the log when start would have asked for it:\n");
         put_log(log);
         put(log_wait_written(log, 200) ? "the log is not held while init runs\n" : "the log is held while init runs\n");
+        /* a service of the hook's that waits for <record>.asked, and makes
+         * <record>.done once it has written all it writes */
+        char flag[MAX_PATH];
+        if (!kill_monitor && !LC_FORMAT(flag, sizeof(flag), record, ".asked").error) {
+            lc_sysret made = lc_kernel_open_file(flag, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+            if (made >= 0)
+                lc_kernel_close_file((int32_t)made);
+            if (!LC_FORMAT(flag, sizeof(flag), record, ".done").error)
+                for (int i = 0; i < 100 && !lc_file_exists(flag).value; i++)
+                    lc_time_sleep_milliseconds(100);
+        }
         int32_t pid = link.pid;
         lc_sysret pidfd = lc_kernel_pidfd_open(pid, 0);
         char path[64], status[512];
@@ -2084,7 +2095,7 @@ int main(int argc, char **argv, char **envp) {
         if (!parse_duration_ms(argv[3], &config.ttl_ms))
             return 2;
         struct init_link link = INIT_LINK_NONE;
-        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2],
+        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .host_mnt_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2],
                                  .config = &config, .stop_grace = 0 };
         int64_t began = lc_time_boottime_ms();
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, NULL);
@@ -2122,7 +2133,7 @@ int main(int argc, char **argv, char **envp) {
     if (argc == 4 && streq(argv[1], "monitor-cgroup")) {
         /* a cgroup the monitor cannot go into: start is told, and no init is cloned */
         struct init_link link = INIT_LINK_NONE;
-        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
+        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .host_mnt_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, argv[3]);
         put_line("said ", failed ? failed : "nothing: init was cloned");
         lc_wait_status status;
@@ -2138,7 +2149,7 @@ int main(int argc, char **argv, char **envp) {
     if (argc == 3 && streq(argv[1], "monitor")) {
         /* init_spawn_monitored with a child that waits to be killed */
         struct init_link link = INIT_LINK_NONE;
-        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
+        struct child_args ca = { .null_fd = -1, .log_fd = -1, .relay_fd = -1, .host_mnt_fd = -1, .exit_fd = -1, .starter_signals = -1, .name = argv[2] };
         const char *failed = init_spawn_monitored(&link, &ca, 0, unit_sleeper, unit_monitor_ended, NULL);
         if (failed)
             die2("unit: ", failed);

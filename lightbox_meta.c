@@ -217,6 +217,11 @@ static void show_container_log(const char *name, bool follow, const char *since,
             if (emptied) {
                 inode = log_show_older(older, offset, &filter);
                 offset = 0;
+                /* without -f, the log as it was asked for is shown: what
+                 * came after the rotation is newer than that, and a box
+                 * that writes fast rotates again before it is read */
+                if (!follow)
+                    break;
                 continue;
             }
         }
