@@ -73,6 +73,30 @@ jobs:
             dpkg-deb --contents dist/lightbox_*.deb
           } 2>&1 | tee "$RUNNER_TEMP/package.log"
           .github/annotate.sh notice ".deb (${{ matrix.arch }})" "$RUNNER_TEMP/package.log" 80
+      # lightbox-dbgsym: the binary's debugging symbols, which dh_strip takes
+      # out of it and files under its build ID, where a debugger finds them.
+      # Ubuntu's debhelper makes it a .ddeb. The file under the build ID of
+      # the binary in the .deb holds its DWARF and its symbol table, and the
+      # binary holds neither.
+      - name: The package of debugging symbols
+        run: |
+          trap 'echo "::error title=lightbox-dbgsym (${{ matrix.arch }})::this failed: $BASH_COMMAND"' ERR
+          dpkg-deb --info dist/lightbox-dbgsym_*.ddeb
+          dpkg-deb --contents dist/lightbox-dbgsym_*.ddeb
+          tmp=$(mktemp -d)
+          dpkg-deb -x dist/lightbox_*.deb "$tmp/package"
+          dpkg-deb -x dist/lightbox-dbgsym_*.ddeb "$tmp/symbols"
+          id=$(readelf -n "$tmp/package/usr/bin/lightbox" | sed -n 's/.*Build ID: *//p')
+          echo "the build ID of /usr/bin/lightbox: $id"
+          test "${#id}" = 40
+          debug=$tmp/symbols/usr/lib/debug/.build-id/${id:0:2}/${id:2}.debug
+          readelf -n "$debug" | grep -q "Build ID: $id"
+          readelf -SW "$debug" | grep -q ' \.debug_info '
+          readelf -sW "$debug" | grep -qE ' FUNC +GLOBAL +DEFAULT +[0-9]+ main$'
+          if readelf -SW "$tmp/package/usr/bin/lightbox" | grep -E ' \.(symtab|debug_info) '; then
+            echo "::error title=lightbox-dbgsym (${{ matrix.arch }})::the binary in the .deb still holds symbols"
+            exit 1
+          fi
       # What Debian's own checker says of the package. The tags it had for the
       # first package are answered in packaging/debian/lightbox.lintian-overrides,
       # each with its reason, and are printed here as overridden, O. An error
@@ -188,7 +212,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: lightbox-deb-${{ matrix.arch }}
-          path: dist/*.deb
+          path: |
+            dist/*.deb
+            dist/*.ddeb
           if-no-files-found: error
       - name: lintian has no error or warning without an answer
         run: |

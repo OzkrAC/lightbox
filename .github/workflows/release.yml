@@ -1,9 +1,10 @@
 name: Release
 
 # A tag v<version> gives a draft release with what lightbox hands out: the two
-# .deb, the four .xbps and the source archive of "make dist", their SHA-256
-# sums, and for every file a record, signed by GitHub, of the run that built
-# it. The maintainer makes the tag and publishes the draft; this does neither.
+# .deb and the two .ddeb of their debugging symbols, the four .xbps and the
+# source archive of "make dist", their SHA-256 sums, and for every file a
+# record, signed by GitHub, of the run that built it. The maintainer makes the
+# tag and publishes the draft; this does neither.
 #
 # Run by hand from a branch, or by a push to main that changes this file, it
 # is a rehearsal: it builds, sums and records the same files, keeps them as
@@ -74,10 +75,11 @@ jobs:
           trap 'echo "::error title=Release::this failed: $BASH_COMMAND"' ERR
           cd release
           ls -l
-          test "$(ls | grep -c '\.deb$')" = 2
+          test "$(ls | grep -c '^lightbox_.*\.deb$')" = 2
+          test "$(ls | grep -c '^lightbox-dbgsym_.*\.ddeb$')" = 2
           test "$(ls | grep -c '\.xbps$')" = 4
           test "$(ls | grep -c '\.tar\.gz$')" = 1
-          test "$(ls | wc -l)" = 7
+          test "$(ls | wc -l)" = 9
           sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" .
           ../.github/annotate.sh notice "Files of the release" SHA256SUMS

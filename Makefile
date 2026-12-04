@@ -84,12 +84,14 @@ LDFLAGS ?=
 # its choosing, different at every start, and lightc's _start_pie relocates
 # before anything else runs, laid out by lightc-pie.ld; the stack protector,
 # whose canary lightc's start-up takes from the random bytes the kernel hands
-# every program, before main; and no link-time optimisation, which no suite
-# has run.
+# every program, before main; a build ID, which says which build a binary is
+# and under which a package of its debugging symbols files them, asked of the
+# linker as lightc's own lightc.pc asks for it, and not left to the
+# compiler's default; and no link-time optimisation, which no suite has run.
 LB_CFLAGS  = $(CSTD) -DNDEBUG $(WARN) $(HARDEN) $(ARCH_CFLAGS) $(CFLAGS) $(EXTRA_CFLAGS) \
              -ffreestanding -nostdlib -nostartfiles -nodefaultlibs \
              -fstack-protector-strong -fPIE -fno-lto -I$(LIGHTC)/include
-LB_LDFLAGS = $(LDFLAGS) -static-pie -Wl,-e,_start_pie -nostdlib -nostartfiles -nodefaultlibs \
+LB_LDFLAGS = $(LDFLAGS) -static-pie -Wl,-e,_start_pie -Wl,--build-id=sha1 -nostdlib -nostartfiles -nodefaultlibs \
              -fno-lto -T $(LIGHTC)/lightc-pie.ld
 
 SRCS = lightbox.c lightbox_meta.c lightbox_state.c lightbox_container.c lightbox_net.c lightbox_config.c lightbox_util.c lightbox_base.c lightbox_netlink.c lightbox_userns.c lightbox_audit.c lightbox_sha256.c lightbox_tar.c lightbox_gpu.c lightbox_json.c lightbox_image.c lightbox_relay.c
@@ -227,7 +229,7 @@ test-seccomp: $(SECCOMP_TESTS)
 	bash tests/seccomp_cases.sh tests/seccomp_profile tests/seccomp_thread
 
 # The program's headers and its objects' symbols, as readelf reads them: a
-# static PIE, no writable code, and the stack protector. It runs nothing, so
+# static PIE, no writable code, a build ID, and the stack protector. It runs nothing, so
 # it checks a lightbox built for another architecture too.
 test-binary: lightbox
 	bash tests/binary.sh ./lightbox $(OBJS)

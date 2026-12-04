@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# The program as it is built (ROADMAP U.5). Unprivileged; it runs nothing.
+# The program as it is built (ROADMAP U.5 and P.1). Unprivileged; it runs
+# nothing.
 #
 #   tests/binary.sh <lightbox> <object>...     the program and its objects
 #   V=1 tests/binary.sh ...                    show the output of every case
@@ -58,6 +59,17 @@ t_no_writable_code() {
     if grep -E '^ +LOAD .* RWE +0x' <<<"$segments"; then echo "a segment is writable and executable"; return 1; fi
 }
 
+# A GNU build ID, a SHA-1 of the program, which says which build it is. The
+# .deb's package of debugging symbols files them under it, and a debugger
+# looks for them there.
+t_build_id() {
+    have_readelf || return
+    local notes
+    notes=$("$READELF" -nW "$BIN") || return 1
+    grep -E '(^|[[:space:]])Build ID: [0-9a-f]{40}$' <<<"$notes" ||
+        { echo "no build ID of 40 hex digits:"; printf '%s\n' "$notes"; return 1; }
+}
+
 # The stack protector, in every object of lightbox's. With
 # -fstack-protector-strong a function that keeps an array, or a local whose
 # address it takes, checks a canary before it returns, and calls
@@ -78,6 +90,7 @@ t_stack_protector() {
 
 check 'lightbox is a static PIE: of type DYN, with no interpreter and no shared library' t_static_pie
 check 'no segment of lightbox is writable and executable, and its stack is not executable' t_no_writable_code
+check 'lightbox has a build ID, a SHA-1 of 40 hex digits' t_build_id
 check 'every object of lightbox is built with the stack protector' t_stack_protector
 
 summary binary

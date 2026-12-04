@@ -14,9 +14,9 @@ export DEB_BUILD_MAINT_OPTIONS = hardening=+all optimize=-lto
 	dh $@
 
 # STRIP=true: the Makefile leaves the stripping to dh_strip, which
-# DEB_BUILD_OPTIONS=nostrip turns off. There is no lightbox-dbgsym: debhelper
-# files a binary's debugging symbols under its build ID, and lightc's linker
-# script leaves the binary without one.
+# DEB_BUILD_OPTIONS=nostrip turns off. dh_strip keeps the binary's debugging
+# symbols, of dpkg's -g, in lightbox-dbgsym, filed under the binary's build
+# ID, which the Makefile asks the linker for and lightc's linker script keeps.
 override_dh_auto_build:
 	dh_auto_build -- STRIP=true
 
