@@ -2926,9 +2926,10 @@ t_import_refusals() {
 # the image's, where they are no more than lightbox.conf gives a new
 # container; what is more is said and not taken, and an option or the
 # settings give it. An image whose layer was compressed, as skopeo compresses one,
-# gives the same tree; one that unpacks to another layer than its
-# configuration names, or whose gzip stream is cut or has more after its end,
-# is refused, and nothing of a container or a snapshot is left. Layers of an
+# gives the same tree, with no gzip of the host's to run (L.3); one that
+# unpacks to another layer than its configuration names, or whose gzip stream
+# is cut or has more after its end, is refused, with what is wrong and where,
+# and nothing of a container or a snapshot is left. Layers of an
 # image become one tree with --copy: a mark takes out what it names, and a
 # device is not made. Where an overlay mounts in such a namespace the layer
 # is a snapshot, and a second import takes no second one.
@@ -2941,6 +2942,11 @@ t_import_round_trip() {
     HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --mount -- bash -c '
         W=$1 LB=$2 EDIT=$3 C=$1/data/containers
         fail() { echo "FAILED: $*"; exit 1; }
+        # no gzip of the host for lightbox to run, as it ran one before L.3
+        for g in /usr/bin/gzip /bin/gzip; do
+            [ ! -e "$g" ] || mount --bind /dev/null "$g" || fail "the host.s $g could not be covered"
+            ! "$g" -h > /dev/null 2>&1 || fail "the host.s $g is still there to run"
+        done
         # a tree but for what create writes in /etc: names, kinds, modes, owners, sizes, links and times
         listing() {
             (cd "$1" && find . -mindepth 1 ! -path ./etc ! -path ./etc/hostname ! -path ./etc/hosts ! -path ./etc/resolv.conf \
@@ -3037,7 +3043,8 @@ t_import_round_trip() {
         # same through a snapshot is the case of base import.
         had=$(snapshots)
         for pair in "gzip-other:is, as it was unpacked, not the layer its configuration names" \
-                    "gzip-cut:of the image" "gzip-more:gzip did not unpack layer 1 of the image to its end"; do
+                    "gzip-cut:layer 1 of the image cannot be unpacked: its blob ends at offset " \
+                    "gzip-more:layer 1 of the image cannot be unpacked: it is not gzip, or its gzip stream is wrong, at offset "; do
             change=${pair%%:*}
             cp -r "$W/image" "$W/$change" && python3 -I "$EDIT" "$W/$change" "$change" || fail "image_edit $change"
             said=$("$LB" import "$W/$change" broken --copy 2>&1) && fail "$change was imported"
@@ -3185,9 +3192,10 @@ t_registry() {
 # import reads it as import reads one, whole and before root is asked for,
 # and unpacks all its layers into one snapshot, which a second import of
 # those layers, compressed or not, finds. create --base makes a container of
-# the snapshot, by its id, and a copy of it where it is to be one. A layer
-# that unpacks to another than the configuration names, and a blob that is
-# not what it is named by, leave no snapshot. What names a base that is none
+# the snapshot, by its id, and a copy of it where it is to be one; a layer
+# that is compressed is unpacked, or held to its digest, with no gzip of the
+# host's to run (L.3). A layer that unpacks to another than the configuration
+# names, and a blob that is not what it is named by, leave no snapshot. What names a base that is none
 # is refused with what would take it.
 t_base_import() {
     need_python || return 77
@@ -3240,6 +3248,11 @@ with tarfile.open(sys.argv[1], "w", format=tarfile.PAX_FORMAT) as t:
     HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --mount -- bash -c '
         W=$1 LB=$2 EDIT=$3 C=$1/data/containers
         fail() { echo "FAILED: $*"; exit 1; }
+        # no gzip of the host for lightbox to run, as it ran one before L.3
+        for g in /usr/bin/gzip /bin/gzip; do
+            [ ! -e "$g" ] || mount --bind /dev/null "$g" || fail "the host.s $g could not be covered"
+            ! "$g" -h > /dev/null 2>&1 || fail "the host.s $g is still there to run"
+        done
         snapshots() { ls -A "$W/data/bases" 2>/dev/null | wc -l; }
         only_etc() { [ "$(cd "$C/$1/rootfs" && find . -type f | LC_ALL=C sort | paste -sd" ")" = "./etc/hostname ./etc/hosts ./etc/resolv.conf" ]; }
 

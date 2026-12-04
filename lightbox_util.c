@@ -382,14 +382,6 @@ const char *tool_path_rm(void) {
     return pick_tool_path(candidates, sizeof(candidates) / sizeof(candidates[0]));
 }
 
-const char *tool_path_gzip(void) {
-    static const char *const candidates[] = {
-        "/usr/bin/gzip",
-        "/bin/gzip",
-    };
-    return pick_tool_path(candidates, sizeof(candidates) / sizeof(candidates[0]));
-}
-
 
 bool tool_available(const char *path) {
     return path && path[0] && path_exists(path);
@@ -663,6 +655,26 @@ int wait_child(int32_t pid, int32_t *status) {
 int exit_code_from_status(int32_t status) {
     int sig = status & 0x7f;
     return sig ? 128 + sig : (status >> 8) & 0xff;
+}
+
+int close_all_fds_but(int32_t a, int32_t b, int32_t c) {
+    int32_t keep[3] = { a, b, c };
+    for (int i = 0; i < 3; i++)
+        for (int j = i + 1; j < 3; j++)
+            if (keep[j] < keep[i]) {
+                int32_t t = keep[i];
+                keep[i] = keep[j];
+                keep[j] = t;
+            }
+    if (keep[0] < 0 || keep[0] == keep[1] || keep[1] == keep[2])
+        return -1;
+    uint32_t from = 0;
+    for (int i = 0; i < 3; i++) {
+        if ((uint32_t)keep[i] > from && lb_sys_close_range(from, (uint32_t)keep[i] - 1, 0) < 0)
+            return -1;
+        from = (uint32_t)keep[i] + 1;
+    }
+    return lb_sys_close_range(from, ~0U, 0) < 0 ? -1 : 0;
 }
 
 static lc_sysret read_retry(int32_t fd, void *buf, size_t len) {

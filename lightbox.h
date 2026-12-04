@@ -7,6 +7,7 @@
 #include <lightc/print.h>
 #include <lightc/format.h>
 #include <lightc/io.h>
+#include <lightc/digest.h>
 
 #include "lightbox_sys.h"
 
@@ -513,6 +514,10 @@ extern const char *const TOOL_ENV[];   /* what tools run with: a fixed PATH */
 lc_sysret exec_program(const char *prog, const char *const argv[], const char *const envp[]);
 [[nodiscard]] int wait_child(int32_t pid, int32_t *status);
 int exit_code_from_status(int32_t status);
+/* Close every descriptor of this process but a, b and c, which are open and
+ * different: what a child that reads bytes somebody else wrote holds before
+ * it is confined (ROADMAP I.12 and L.3). 0, or -1. */
+[[nodiscard]] int close_all_fds_but(int32_t a, int32_t b, int32_t c);
 /* mount(2): 0, or -1 with the failure reported. A change of a mount's flags
  * (MS_REMOUNT | MS_BIND) keeps the restrictions the mount already has. */
 [[nodiscard]] int do_mount(const char *source, const char *target,
@@ -525,7 +530,6 @@ const char *tool_path_iptables_restore(void);
 const char *tool_path_nft(void);
 const char *tool_path_cp(void);
 const char *tool_path_rm(void);
-const char *tool_path_gzip(void);
 bool tool_available(const char *path);
 void require_tool(const char *label, const char *path);
 /* a macro's value as a string literal */
@@ -624,31 +628,16 @@ int gid_map_device_groups(const char *text, uint32_t *inside, int max);
 [[nodiscard]] int idmapped_tree(const char *path, int userns_fd, bool privileged, const char **step);
 [[nodiscard]] int attach_tree(int tree, const char *target);
 
-/* ─── SHA-256 (lightbox_sha256.c, ROADMAP I.1) ──────────────────────────── */
+/* ─── SHA-256 (lightc's, ROADMAP I.1 and L.3) ───────────────────────────── */
 
 /*
- * What a blob of an image is named by. The input is taken in pieces of any
- * length, so that a layer is hashed while it is written or read:
- *
- *   sha256_init, sha256_update for each piece, sha256_final
+ * What a blob of an image is named by is <lightc/digest.h>'s since L.3:
+ * lc_sha256_start, lc_sha256_add for each piece, of any length, so that a
+ * layer is hashed while it is written or read, and lc_sha256_finish, which
+ * begins the hash again. lc_sha256_hex writes a digest as the 64 lowercase
+ * hex digits and their NUL that a blob's name and a descriptor have, and
+ * lc_sha256_hex_valid says whether a text is one.
  */
-#define SHA256_BYTES 32
-#define SHA256_HEX   64         /* a digest's digits, without their NUL */
-#define SHA256_BLOCK 64         /* the bytes the hash takes at a time */
-typedef struct {
-    uint32_t state[8];
-    uint64_t length;                /* the bytes taken so far */
-    uint8_t  block[SHA256_BLOCK];   /* those of them that do not fill a block yet */
-} sha256_ctx;
-void sha256_init(sha256_ctx *ctx);
-void sha256_update(sha256_ctx *ctx, const void *data, size_t len);
-/* The digest of all that was taken. The context is spent and wiped: it takes
- * a sha256_init before it is used again. */
-void sha256_final(sha256_ctx *ctx, uint8_t digest[SHA256_BYTES]);
-/* A digest as 64 lowercase hex digits and their NUL, and whether a text is
- * one: the way a blob's name and a descriptor have it. */
-void sha256_hex(const uint8_t digest[SHA256_BYTES], char out[SHA256_HEX + 1]);
-[[nodiscard]] bool sha256_hex_ok(const char *text);
 
 /* ─── tar (lightbox_tar.c, ROADMAP I.2 and I.3) ─────────────────────────── */
 
@@ -742,7 +731,7 @@ typedef struct {
     uint64_t    devices;            /* not made: a container's devices are lightbox's to give */
     uint64_t    attributes_left;    /* extended attributes that were not set */
     uint64_t    bytes;              /* read from the source, to its end */
-    uint8_t     digest[SHA256_BYTES];   /* and their SHA-256, when the unpacking did not fail */
+    uint8_t     digest[LC_SHA256_BYTES];   /* and their SHA-256, when the unpacking did not fail */
     const char *failure;            /* NULL, or what ended the unpacking */
     /* and the entry it was at, as the archive names it, with a ? for each
      * byte that is not printable: empty before the first */
@@ -847,14 +836,14 @@ int list_bases(char ids[][NAME_MAX_LEN + 1], int max);
 /* <bases>/<id>/layer: the digest and the size of the snapshot written as a
  * layer of an image, which an export keeps (ROADMAP I.5). False when none
  * is kept, or what is there is no such record. */
-[[nodiscard]] bool base_layer_read(const char *id, char digest[SHA256_HEX + 1], uint64_t *size);
+[[nodiscard]] bool base_layer_read(const char *id, char digest[LC_SHA256_HEX + 1], uint64_t *size);
 [[nodiscard]] int base_layer_keep(const char *id, const char *digest, uint64_t size);
 /* The layers of an image that a snapshot was unpacked from, one over the
  * other: "sha256:<digest>" and a newline for each, the digest of the layer
  * as it is unpacked. Kept in a snapshot that is being made, in the directory
  * base_begin gave; and the snapshot that is those layers, if there is one. */
 #define IMAGE_LAYERS_MAX    128
-#define BASE_IMAGE_TEXT_MAX (IMAGE_LAYERS_MAX * (SHA256_HEX + 8) + 1)
+#define BASE_IMAGE_TEXT_MAX (IMAGE_LAYERS_MAX * (LC_SHA256_HEX + 8) + 1)
 [[nodiscard]] int base_image_keep(const char *fresh, const char *layers);
 [[nodiscard]] bool base_of_layers(const char *layers, char id[BASE_ID_TEXT]);
 /* The mount options of an overlay of a snapshot with this upper and work
@@ -935,16 +924,16 @@ generation_relation generation_compare(const generation *first, const generation
  * are those its manifest carries, each empty where it carries none.
  */
 typedef struct {
-    char     digest[SHA256_HEX + 1];    /* of the blob */
-    char     diff_id[SHA256_HEX + 1];   /* of the layer as it is unpacked, which the configuration names */
+    char     digest[LC_SHA256_HEX + 1];     /* of the blob */
+    char     diff_id[LC_SHA256_HEX + 1];    /* of the layer as it is unpacked, which the configuration names */
     uint64_t size;
-    bool     gzip;                      /* the blob is the layer compressed */
+    bool     gzip;                          /* the blob is the layer compressed */
     int32_t  fd;
 } image_layer;
 
 typedef struct {
     char        dir[MAX_PATH];
-    char        manifest[SHA256_HEX + 1];
+    char        manifest[LC_SHA256_HEX + 1];
     int         nlayers;
     image_layer layers[IMAGE_LAYERS_MAX];
     char        name[NAME_MAX_LEN + 1];     /* what the container was called where it was exported */
@@ -970,7 +959,7 @@ typedef struct {
 } image_unpacked;
 /* count layers from the one at first, unpacked into a directory one over the
  * other, each held to the digest the configuration names for it as it is
- * unpacked; a compressed one through the host's gzip. 0, or -1 once said,
+ * unpacked; a compressed one through the inflater below. 0, or -1 once said,
  * with what was unpacked until then left for the caller to take away. */
 [[nodiscard]] int image_unpack(const image *img, int first, int count, const char *dir, tar_into into,
                                uint32_t uid_start, uint32_t gid_start, image_unpacked *total);
@@ -990,12 +979,45 @@ void image_notes(const image *img, const image_unpacked *unpacked);
  * what create and base add are told is a base, by mistake */
 bool image_layout_at(const char *dir);
 
-/* What the host's gzip runs under, which reads bytes somebody else wrote: no
- * network of the host's, nobody's ids, no capability, no new privilege, and
- * a filter of the calls gzip makes, with execve of program alone, at this
- * address, which is what the caller then runs (ROADMAP I.12). Ends the
- * process where it cannot. */
-void sandbox_host_tool(const char *program);
+/*
+ * The inflater (ROADMAP L.3): a child that unpacks a compressed layer with
+ * lightc's gzip decoder, and can do nothing else. It holds the layer's blob,
+ * the pipe it writes what that unpacks to into and the pipe it says how it
+ * went on, and no other descriptor, and is in seccomp's strict mode, in which
+ * read, write, exit and rt_sigreturn are all it may call.
+ *
+ * image_inflate_start starts one on blob, from where blob stands: 0, with its
+ * process and the other ends of its pipes, or -1. Once the caller has read
+ * what it wants of data and closed it, image_inflate_end waits for it and
+ * says how it went, and image_inflate_say says that on standard error as the
+ * end of a line that names the layer.
+ */
+typedef struct {
+    int32_t pid;
+    int32_t data;               /* what the blob unpacks to, to be read */
+    int32_t said;               /* how it went, which image_inflate_end reads */
+} image_inflater;
+
+typedef enum {
+    INFLATE_OK,
+    INFLATE_WRONG,              /* no gzip, or gzip that is wrong: at says where */
+    INFLATE_CUT,                /* the blob ends before its stream does: at is its length */
+    INFLATE_UNREAD,             /* the blob could not be read: error says why */
+    INFLATE_UNWRITTEN,          /* what it unpacks to was not all read */
+    INFLATE_CONFINE,            /* it could not be confined, and read nothing */
+    INFLATE_ENDED,              /* it ended without saying how it went: error is the signal, or 0 */
+    INFLATE_FAILURES
+} image_inflate_failure;
+
+typedef struct {
+    uint32_t failure;           /* an image_inflate_failure */
+    int32_t  error;
+    uint64_t at;                /* an offset in the blob, from where it stood */
+} image_inflated;
+
+[[nodiscard]] int image_inflate_start(int32_t blob, image_inflater *inflater);
+image_inflated image_inflate_end(image_inflater *inflater);
+void image_inflate_say(const image_inflated *how);
 
 /*
  * What a container is made of is in <container_dir>/<name>/ and is written

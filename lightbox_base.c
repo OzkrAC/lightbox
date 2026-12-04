@@ -236,8 +236,8 @@ int list_bases(char ids[][NAME_MAX_LEN + 1], int max) {
  */
 #define LAYER_RECORD_PREFIX "sha256:"
 
-bool base_layer_read(const char *id, char digest[SHA256_HEX + 1], uint64_t *size) {
-    char path[MAX_PATH], text[sizeof(LAYER_RECORD_PREFIX) + SHA256_HEX + 24];
+bool base_layer_read(const char *id, char digest[LC_SHA256_HEX + 1], uint64_t *size) {
+    char path[MAX_PATH], text[sizeof(LAYER_RECORD_PREFIX) + LC_SHA256_HEX + 24];
     size_t prefix = sizeof(LAYER_RECORD_PREFIX) - 1;
     digest[0] = '\0';
     *size = 0;
@@ -246,20 +246,20 @@ bool base_layer_read(const char *id, char digest[SHA256_HEX + 1], uint64_t *size
     size_t len = lc_string_length(text);
     if (len && text[len - 1] == '\n')
         text[--len] = '\0';
-    if (len < prefix + SHA256_HEX + 2 || lc_bytes_compare(text, LAYER_RECORD_PREFIX, prefix) != 0 ||
-        text[prefix + SHA256_HEX] != ' ')
+    if (len < prefix + LC_SHA256_HEX + 2 || lc_bytes_compare(text, LAYER_RECORD_PREFIX, prefix) != 0 ||
+        text[prefix + LC_SHA256_HEX] != ' ')
         return false;
-    text[prefix + SHA256_HEX] = '\0';
+    text[prefix + LC_SHA256_HEX] = '\0';
     int64_t bytes;
-    if (!sha256_hex_ok(text + prefix) || !parse_number(text + prefix + SHA256_HEX + 1, 0, INT64_MAX, &bytes))
+    if (!lc_sha256_hex_valid(text + prefix, LC_SHA256_HEX) || !parse_number(text + prefix + LC_SHA256_HEX + 1, 0, INT64_MAX, &bytes))
         return false;
-    lc_bytes_copy(digest, text + prefix, SHA256_HEX + 1);
+    lc_bytes_copy(digest, text + prefix, LC_SHA256_HEX + 1);
     *size = (uint64_t)bytes;
     return true;
 }
 
 int base_layer_keep(const char *id, const char *digest, uint64_t size) {
-    char path[MAX_PATH], text[sizeof(LAYER_RECORD_PREFIX) + SHA256_HEX + 24], digits[24];
+    char path[MAX_PATH], text[sizeof(LAYER_RECORD_PREFIX) + LC_SHA256_HEX + 24], digits[24];
     int at = (int)sizeof(digits);
     digits[--at] = '\0';
     do { digits[--at] = (char)('0' + size % 10); size /= 10; } while (size);
@@ -269,7 +269,7 @@ int base_layer_keep(const char *id, const char *digest, uint64_t size) {
     pos = str_append(text, pos, " ", sizeof(text), &cut);
     pos = str_append(text, pos, digits + at, sizeof(text), &cut);
     str_append(text, pos, "\n", sizeof(text), &cut);
-    if (cut || !sha256_hex_ok(digest) || !base_id_ok(id) || !base_file_path(path, id, "layer"))
+    if (cut || !lc_sha256_hex_valid(digest, lc_string_length(digest)) || !base_id_ok(id) || !base_file_path(path, id, "layer"))
         return -1;
     return write_file_atomic(path, text, MODE_PRIVATE_FILE);
 }
@@ -307,14 +307,14 @@ bool base_of_layers(const char *layers, char id[BASE_ID_TEXT]) {
     int count = list_bases(ids, MAX_LISTED);
     /* one layer: a snapshot that an export here wrote as that very layer is it too */
     size_t prefix = sizeof(LAYER_RECORD_PREFIX) - 1, len = lc_string_length(layers);
-    bool one = len == prefix + SHA256_HEX + 1 && layers[len - 1] == '\n';
+    bool one = len == prefix + LC_SHA256_HEX + 1 && layers[len - 1] == '\n';
     id[0] = '\0';
     for (int i = 0; i < count && !id[0]; i++) {
-        char digest[SHA256_HEX + 1], rootfs[MAX_PATH];
+        char digest[LC_SHA256_HEX + 1], rootfs[MAX_PATH];
         uint64_t size;
         bool is = base_image_read(ids[i], kept) && streq(kept, layers);
         if (!is && one && base_layer_read(ids[i], digest, &size))
-            is = lc_bytes_compare(digest, layers + prefix, SHA256_HEX) == 0;
+            is = lc_bytes_compare(digest, layers + prefix, LC_SHA256_HEX) == 0;
         if (is && base_rootfs_path(rootfs, ids[i]) && path_is_directory(rootfs))
             lc_bytes_copy(id, ids[i], BASE_ID_TEXT);
     }
@@ -545,11 +545,6 @@ void cmd_base(int argc, char **argv) {
         static image img;
         image_open(argv[1], &img);
         require_root("base import");
-        for (int i = 0; i < img.nlayers; i++)
-            if (img.layers[i].gzip) {
-                require_tool("gzip", tool_path_gzip());
-                break;
-            }
         (void)store_lock();
         char id[BASE_ID_TEXT], layers[24];
         bool took = false;

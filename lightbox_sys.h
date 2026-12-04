@@ -717,6 +717,14 @@ static inline lc_sysret lb_sys_close_range(uint32_t first, uint32_t last, uint32
     return lc_syscall3(LB_SYS_close_range, first, last, flags);
 }
 
+/* exit(2), by lightc's number: it ends the calling thread, and with it a
+ * process of one thread, as a child of fork is. Seccomp's strict mode allows
+ * it, and not the exit_group that lc_kernel_exit makes (ROADMAP L.3). */
+static inline _Noreturn void lb_sys_exit_thread(int32_t code) {
+    for (;;)
+        (void)lc_syscall1(SYS_exit, code);
+}
+
 /* faccessat without flags: what kernels before 5.8, which have no
  * faccessat2, answer with. */
 static inline lc_sysret lb_sys_faccessat(int32_t dirfd, const char *path, int32_t mode) {

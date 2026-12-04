@@ -3550,9 +3550,9 @@ check 'the device program lets a container open its own devices and nothing else
 
 # ─── Images (ROADMAP Track I) ───────────────────────────────────────────────
 
-# I.1: a blob of an image is named by its SHA-256. The harness gives a file to
-# sha256_update in pieces of a given length, as a layer is hashed while it is
-# written.
+# I.1: a blob of an image is named by its SHA-256, lightc's since L.3. The harness
+# gives a file to lc_sha256_add in pieces of a given length, as a layer is
+# hashed while it is written.
 t_sha256() {
     D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
     bad=0
@@ -4662,68 +4662,111 @@ t_json_python() {
 }
 check "what Python's reader takes of 3000 texts, and gives, is what this one does" t_json_python
 
-# I.6: a layer that is compressed is unpacked by the host's gzip, which reads
-# what somebody else wrote. What it runs under: nobody's ids and no group
-# besides, no capability in any set, no new privilege, a seccomp filter, and
-# a network of its own with nothing in it but its loopback. Since I.12 the
-# filter is gzip's own, which leaves it its calls and no other program: what
-# it runs under is seen through gzip itself, which with -dcf gives a file
-# that is not compressed as it is, here those of /proc of its own process. A
-# shell does not get as far as a second program.
-tool_sandbox_case() {
-    status() { "$UNIT" tool-sandbox "$GZIP" -dcf /proc/self/status 2>&1 | tr -s "\t" " "; }
-    out=$(status | grep -E "^(Uid|Gid|Groups|Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs|Seccomp):")
-    printf "%s\n" "$out"
-    [ "$out" = "Uid: 65534 65534 65534 65534
-Gid: 65534 65534 65534 65534
-Groups: 
-CapInh: 0000000000000000
-CapPrm: 0000000000000000
-CapEff: 0000000000000000
-CapBnd: 0000000000000000
-CapAmb: 0000000000000000
-NoNewPrivs: 1
-Seccomp: 2" ] || { echo "a host tool is not held to that"; exit 1; }
-    links=$("$UNIT" tool-sandbox "$GZIP" -dcf /proc/self/net/dev 2>&1 | sed -n "s/^ *\([^ :]*\):.*/\1/p" | paste -sd" " -)
-    [ "$links" = lo ] || { echo "a host tool has more of a network than a loopback: $links"; exit 1; }
-    # what is no root of its own may not read what root may
-    echo secret > "$D/roots" && chmod 600 "$D/roots"
-    out=$("$UNIT" tool-sandbox "$GZIP" -dcf "$D/roots" 2>&1) && { echo "a host tool read a file of root's: $out"; exit 1; }
-    case $out in *secret*) echo "a host tool read a file of root's"; exit 1 ;; esac
-    # it unpacks what it is there for, from its standard input to its standard output
-    printf "layer\n%.0s" $(seq 1 3000) | gzip -c > "$D/layer.gz" && chmod 644 "$D/layer.gz" && chmod 755 "$D"
-    [ "$("$UNIT" tool-sandbox "$GZIP" -dc < "$D/layer.gz" | wc -l)" = 3000 ] || { echo "gzip does not unpack under its filter"; exit 1; }
-    # and no second program is started: the path it was given is the one execve takes
-    out=$("$UNIT" tool-sandbox "$SH" -c "exec \"$SH\" -c \"echo second\"" 2>&1)
-    printf "%s\n" "$out" | tail -n 1
-    case $out in *second*) echo "a second program was started under the filter of a host tool"; exit 1 ;; esac
-    exit 0
+# L.3: a layer that is compressed is unpacked by the inflater, lightc's gzip
+# decoder in a child that can do nothing else, where the host's gzip was. It
+# gives what gzip -dc gives: of one member, with a name in its header or
+# none, of two, which are one stream, and of one with zeros after it, as a
+# tar archive is padded. What is not gzip, or is wrong, is refused, with
+# where: the first byte after a member that begins no other, the fourth
+# byte of a CRC-32 that does not match, and for a blob that ends before its
+# stream does, an empty one too, its end. What it gave until then is what
+# the stream gave; the process that unpacks holds it to its digest.
+t_inflate() {
+    command -v gzip >/dev/null || { echo "no gzip here to make the streams with"; return 77; }
+    local D size byte bad=0
+    D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    seq 1 100000 > "$D/text" && head -c 1048576 /dev/urandom > "$D/random" &&
+        gzip -c "$D/text" > "$D/named.gz" && gzip -c < "$D/random" > "$D/random.gz" &&
+        cat "$D/named.gz" "$D/random.gz" > "$D/two.gz" && cat "$D/text" "$D/random" > "$D/two" &&
+        { cat "$D/named.gz" && head -c 10240 /dev/zero; } > "$D/zeros.gz" &&
+        { cat "$D/named.gz" && printf more; } > "$D/more.gz" || { rm -rf -- "$D"; return 1; }
+    size=$(stat -c %s "$D/named.gz")
+    head -c $((size - 12)) "$D/named.gz" > "$D/cut.gz" && : > "$D/empty" && cp "$D/named.gz" "$D/crc.gz" &&
+        byte=$(od -An -tu1 -j $((size - 8)) -N 1 "$D/crc.gz" | tr -d ' ') &&
+        printf "$(printf '\\%03o' $((byte ^ 255)))" | dd of="$D/crc.gz" bs=1 seek=$((size - 8)) conv=notrunc status=none ||
+        { rm -rf -- "$D"; return 1; }
+    expect() { # file, what it gives (a file, or <file for the start of one), how, offset
+        local rc got
+        "$UNIT" inflate "$D/$1" > "$D/out" 2> "$D/err"
+        rc=$?
+        printf '%s: exit %s, %s\n' "$1" "$rc" "$(sed -n 3p "$D/err")"
+        got=$(sed -n 2p "$D/err")
+        [ "$got" = "$3 $4" ] || { echo "  that is $got, and not $3 $4"; bad=1; }
+        [ "$rc" = "$([ "$3" = ok ] && echo 0 || echo 1)" ] || { echo "  exit $rc"; bad=1; }
+        case $2 in
+            "<"*) head -c "$(stat -c %s "$D/out")" "$D/${2#<}" | cmp -s - "$D/out" || { echo "  what it gave is not the start of ${2#<}"; bad=1; } ;;
+            *) cmp -s "$D/out" "$D/$2" || { echo "  what it gave is not $2"; bad=1; } ;;
+        esac
+    }
+    expect named.gz text ok "$size"
+    expect random.gz random ok "$(stat -c %s "$D/random.gz")"
+    expect two.gz two ok "$(stat -c %s "$D/two.gz")"
+    expect zeros.gz text ok $((size + 10240))
+    expect more.gz text wrong "$size"
+    expect crc.gz text wrong $((size - 5))
+    expect cut.gz "<text" cut $((size - 12))
+    expect empty empty cut 0
+    grep -qx "said: its blob ends at offset 0, before its gzip stream does" "$D/err" ||
+        { echo "  an empty blob is not said to end before its stream does"; bad=1; }
+    expect text empty wrong 0
+    grep -qx "said: it is not gzip, or its gzip stream is wrong, at offset 0" "$D/err" ||
+        { echo "  what is not gzip is not said to be"; bad=1; }
+    rm -rf -- "$D"
+    return $bad
 }
-t_tool_sandbox() {
-    command -v gzip >/dev/null || { echo "no gzip here"; return 77; }
-    in_namespace_with_ids "SH=$(printf %q "$SH") GZIP=$(printf %q "$(command -v gzip)"); $(declare -f tool_sandbox_case); tool_sandbox_case"
+check 'the inflater gives what gzip -dc gives, and says where a stream is wrong or cut' t_inflate
+
+# The inflater is held to that before it reads a byte: its blob and its two
+# pipes, and no other descriptor, and seccomp's strict mode, in which read,
+# write, exit and rt_sigreturn are its calls and any other ends it, with
+# SIGKILL. It is seen here as it waits to read a FIFO that gets its stream
+# only then. One that is ended so says nothing, and is said to have ended
+# without a result, by its signal.
+t_inflater_confined() {
+    command -v gzip >/dev/null || { echo "no gzip here to make the stream with"; return 77; }
+    local D unit pid i fds bad=0
+    D=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    mkfifo "$D/fifo" && seq 1 1000 | gzip -c > "$D/in.gz" || { rm -rf -- "$D"; return 1; }
+    started() { # an inflater on the FIFO, once it is confined: its process in pid
+        exec 3<> "$D/fifo"
+        "$UNIT" inflate "$D/fifo" > "$D/out" 2> "$D/err" 3>&- &
+        unit=$!
+        for i in $(seq 1 100); do
+            pid=$(sed -n 's/^inflater //p' "$D/err")
+            [ -n "$pid" ] && grep -q '^Seccomp:[[:space:]]*1$' "/proc/$pid/status" 2>/dev/null && return 0
+            sleep 0.1
+        done
+        echo "no inflater was seen in strict mode: $(cat "$D/err")"
+        return 1
+    }
+    if started; then
+        grep -E '^(Seccomp|Seccomp_filters):' "/proc/$pid/status" | tr -s '\t' ' '
+        fds=$(find "/proc/$pid/fd" -mindepth 1 -printf '%l\n' | sed 's/:\[[0-9]*\]$//' | sort | paste -sd ' ' -)
+        echo "its descriptors: $fds"
+        [ "$fds" = "$D/fifo pipe pipe" ] || { echo "the inflater holds more, or less, than its blob and two pipes"; bad=1; }
+        cat "$D/in.gz" >&3
+        exec 3>&-
+        wait "$unit" || { echo "unit inflate failed: $(cat "$D/err")"; bad=1; }
+        seq 1 1000 | cmp -s - "$D/out" || { echo "what it gave is not the stream"; bad=1; }
+    else
+        bad=1
+    fi
+    if started; then
+        kill -KILL "$pid"
+        exec 3>&-
+        wait "$unit" && { echo "an inflater that was ended was taken"; bad=1; }
+        sed -n '2,3p' "$D/err"
+        [ "$(sed -n 2p "$D/err")" = "ended 0" ] &&
+            grep -qx "said: the process that unpacks its gzip stream ended without a result, by signal 9" "$D/err" ||
+            { echo "an inflater that was ended is not said to be"; bad=1; }
+    else
+        bad=1
+    fi
+    rm -rf -- "$D"
+    return $bad
 }
-# Where nobody has no id, in a user namespace that an ordinary user made of
-# one id, the ids stay, and the rest holds all the same. Without the right to
-# a network of its own, which an ordinary user has not, nothing is run.
-t_tool_sandbox_without_ids() {
-    unshare -r --mount true 2>/dev/null || { echo "user namespaces with capabilities are not available to this user"; return 77; }
-    command -v gzip >/dev/null || { echo "no gzip here"; return 77; }
-    out=$(unshare -r "$UNIT" tool-sandbox "$(command -v gzip)" -dcf /proc/self/status 2>&1 | tr -s '\t' ' ' |
-          grep -E "^(Uid|Cap(Prm|Eff|Bnd)|NoNewPrivs|Seccomp):")
-    printf '%s\n' "$out"
-    [ "$out" = 'Uid: 0 0 0 0
-CapPrm: 0000000000000000
-CapEff: 0000000000000000
-CapBnd: 0000000000000000
-NoNewPrivs: 1
-Seccomp: 2' ] || return 1
-    [ "$(id -u)" != 0 ] || return 0
-    out=$("$UNIT" tool-sandbox "$SH" -c 'echo the program ran' 2>&1)
-    rc=$?
-    echo "as an ordinary user, exit $rc: $out"
-    [ $rc -ne 0 ] && case $out in *'the program ran'*) false ;; *'Error: cannot give a host tool a network of its own'*) true ;; *) false ;; esac
-}
+check 'the inflater holds its blob and two pipes alone, in seccomp'"'"'s strict mode' t_inflater_confined
+
 # I.6: the snapshot an import makes of an image's layers, where the container
 # is an overlay. tests/image_make.py puts tar archives the writer wrote into
 # an image; the snapshot is the layers unpacked one over the other, kept with
@@ -5179,7 +5222,5 @@ t_monitor_ttl() {
     [ "$(printf '%s\n' "$said" | head -n 1)" = 'status 137 expired fds 0 1 2' ] && [ "${ms:-0}" -ge 3900 ] && [ "$ms" -lt 6000 ]
 }
 check 'the monitor ends a child past its --ttl, its grace and a margin, and says it expired' t_monitor_ttl
-check 'a host tool that reads an image runs as nobody, with no capability and no network' t_tool_sandbox
-check 'where nobody has no id the tool keeps its own, and where it cannot be confined it is not run' t_tool_sandbox_without_ids
 
 summary unit

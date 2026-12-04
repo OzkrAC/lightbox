@@ -122,6 +122,29 @@ lb() { timeout -k 5 "${LB_TIMEOUT:-60}" "$LB" "$@"; }
 # Succeeds when the command fails.
 refused() { ! "$@"; }
 
+# The command, with the host's gzip covered so that it cannot be run: lightbox
+# unpacks a compressed layer with lightc's decoder since L.3, and ran the
+# host's gzip before. The suite has a mount namespace of its own.
+without_gzip() {
+    local g covered=() rc
+    for g in /usr/bin/gzip /bin/gzip; do
+        [ -e "$g" ] || continue
+        g=$(readlink -f "$g")
+        [[ " ${covered[*]} " == *" $g "* ]] && continue
+        mount --bind /dev/null "$g" || { echo "the host's $g could not be covered"; return 1; }
+        covered+=("$g")
+    done
+    if /usr/bin/gzip -h >/dev/null 2>&1 || /bin/gzip -h >/dev/null 2>&1; then
+        echo "the host's gzip is still there to run"
+        rc=1
+    else
+        "$@"
+        rc=$?
+    fi
+    for g in "${covered[@]}"; do umount "$g" || rc=1; done
+    return $rc
+}
+
 wait_until() { # seconds command... : poll until the command succeeds
     local limit=$(($1 * 10)) i=0
     shift
@@ -4111,9 +4134,10 @@ no-busybox' ] || { echo "in the import: $said"; return 1; }
     sh_in imp2 "grep -q '^$ip	imp2\$' /etc/hosts && ! grep -q '	imp\$' /etc/hosts" || { echo "its hosts file is not its own: $(sh_in imp2 'cat /etc/hosts' | paste -sd'|')"; return 1; }
     lb stop imp2 >/dev/null || return 1
 
-    # its layers compressed: the same container, on the same snapshot
+    # its layers compressed: the same container, on the same snapshot, with
+    # no gzip of the host's to run
     cp -r "$T/imp-image" "$T/imp-gz" && python3 -I "$HERE/image_edit.py" "$T/imp-gz" gzip || return 1
-    imported "$T/imp-gz" imp3 && [ "$(base_of imp3)" = "$(base_of imp)" ] && start imp3 || return 1
+    without_gzip imported "$T/imp-gz" imp3 && [ "$(base_of imp3)" = "$(base_of imp)" ] && start imp3 || return 1
     [ "$(shown_in imp3)" = "$first" ] || { echo "the image with its layers compressed is another tree"; return 1; }
     lb stop imp3 >/dev/null || return 1
     # and one that is not what it is named by makes nothing

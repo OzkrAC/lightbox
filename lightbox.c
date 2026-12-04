@@ -850,68 +850,6 @@ static void apply_sandbox(bool allow_list) {
     apply_seccomp(allow_list);
 }
 
-/*
- * What a host tool runs under that is given bytes from somewhere else to
- * read, as gzip is a layer of an image (ROADMAP I.6): a fault in it that
- * such bytes reach is then a fault in a process that can do little.
- *
- *   - a network and an IPC namespace of its own, with nothing in them;
- *   - nobody's uid and gid and no supplementary group, so that no file of
- *     root's is its own;
- *   - no capability, in any set, and none to be had: the bounding set is
- *     emptied and no_new_privs is set;
- *   - a seccomp filter of gzip's calls (ROADMAP I.12), with execve of
- *     program alone, which is then run, and every other call answered
- *     ENOSYS: tighter than the allow-list a container has, which this was
- *     before.
- *
- * In a user namespace that maps no id for nobody, as one that an ordinary
- * user made for a test has none, the ids stay: its root is that user, and
- * the rest is done all the same. Any step that fails ends the process.
- */
-
-void sandbox_host_tool(const char *program) {
-    if (lc_kernel_unshare(CLONE_NEWNET | CLONE_NEWIPC) < 0)
-        die("Error: cannot give a host tool a network of its own, with nothing in it");
-    for (int cap = 0; cap < 64; cap++) {
-        lc_sysret held = lc_kernel_prctl(LB_PR_CAPBSET_READ, (uint64_t)cap, 0, 0, 0);
-        if (held < 0)
-            break;
-        if (held == 1 && lc_kernel_prctl(LB_PR_CAPBSET_DROP, (uint64_t)cap, 0, 0, 0) < 0)
-            die("Error: failed to drop a capability from a host tool's bounding set");
-    }
-    /* setgroups is refused in a user namespace that an ordinary user made;
-     * the groups there are that user's own */
-    lc_sysret rc = lc_kernel_setgroups(0, NULL);
-    if (rc < 0 && rc != -LB_EPERM)
-        die("Error: failed to drop a host tool's groups");
-    rc = lc_kernel_setgid(NOBODY_ID);
-    if (rc < 0 && rc != -LB_EINVAL)
-        die("Error: failed to make a host tool's group nobody's");
-    rc = lc_kernel_setuid(NOBODY_ID);
-    if (rc < 0 && rc != -LB_EINVAL)
-        die("Error: failed to make a host tool's user nobody");
-
-    struct lb_cap_header hdr = { LB_CAPABILITY_VERSION_3, 0 };
-    struct lb_cap_data sets[LB_CAPABILITY_WORDS] = { 0 };
-    if (lb_sys_capset(&hdr, sets) < 0)
-        die("Error: failed to empty a host tool's capability sets");
-    if (lc_kernel_prctl(LB_PR_CAP_AMBIENT, LB_PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0)
-        die("Error: failed to clear a host tool's ambient capability set");
-    if (lc_kernel_prctl(LB_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
-        die("Error: failed to enable no_new_privs for a host tool");
-    /* the calls of gzip, and of no other program: tighter than the allow-list
-     * a container has, which was this filter before I.12 */
-    static struct lb_sock_filter filter[LB_SECCOMP_GZIP_PROG_LEN];
-    struct lb_sock_fprog prog = {
-        .len = (uint16_t)lb_seccomp_build_gzip(filter, (uint64_t)(uintptr_t)program),
-        .filter = filter,
-    };
-    if (prog.len != LB_SECCOMP_GZIP_PROG_LEN ||
-        lc_kernel_prctl(LB_PR_SET_SECCOMP, LB_SECCOMP_MODE_FILTER, (uint64_t)&prog, 0, 0) < 0)
-        die("Error: failed to install the seccomp filter of a host tool");
-}
-
 /* ─── Security: /proc masking ───────────────────────────────────────────── */
 
 /* Cover a path: a directory with an empty read-only tmpfs, anything else
@@ -2178,11 +2116,6 @@ static void cmd_import(int argc, char **argv) {
                      "and its settings; nothing goes with it but --force, and this does not: ", argv[i]);
     image_open(argv[0], &img);
     require_root("import");
-    for (int i = 0; i < img.nlayers; i++)
-        if (img.layers[i].gzip) {
-            require_tool("gzip", tool_path_gzip());
-            break;
-        }
     if (replace) {
         import_replace(&img, argv[1], force);
         return;

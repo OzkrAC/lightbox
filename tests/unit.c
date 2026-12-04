@@ -69,7 +69,6 @@
  *   unit loopback                             loopback_up
  *   unit caps                                 drop_capabilities, then this process's own sets
  *   unit sandbox <program> [args...]          apply_sandbox, then the program in its place
- *   unit tool-sandbox <program> [args...]     sandbox_host_tool, then the program in its place
  *   unit maskproc                             mask_proc_paths
  *   unit noipv6  <pid>                        netns_disable_ipv6
  *   unit seconds <text>                       parse_seconds
@@ -103,10 +102,16 @@
  *                                             reconcile, as start, stop and rm call it for a
  *                                             container that ended without a stop: "cleared" or
  *                                             "nothing", then "state <what is on record now>"
- *   unit sha256 <file> [<piece>]              the SHA-256 of a file, given to sha256_update in
+ *   unit sha256 <file> [<piece>]              the SHA-256 of a file, given to lc_sha256_add in
  *                                             pieces of at most that many bytes, 65536 without
  *                                             one: its 64 hex digits
- *   unit sha256-name <text>                   sha256_hex_ok: ok or refused
+ *   unit sha256-name <text>                   lc_sha256_hex_valid: ok or refused
+ *   unit inflate <file>                       the file unpacked by the inflater of a compressed
+ *                                             layer, on standard output; on standard error
+ *                                             "inflater <pid>" once it is started, and at its
+ *                                             end "<how> <offset>" and "said: <what it says>",
+ *                                             how being ok, wrong, cut, unread, unwritten,
+ *                                             confine or ended. Exit 0 for ok, else 1
  *   unit tar <dir> <archive> [overlay] [<uid_start> <gid_start>]
  *                                             tar_write_tree of what is in <dir> into the file
  *                                             <archive>, as an overlay's upper directory with
@@ -1070,13 +1075,13 @@ static void unit_request(int argc, char **argv, struct exec_request *req, struct
 /* "unit tar": the archive into a file, hashed and counted on its way */
 struct unit_tar_sink {
     int32_t    fd;
-    sha256_ctx hash;
+    lc_sha256_context hash;
     uint64_t   bytes;
 };
 
 static int unit_tar_write(void *to, const void *data, size_t len) {
     struct unit_tar_sink *sink = to;
-    sha256_update(&sink->hash, data, len);
+    lc_sha256_add(&sink->hash, data, len);
     sink->bytes += len;
     return lc_kernel_write_all(sink->fd, data, len) < 0 ? -1 : 0;
 }
@@ -1530,11 +1535,6 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc >= 3 && streq(argv[1], "sandbox")) {
         apply_sandbox(false);
-        exec_program(argv[2], (const char *const *)(argv + 2), TOOL_ENV);
-        die2("unit: cannot execute ", argv[2]);
-    }
-    if (argc >= 3 && streq(argv[1], "tool-sandbox")) {
-        sandbox_host_tool(argv[2]);
         exec_program(argv[2], (const char *const *)(argv + 2), TOOL_ENV);
         die2("unit: cannot execute ", argv[2]);
     }
@@ -2101,26 +2101,58 @@ int main(int argc, char **argv, char **envp) {
         lc_sysret fd = lc_kernel_open_file(argv[2], O_RDONLY, 0);
         if (fd < 0)
             die2("unit: cannot open ", argv[2]);
-        sha256_ctx ctx;
-        sha256_init(&ctx);
+        lc_sha256_context ctx;
+        lc_sha256_start(&ctx);
         for (;;) {
             lc_sysret n = lc_kernel_read_retry((int32_t)fd, piece, (size_t)size);
             if (n < 0)
                 die2("unit: cannot read ", argv[2]);
             if (n == 0)
                 break;
-            sha256_update(&ctx, piece, (size_t)n);
+            lc_sha256_add(&ctx, piece, (size_t)n);
         }
-        uint8_t digest[SHA256_BYTES];
-        char hex[SHA256_HEX + 1];
-        sha256_final(&ctx, digest);
-        sha256_hex(digest, hex);
-        /* what sha256_hex writes is what sha256_hex_ok takes */
-        if (!sha256_hex_ok(hex))
-            die("unit: sha256_hex wrote what sha256_hex_ok refuses");
+        uint8_t digest[LC_SHA256_BYTES];
+        char hex[LC_SHA256_HEX + 1];
+        lc_sha256_finish(&ctx, digest);
+        lc_sha256_hex(digest, hex);
+        /* what lc_sha256_hex writes is what lc_sha256_hex_valid takes */
+        if (!lc_sha256_hex_valid(hex, lc_string_length(hex)))
+            die("unit: lc_sha256_hex wrote what lc_sha256_hex_valid refuses");
         put(hex);
         put("\n");
         return 0;
+    }
+    if (argc == 3 && streq(argv[1], "inflate")) {
+        static uint8_t piece[65536];
+        static const char *const hows[INFLATE_FAILURES] = {
+            [INFLATE_OK] = "ok", [INFLATE_WRONG] = "wrong", [INFLATE_CUT] = "cut", [INFLATE_UNREAD] = "unread",
+            [INFLATE_UNWRITTEN] = "unwritten", [INFLATE_CONFINE] = "confine", [INFLATE_ENDED] = "ended",
+        };
+        lc_sysret fd = lc_kernel_open_file(argv[2], O_RDONLY | O_CLOEXEC, 0);
+        if (fd < 0)
+            die2("unit: cannot open ", argv[2]);
+        image_inflater inflater;
+        if (image_inflate_start((int32_t)fd, &inflater) != 0)
+            die("unit: cannot start the inflater");
+        lc_kernel_close_file((int32_t)fd);
+        print_str(STDERR, "inflater ");
+        lc_print_unsigned(STDERR, (uint64_t)inflater.pid);
+        lc_print_char(STDERR, '\n');
+        lc_sysret n;
+        while ((n = lc_kernel_read_retry(inflater.data, piece, sizeof(piece))) > 0)
+            if (lc_kernel_write_all(STDOUT, piece, (size_t)n) != n)
+                die("unit: cannot write what the inflater unpacked");
+        lc_kernel_close_file(inflater.data);
+        image_inflated how = image_inflate_end(&inflater);
+        if (n < 0)
+            die("unit: cannot read what the inflater unpacked");
+        print_str(STDERR, hows[how.failure]);
+        lc_print_char(STDERR, ' ');
+        lc_print_unsigned(STDERR, how.at);
+        print_str(STDERR, "\nsaid: ");
+        image_inflate_say(&how);
+        lc_print_char(STDERR, '\n');
+        return how.failure == INFLATE_OK ? 0 : 1;
     }
     if (argc >= 4 && argc <= 7 && streq(argv[1], "tar")) {
         static tar_writer w;
@@ -2140,7 +2172,7 @@ int main(int argc, char **argv, char **envp) {
         if (out < 0)
             die2("unit: cannot write ", argv[3]);
         to.fd = (int32_t)out;
-        sha256_init(&to.hash);
+        lc_sha256_start(&to.hash);
         w.sink = unit_tar_write;
         w.to = &to;
         if (tar_write_tree(&w, (int32_t)dirfd) != 0) {
@@ -2151,10 +2183,10 @@ int main(int argc, char **argv, char **envp) {
             put("\n");
             return 1;
         }
-        uint8_t digest[SHA256_BYTES];
-        char hex[SHA256_HEX + 1];
-        sha256_final(&to.hash, digest);
-        sha256_hex(digest, hex);
+        uint8_t digest[LC_SHA256_BYTES];
+        char hex[LC_SHA256_HEX + 1];
+        lc_sha256_finish(&to.hash, digest);
+        lc_sha256_hex(digest, hex);
         put("entries ");
         put_int64((int64_t)w.entries);
         put("sockets ");
@@ -2195,7 +2227,7 @@ int main(int argc, char **argv, char **envp) {
         if (dirfd < 0 || out < 0)
             die("unit: cannot open the directory or the archive");
         to.fd = (int32_t)out;
-        sha256_init(&to.hash);
+        lc_sha256_start(&to.hash);
         w.sink = unit_tar_write;
         w.to = &to;
         if (tar_write_one(&w, (int32_t)dirfd, argv[3], argv[4]) != 0) {
@@ -2283,8 +2315,8 @@ int main(int argc, char **argv, char **envp) {
             put("\n");
             return 1;
         }
-        char hex[SHA256_HEX + 1];
-        sha256_hex(r.digest, hex);
+        char hex[LC_SHA256_HEX + 1];
+        lc_sha256_hex(r.digest, hex);
         put("entries ");
         put_int64((int64_t)r.entries);
         put("devices ");
@@ -2484,7 +2516,7 @@ int main(int argc, char **argv, char **envp) {
         return 0;
     }
     if (argc == 3 && streq(argv[1], "sha256-name")) {
-        put(sha256_hex_ok(argv[2]) ? "ok\n" : "refused\n");
+        put(lc_sha256_hex_valid(argv[2], lc_string_length(argv[2])) ? "ok\n" : "refused\n");
         return 0;
     }
     if (argc == 3 && (streq(argv[1], "nameservers") || streq(argv[1], "dnslist"))) {

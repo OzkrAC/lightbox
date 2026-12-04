@@ -807,7 +807,7 @@ struct outcome {
     uint32_t failure;                   /* a read_failure */
     uint32_t at_len;
     uint64_t entries, devices, attributes_left, bytes;
-    uint8_t  digest[SHA256_BYTES];
+    uint8_t  digest[LC_SHA256_BYTES];
     char     at[TAR_PATH_MAX];
 };
 
@@ -846,7 +846,7 @@ struct in {
     uint8_t     *buffer;                /* COPY_BUFFER bytes of the archive */
     size_t       have, at;              /* how many are in it, and how many of those are taken */
     bool         ended;
-    sha256_ctx   hash;
+    lc_sha256_context   hash;
     uint64_t     bytes, entries, devices, attributes_left;
     uint8_t     *listing;               /* LIST_BUFFER bytes: the entries of a directory */
 
@@ -979,7 +979,7 @@ static int more(struct in *in) {
         in->ended = true;
         return 0;
     }
-    sha256_update(&in->hash, in->buffer, (size_t)n);
+    lc_sha256_add(&in->hash, in->buffer, (size_t)n);
     in->bytes += (uint64_t)n;
     return 1;
 }
@@ -1957,23 +1957,7 @@ static int unpack(struct in *in) {
  * have little more than the directory it fills. 0, or -1.
  */
 static int confine(int32_t source, int32_t root, int32_t say) {
-    int32_t keep[3] = { source, root, say };
-    for (int i = 0; i < 3; i++)
-        for (int j = i + 1; j < 3; j++)
-            if (keep[j] < keep[i]) {
-                int32_t t = keep[i];
-                keep[i] = keep[j];
-                keep[j] = t;
-            }
-    if (keep[0] < 0 || keep[0] == keep[1] || keep[1] == keep[2])
-        return -1;
-    uint32_t from = 0;
-    for (int i = 0; i < 3; i++) {
-        if ((uint32_t)keep[i] > from && lb_sys_close_range(from, (uint32_t)keep[i] - 1, 0) < 0)
-            return -1;
-        from = (uint32_t)keep[i] + 1;
-    }
-    if (lb_sys_close_range(from, ~0U, 0) < 0)
+    if (close_all_fds_but(source, root, say) != 0)
         return -1;
     static struct lb_sock_filter filter[LB_SECCOMP_UNPACK_PROG_LEN];
     struct lb_sock_fprog prog = { .len = (uint16_t)lb_seccomp_build_unpack(filter), .filter = filter };
@@ -1989,7 +1973,7 @@ static _Noreturn void unpack_and_end(tar_reader *r, int32_t dirfd, int32_t say) 
     static struct in in;
     static struct outcome out;
     in.r = r;
-    sha256_init(&in.hash);
+    lc_sha256_start(&in.hash);
 
     lc_result_ptr buffer = lc_allocate_pages(COPY_PAGES);
     lc_result_ptr listing = lc_allocate_pages(LIST_PAGES);
@@ -2016,7 +2000,7 @@ static _Noreturn void unpack_and_end(tar_reader *r, int32_t dirfd, int32_t say) 
     out.devices = in.devices;
     out.attributes_left = in.attributes_left;
     out.bytes = in.bytes;
-    sha256_final(&in.hash, out.digest);
+    lc_sha256_finish(&in.hash, out.digest);
     out.at_len = (uint32_t)lc_string_length(in.name);
     lc_bytes_copy(out.at, in.name, out.at_len);
     lc_kernel_exit(lc_kernel_write_all(say, &out, sizeof(out)) == (lc_sysret)sizeof(out) ? 0 : 1);
